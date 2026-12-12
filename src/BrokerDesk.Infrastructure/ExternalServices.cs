@@ -54,16 +54,24 @@ public sealed class DocumentStorageOptions
 /// </summary>
 public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> options) : IDocumentStorage
 {
+    /// <summary>Canonical containment check with a directory-separator boundary (a naive string-prefix check would let "/data/documents-evil" pass for root "/data/documents").</summary>
+    private string ResolveUnderRoot(string relativePath)
+    {
+        var root = Path.GetFullPath(options.Value.RootPath);
+        var rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+        var fullPath = Path.GetFullPath(Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar)));
+        if (!fullPath.StartsWith(rootWithSeparator, StringComparison.Ordinal))
+            throw new InvalidOperationException("Invalid storage path.");
+        return fullPath;
+    }
+
     public async Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default)
     {
         var safeName = Path.GetFileName(fileName);
         if (string.IsNullOrWhiteSpace(safeName)) safeName = "document.bin";
-        var dir = Path.Combine(options.Value.RootPath, tenantId.ToString("D"));
-        Directory.CreateDirectory(dir);
         var relative = Path.Combine(tenantId.ToString("D"), $"{Guid.NewGuid():N}-{safeName}");
-        var fullPath = Path.GetFullPath(Path.Combine(options.Value.RootPath, relative));
-        if (!fullPath.StartsWith(Path.GetFullPath(options.Value.RootPath), StringComparison.Ordinal))
-            throw new InvalidOperationException("Invalid storage path.");
+        var fullPath = ResolveUnderRoot(relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         await using var file = File.Create(fullPath);
         await content.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
         return relative.Replace('\\', '/');
@@ -71,8 +79,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default)
     {
-        var fullPath = Path.GetFullPath(Path.Combine(options.Value.RootPath, storagePath.Replace('/', Path.DirectorySeparatorChar)));
-        if (!fullPath.StartsWith(Path.GetFullPath(options.Value.RootPath), StringComparison.Ordinal) || !File.Exists(fullPath))
+        var fullPath = ResolveUnderRoot(storagePath);
+        if (!File.Exists(fullPath))
             throw new FileNotFoundException("Stored document was not found.", storagePath);
         Stream stream = File.OpenRead(fullPath);
         return Task.FromResult(stream);
@@ -80,8 +88,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
     {
-        var fullPath = Path.GetFullPath(Path.Combine(options.Value.RootPath, storagePath.Replace('/', Path.DirectorySeparatorChar)));
-        if (fullPath.StartsWith(Path.GetFullPath(options.Value.RootPath), StringComparison.Ordinal) && File.Exists(fullPath))
+        var fullPath = ResolveUnderRoot(storagePath);
+        if (File.Exists(fullPath))
             File.Delete(fullPath);
         return Task.CompletedTask;
     }

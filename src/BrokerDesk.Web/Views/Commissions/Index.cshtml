@@ -6,15 +6,16 @@
 }
 <div class="page-head"><div><h1>Commissions</h1><p class="lead">Your agency's revenue from carriers. Commission is recognised when premium is received (pro-rated for part-payments) and settled when the carrier pays.</p></div>
 <div class="actions"><a class="btn btn-outline" asp-action="Agreements">Commission agreements</a></div></div>
-<div class="help-box"><strong>Earned vs paid:</strong> <em>Recognised</em> means premium has been received so commission is expected. A carrier payment below allocates FIFO to recognised entries and marks them <em>Paid</em>. Amounts are shown per currency and never converted silently. <a asp-controller="Learning" asp-action="Topic" asp-route-slug="money-and-commissions">Learn more</a></div>
+<div class="help-box"><strong>Earned vs paid:</strong> commission is <em>recognised</em> when premium is received (pro-rated, chronological, idempotent). A carrier payment allocates <strong>partially</strong> across entries (allocations are recorded per entry); an entry is <em>Paid</em> only when fully allocated, and any surplus remains <em>unapplied</em> on the payment. Voiding a premium reverses allocations and posts clawback adjustment entries — originals are preserved. Amounts are per currency, never converted silently. <a asp-controller="Learning" asp-action="Topic" asp-route-slug="money-and-commissions">Learn more</a></div>
 
 <div class="grid grid-3" style="margin-bottom:16px;">
     @foreach (var kv in summary)
     {
         <div class="kpi"><div class="kpi-label">@kv.Key commission</div>
-            <div class="small" style="margin-top:6px;">Recognised: <strong>@Fmt.Money(kv.Value.Recognized, kv.Key)</strong></div>
-            <div class="small">Paid: <strong>@Fmt.Money(kv.Value.Paid, kv.Key)</strong></div>
-            <div class="small muted">Pending: @Fmt.Money(kv.Value.Pending, kv.Key) · Payable: @Fmt.Money(kv.Value.Payable, kv.Key)</div>
+            <div class="small" style="margin-top:6px;">Earned (net): <strong>@Fmt.Money(kv.Value.EarnedNet, kv.Key)</strong></div>
+            <div class="small">Allocated/Paid: <strong>@Fmt.Money(kv.Value.Paid, kv.Key)</strong></div>
+            <div class="small">Outstanding earned: @Fmt.Money(kv.Value.Recognized, kv.Key)</div>
+            <div class="small muted">Carrier cash received: @Fmt.Money(kv.Value.Received, kv.Key) · Unapplied: @Fmt.Money(kv.Value.Unapplied, kv.Key) · Clawback recoverable: @Fmt.Money(kv.Value.ClawbackRecoverable, kv.Key)</div>
         </div>
     }
     @if (summary.Count == 0) { <div class="kpi"><div class="kpi-label">Commission</div><p class="muted" style="margin:6px 0 0;">No commission recognised yet — record a premium receipt against a policy.</p></div> }

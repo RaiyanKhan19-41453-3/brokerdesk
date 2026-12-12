@@ -14,7 +14,7 @@ public enum LedgerEntryType { PremiumReceipt = 1, PremiumReversal = 2, Commissio
 public enum CommissionStatus { Pending = 1, Recognized = 2, Payable = 3, Paid = 4, Reversed = 5 }
 public enum CommissionType { Percentage = 1, Fixed = 2 }
 public enum ClaimStatus { Reported = 1, SubmittedToInsurer = 2, Acknowledged = 3, UnderReview = 4, InfoRequired = 5, Approved = 6, PartiallyApproved = 7, Rejected = 8, Settled = 9, Closed = 10 }
-public enum NotificationStatus { Queued = 1, Sent = 2, Failed = 3 }
+public enum NotificationStatus { Queued = 1, Sent = 2, Failed = 3, Processing = 4, DeadLettered = 5 }
 public enum DocumentCategory { Identification = 1, ApplicationForm = 2, Quotation = 3, Proposal = 4, Policy = 5, Endorsement = 6, PaymentReceipt = 7, ClaimEvidence = 8, Settlement = 9, Other = 10 }
 public enum AppRole
 {

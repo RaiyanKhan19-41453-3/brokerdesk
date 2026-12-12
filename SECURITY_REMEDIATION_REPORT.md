@@ -1,0 +1,126 @@
+# BrokerDesk — Security Remediation Report
+
+Hostile engineering audit & remediation of the existing BrokerDesk application.
+Classification key: **FIXED AND TESTED** · **FIXED BUT NOT FULLY VERIFIED** · **PARTIALLY MITIGATED** · **OPEN / NOT FIXED**.
+
+- Initial commit audited: `0123214` (clean tree, no uncommitted changes found)
+- Final commit: see `git log -1` on `main` (this report is committed with the remediation)
+- GitHub Actions: see §10 (link added after the green run)
+- Scope discipline: no new features; .NET 10 MVC/EF/PostgreSQL/Identity modular monolith and Docker-only workflow preserved.
+
+---
+
+## 1. P0 — Privilege escalation via forged role assignment — FIXED AND TESTED
+
+**Verified defect.** `UsersAdminController.Create` POST passed client-submitted `model.Role` straight to `UserManager.AddToRoleAsync`. The GET excluded `PlatformAdministrator`, but a forged POST by any agency owner could assign it — and platform administrators bypass every EF tenant query filter, compromising the whole deployment. `SetRole` had the same trust problem (only a hard-coded `!= PlatformAdministrator` check, no matrix, no customer-conversion guard), Identity results were ignored, and changes were unaudited.
+
+**Severity:** Critical. **Root cause:** authorization by UI omission instead of a server-side policy.
+
+**Fix.**
+- New `RolePolicy` (`src/BrokerDesk.Application/RolePolicy.cs`) — explicit server-side matrix:
+  - *PlatformAdministrator* → all roles except `Customer` (customer accounts only via registration/activation);
+  - *AgencyOwner* → AgencyAdministrator, Agent, OperationsOfficer, FinanceOfficer, ClaimsOfficer;
+  - *AgencyAdministrator* → Agent, OperationsOfficer, FinanceOfficer, ClaimsOfficer;
+  - everyone else → nothing (controller policy already requires Owner/Admin/Platform).
+- Unknown roles rejected; target-account protections (`EnsureCanModifyTarget`): non-platform actors cannot touch platform-admin accounts; customer accounts cannot be converted to staff through user administration (even by platform admins — activation only).
+- Tenant ownership enforced on every target (`CanAccessTenantUser`); agency actors are forced into their own tenant at creation.
+- Last active agency owner cannot be demoted/deactivated.
+- Identity operation results checked everywhere (create/role failures surface and self-clean); security stamp bumped on role/activation changes; every privileged change audit-logged.
+- `TenantsController` owner creation hard-codes `AgencyOwner` server-side and now checks Identity results + audits.
+
+**Regression tests (exact assertions, DB-verified):** owner→PlatformAdministrator rejected; admin→AgencyOwner rejected; admin→PlatformAdministrator rejected; owner→create Customer rejected; owner SetRole customer→Agent rejected (roles unchanged); admin A modifying agency B's user rejected (role + active flag unchanged); legitimate owner/admin creations succeed; platform-admin provisioning + legitimate PA-created owner succeed.
+
+## 2. P1 — Tenant isolation completion — FIXED AND TESTED
+
+**2.1 Identity user leakage.** `ApplicationUser` had no tenant filter; several queries were unscoped (`ClaimsController` officers = *all* active users system-wide; `ReportsController.AgentPerformance` = all active users; customer assigned-agent name lookup by bare id). **Fix:** documented strategy — Identity `UserManager` stays global *only* for authentication/confirmation/reset and platform administration; all agency-level user access goes through new `ITenantUserDirectory` (`TenantUserDirectory`, always `TenantId`-predicated) or explicit tenant predicates (staff dropdowns now also role-filtered; reports tenant-predicated). Tests: cross-tenant user modification denied; agent lists contain only own-tenant customers/users.
+
+**2.2 Claims assignment.** Controller offered every active user; `ClaimService.TransitionAsync` accepted any `assignOfficerId`. **Fix (both layers):** dropdown = tenant users with claims-appropriate roles via the directory; service re-validates existence + same tenant (claim's tenant) + active + role (`ClaimsOfficer/AgencyOwner/AgencyAdministrator`), throwing `BusinessException` otherwise. Tests: forged HTTP assignment rejected with claim unchanged; direct service call rejected.
+
+**2.3 Audit-log leakage.** `AuditLog` was unfiltered; `AuditController` loaded the newest 500 rows across all tenants. **Fix:** EF query filter on `AuditLog` (agency actors see only `TenantId == theirs`; tenant-less platform rows visible only to platform administrators) + explicit predicate and DB-level pagination in the viewer. Tests: A cannot see B markers (pages 1–2), B cannot see A markers.
+
+**2.4 Write-side validation.** `SaveChangesAsync` only backfilled empty TenantIds. **Fix:** non-platform actors may not insert rows for another tenant, may not insert without context, and may never change a tracked row's `TenantId` (original-value comparison); violations throw before hitting the DB. Tests: cross-tenant insert and TenantId tampering both rejected.
+
+**2.5 General cross-tenant sweep.** Every `db.Users`/report/dashboard/document/notification query was audited (§2.1 list); intentional platform-wide accesses (login by email, tenant administration, provisioning) are documented in code (`TenantUserDirectory` remarks, `SeedData`, provisioning). Business entities remain filter-enforced; portal queries keep explicit `CustomerId` predicates (404s tested).
+
+## 3. P1 — Deactivated accounts & stale privileges — FIXED AND TESTED
+
+**Verified defect:** middleware cleared tenant context but left the authenticated principal (with role claims) alive. **Fix:** `SecurityStampValidatorOptions.ValidationInterval = Zero` (stamp revalidated every request); deactivation/role changes bump the stamp (`UpdateSecurityStampAsync` in ToggleActive/SetRole); middleware now *signs out* deleted/deactivated users and continues anonymous — protected routes challenge to login, public login/registration unaffected. Tests: victim's existing session dies on next request after deactivation (exact Login redirect); demoted administrator loses `/UsersAdmin` immediately (Login redirect, roles verified in DB).
+
+## 4. P1 — Financial integrity — FIXED AND TESTED
+
+**4.1 Chronology defect.** Commission "prior paid" used `p.Id < payment.Id` on GUIDs. **Fix:** entitlement is computed from the *total* eligible recorded premium for the policy at recognition time (order-independent convergence — a later-dated payment recorded first no longer permanently loses the earlier-dated payment's share), minus already-recognised net (including adjustments), capped at contractual entitlement, inside a transaction with the unique idempotency key as final guard (concurrent losers return the winner). Tests: reverse-order recording converges to exactly 15,000; repeated recognition idempotent; partial pro-rating (25%→3,750).
+
+**4.2 Clawback after settlement.** Void previously flipped only unpaid entries to `Reversed` (no ledger entry) and left paid entries financially intact. **Fix:** `CommissionService.ReverseForVoidedPaymentAsync` runs inside the void transaction: allocations against the entry are reversed (cash becomes unapplied/recoverable), a negative adjustment entry (`ReversesEntryId`, unique `COMM-REV-{id}` key ⇒ no double reversal) and a `CommissionReversal` ledger entry are posted; originals preserved. Summary exposes `ClawbackRecoverable`. Tests: void-before-settlement (ledger + adjustment, re-void rejected); void-after-settlement (entry Paid→allocations reversed→outstanding 0, unapplied = full amount).
+
+**4.3 Carrier-payment allocations.** Whole-entry FIFO marking replaced by persistent `CommissionPaymentAllocation` rows (new entity+migration): partial allocations across entries and multiple payments per entry supported; entry becomes `Paid` only when fully allocated (net of adjustments); surplus stays derived-unapplied on the payment; currency enforced; allocation reversal endpoint (`ReverseAllocationAsync`, audited); entry rows touched for `RowVersion` concurrency detection; statements show allocated/outstanding/unapplied. Tests: 9,000 across two 6,000 entries ⇒ Paid + 3,000/3,000 outstanding; 2,000+5,000 ⇒ Paid with 1,000 unapplied.
+
+**4.4 Currency validation.** Endorsements and claims now require the policy currency (`BusinessException`, no state change — tested). Payments already enforced this; commission derives from policy currency.
+
+**4.5 Overpayment.** Receipts against a policy exceeding outstanding premium are now rejected (no silent negative receivables); exact remainder succeeds (tested). Unlinked receipts remain allowed as unallocated customer receipts; cancelled/lapsed policy payments rejected.
+
+## 5. P1 — Durable notifications — FIXED AND TESTED (at-least-once, honestly documented)
+
+**Verified defect:** load→send→save had a crash window and no multi-worker safety. **Fix (ADR-004 amendment):** atomic DB claiming (`ExecuteUpdate` compare-on-status/attempts) with `ClaimToken` + lease expiry; fenced completion updates; exponential backoff (`NextAttemptAtUtc`); invalid recipients dead-lettered immediately; exhausted attempts (5) dead-lettered; expired leases reclaimable. Generation-side idempotency keys unchanged. **Not claimed:** exactly-once — a crash after SMTP acceptance re-sends on recovery (test proves the duplicate-win­dow behaviour explicitly). Tests: SMTP-down retry state, success, invalid recipient, exhaustion→DeadLettered, claim-token exclusion, expired-lease recovery, crash-window redelivery count = 2, renewal reminder idempotency.
+
+## 6. P1 — Production provisioning — FIXED AND TESTED
+
+**Verified gap:** production DB would start with no roles/first admin (role creation was coupled to demo seeding). **Fix:** `BrokerDesk.Provisioning` CLI ships in the production image (`dotnet /app/provisioning/BrokerDesk.Provisioning.dll`, invoked with `--entrypoint dotnet` — see gotcha in §9), migrates, ensures roles, creates the **first** platform administrator from environment secrets only, refuses any second run (exit 2), never echoes passwords, audit-logs the event. `docs/production-provisioning.md` documents the fresh-install procedure. Tests: weak password rejected/no user; first provision succeeds; second refused; provisioned PA signs in over HTTP on a real PostgreSQL DB and legitimately creates an agency owner; production DB verified to contain 0 tenants/demo users (`1 user, 0 tenants, 8 roles`).
+
+## 7. P2 — Documents, numbers, precision, reporting, registration — FIXED AND TESTED
+
+- **Documents (§9 of brief):** content-signature validation (extension must match magic bytes; text = no-NUL sample), streamed 10 MB cap with counting, canonical content-type derived from signature (client MIME ignored), service-level linked-entity authorization (tenant + customer ownership), blob deletion when metadata persistence fails, separator-boundary path containment in `LocalDocumentStorage`. Tests cover each. *Malware scanning remains a commercial deployment requirement — not implemented, not claimed.*
+- **Numbers (§10):** `TenantSequence` table + `NumberService` (transactional atomic `ExecuteUpdate` increment under row lock, initialised from current max suffix, unique indexes as final guard) replaces every `Count()+1` (quotation/proposal/policy/payment/claim; seed uses explicit counters). Concurrent-allocation test: 16 parallel allocations on a file DB ⇒ 16 distinct `RC-#####` values.
+- **Precision (§11):** money `numeric(18,2)`; percentages + `RatePerThousandOfSumInsured` `numeric(9,4)` via `SecurityAndFinancialRemediation` migration (Up/Down verified). Model-metadata test + PostgreSQL round-trip test (`12.3456`/`1.2345` persist exactly).
+- **Reporting (§12):** agent-performance users tenant-predicated; CSV cells escaped everywhere + spreadsheet formula-injection neutralisation (leading `=`/`+`/`-`/`@`); premium export uses names, not internal GUIDs; commission summaries rebuilt on allocations/adjustments (per-currency, reconciled — ledger test asserts premium & earned nets after corrections).
+- **Registration (§13):** self-registration now creates *inactive + unconfirmed* accounts, queues a confirmation link (ownership proof via `ConfirmEmail`) and notifies agency owners; agency activation precedes first sign-in; duplicate-email response neutralised. Flow fully regression-tested (register → cannot login → confirm → still inactive → owner activates → portal works). Onboarding model documented in README/docs.
+
+## 8. Architecture/code quality (§14) — PARTIALLY MITIGATED
+
+No rewrite: focused fixes only (warnings eliminated — build reports **0 CS warnings**). `IApplicationDbContext.CurrentTransaction` was added so commission reversal can join the caller's transaction instead of nesting. Known retained v1 traits (documented, not hidden): `DbSet` exposure in Application (ADR-001 pragmatic exception), in-memory list materialisation in a few dashboard/report paths (bounded by tenant + date ranges), audit writes as a follow-up save in some services. No CQRS/repository framework introduced.
+
+## 9. Docker & CI (§8/§16) — FIXED AND TESTED (local) / CI run linked below
+
+**Verified defects:** dev container fixed UID 1000 vs Actions runner ownership (`/work/.../obj` permission denied); `dotnet restore || true` masked failures; CI could pass on SQLite only. **Fixes:**
+- `docker-compose.yml`: web runs as `${DEV_UID:-1000}:${DEV_GID:-1000}`; `Dockerfile.dev` keeps HOME/NuGet under a world-writable `/tmp/app-home` (password-entry independent), restores honestly at build (no `|| true`) and chmods the NuGet home after the build-time restore (root-created files were the local recurrence).
+- CI: checkout → production-image build → dev stack up as runner UID → health wait → migration-history assertion on PostgreSQL → full SQLite suite → **PostgreSQL smoke** (dedicated DB: migrations, precision, financial round-trip, sequences) → production-image smoke (health, login page, one-time provisioning CLI, duplicate refusal) → logs on failure → teardown.
+- Found-in-testing gotcha (fixed everywhere): CLI invocation must use `--entrypoint dotnet`; passing `dotnet …` as args to the image ENTRYPOINT starts the web app instead (hung locally, caught and fixed before CI).
+
+## 10. Test execution (evidence)
+
+All commands run inside Docker (`docker compose exec web …`); host has no .NET.
+
+| Suite | Result |
+|---|---|
+| Unit (19) | ✅ Passed |
+| Integration original (11) | ✅ Passed |
+| Security regression (new) | ✅ Passed (in 54-test integration run) |
+| Financial regression (new) | ✅ Passed |
+| Ops regression: notifications + documents (new) | ✅ Passed |
+| E2E workflows (5, unchanged scenarios) | ✅ Passed |
+| **Total default suite** | **78 passed, 0 failed** |
+| PostgreSQL smoke (real provider, dedicated DB) | ✅ Passed (1/1) |
+| Production image: build + provisioning (exit 0, repeat exit 2) + PA login + health | ✅ Verified locally |
+| Fresh dev stack (new Dockerfile/compose): migrations ×2, seed counts, login | ✅ Verified locally |
+| Compiler warnings | 0 |
+
+GitHub Actions final run: **<LINK_AFTER_PUSH>** — status updated in the follow-up commit once green. Local green ≠ remote green is treated as incomplete by definition (§16 of the brief); this report does not claim completion until that run passes.
+
+## 11. Files changed (summary)
+
+- **Application:** `RolePolicy.cs` (new), `NumberService.cs` (new), `CommissionService.cs`, `PaymentService.cs`, `OperationsServices.cs` (claims currency/assignee, notification dispatch, document upload), `ProposalPolicyService.cs`, `QuotationService.cs`, `Abstractions.cs` (allocations/sequences DbSets, `ITenantUserDirectory`, `CurrentTransaction`).
+- **Domain:** `Entities.cs` (allocations, sequences, clawback + dispatch fields), `Enums.cs` (notification Processing/DeadLettered).
+- **Infrastructure:** `AppDbContext.cs` (precision, audit filter, write-side validation, new configs), `TenantUserDirectory.cs` (new), `Provisioning.cs` (new), `ExternalServices.cs` (path containment), `SeedData.cs` (allocations, explicit numbering), `DependencyInjection.cs`.
+- **Web:** `Program.cs` (stamp interval), `TenantContextMiddleware.cs` (sign-out), `AdminControllers.cs` (role matrix enforcement, audits, last-owner, audit paging), `AccountControllers` registration/confirmation, `FinanceControllers.cs` (officer scoping, statement allocations), `OperationsControllers.cs` (report tenancy, CSV export), `CrmControllers.cs` (CSV formula guard, staff scoping), views (role span/selects, commissions, statement, confirm-email).
+- **Provisioning CLI:** `src/BrokerDesk.Provisioning/` (new project, added to solution + production image).
+- **Ops:** `Dockerfile`, `docker/Dockerfile.dev`, `docker-compose.yml`, `.github/workflows/ci.yml`, migration `20261212130011_SecurityAndFinancialRemediation`.
+- **Tests:** `SecurityRegressionTests.cs`, `FinancialRegressionTests.cs`, `OpsRegressionTests.cs`, `PostgresSmokeTests.cs` (new); tightened exact assertions in `IntegrationTests.cs`; seed extended in test infrastructure (both suites).
+- **Docs:** this report, `docs/production-provisioning.md` (new), ADR-004 amendment, `docs/security-overview.md`, `docs/known-limitations.md`, `IMPLEMENTATION_STATUS.md`.
+
+## 12. Remaining risks / open items (honest)
+
+- **At-least-once email** delivery window (documented §5) — PARTIALLY MITIGATED by design; exactly-once is impossible with SMTP and is not claimed.
+- **Malware scanning** of uploads — OPEN for commercial deployment (signature validation only). **Multi-replica storage** (local volume) — OPEN (interface ready). **Carrier/bank integrations, filed rating/tax, AV, TLS termination** — deployment work, out of remediation scope.
+- **Concurrent commission allocation** relies on entry row-version touches + transactions (PostgreSQL row locks); proven on SQLite + PostgreSQL round-trips, not load-tested.
+- **CI green** is the outstanding gate at time of writing (see §10 link); if Actions surfaces environment-specific failures they will be fixed and re-pushed rather than papered over.
+
+No finding above is marked complete without a passing regression test or a verified runtime check. No regulatory-compliance or production-readiness claim is made.

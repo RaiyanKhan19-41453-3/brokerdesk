@@ -9,7 +9,7 @@ public sealed record OptionCalculateInput(Guid CarrierId, Guid? ProductId, decim
 
 public sealed record OptionManualInput(Guid CarrierId, string? CarrierQuoteReference, decimal BasePremium, decimal AddOnPremium, decimal PolicyFee, decimal TaxRatePercent, decimal DeductibleAmount, decimal CoverageLimit, string? CoverageNotes, string? ExclusionsNotes, DateTime ValidUntilUtc);
 
-public sealed class QuotationService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog)
+public sealed class QuotationService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog, NumberService numbers)
 {
     public async Task<List<Quotation>> SearchAsync(string? search, QuotationStatus? status, CancellationToken ct = default)
     {
@@ -40,11 +40,11 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
         var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == input.CustomerId, ct)
             ?? throw new BusinessException("Customer was not found.");
         var tenantId = guard;
-        var count = await db.Quotations.CountAsync(q => q.TenantId == tenantId, ct);
+        var number = await numbers.NextAsync(NumberService.Quotation, "QT", () => numbers.MaxQuotationSuffixAsync(ct), ct);
         var quotation = new Quotation
         {
             TenantId = tenantId,
-            Number = $"QT-{count + 1:D5}",
+            Number = number,
             CustomerId = customer.Id, ProductId = input.ProductId, BusinessLine = input.BusinessLine,
             SumInsured = input.SumInsured, CurrencyCode = input.CurrencyCode.Trim().ToUpperInvariant(),
             RiskSummary = input.RiskSummary, DesiredStartDateUtc = DateTime.SpecifyKind(input.DesiredStartDateUtc, DateTimeKind.Utc),

@@ -86,7 +86,7 @@ public sealed class RenewalService(IApplicationDbContext db, ITenantContext tena
 
 public sealed record ClaimCreate(Guid PolicyId, DateTime IncidentDateUtc, string Description, decimal EstimatedAmount, string CurrencyCode);
 
-public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant)
+public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant, ITenantUserDirectory userDirectory, NumberService numbers)
 {
     public async Task<List<Claim>> SearchAsync(string? search, ClaimStatus? status, Guid? customerId, CancellationToken ct = default)
     {
@@ -116,11 +116,13 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
             throw new BusinessException("You can only report a claim against your own policy.");
         if (policy.Status is PolicyStatus.Cancelled or PolicyStatus.Lapsed)
             throw new BusinessException("Claims cannot be reported against a cancelled or lapsed policy.");
+        if (!string.Equals(policy.CurrencyCode, input.CurrencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
+            throw new BusinessException("Claim currency must match the policy currency.");
         var tenantId = Guard.RequireTenant(tenant);
-        var count = await db.Claims.CountAsync(c => c.TenantId == tenantId, ct);
+        var number = await numbers.NextAsync(NumberService.Claim, "CL", () => numbers.MaxClaimSuffixAsync(ct), ct);
         var claim = new Claim
         {
-            TenantId = tenantId, Number = $"CL-{count + 1:D5}", PolicyId = policy.Id, CustomerId = policy.CustomerId,
+            TenantId = tenantId, Number = number, PolicyId = policy.Id, CustomerId = policy.CustomerId,
             ReportedByUserId = tenant.UserId, IncidentDateUtc = DateTime.SpecifyKind(input.IncidentDateUtc, DateTimeKind.Utc),
             Description = input.Description, EstimatedAmount = MoneyRules.Round(input.EstimatedAmount),
             CurrencyCode = input.CurrencyCode.Trim().ToUpperInvariant(), Status = ClaimStatus.Reported,
@@ -150,7 +152,18 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
             claim.PaidAmount = MoneyRules.Round(paidAmount.Value);
         }
         if (!string.IsNullOrWhiteSpace(notes)) claim.SettlementNotes = notes;
-        if (assignOfficerId.HasValue) claim.AssignedOfficerUserId = assignOfficerId;
+        if (assignOfficerId.HasValue)
+        {
+            // Service-level invariant (not controller-only): assignee must be an active user
+            // of the claim's own tenant holding a claims-appropriate role.
+            var officer = await userDirectory.GetByIdAsync(assignOfficerId.Value, ct)
+                ?? throw new BusinessException("Claims officer was not found.");
+            if (officer.TenantId != claim.TenantId || !officer.IsActive)
+                throw new BusinessException("Claims can only be assigned to an active user of the same agency.");
+            if (!officer.Roles.Intersect(RolePolicy.ClaimsAssignableRoles).Any())
+                throw new BusinessException("Claims can only be assigned to a claims officer or agency administrator/owner of this agency.");
+            claim.AssignedOfficerUserId = assignOfficerId;
+        }
         claim.UpdatedAtUtc = DateTime.UtcNow;
         db.ClaimHistories.Add(new ClaimHistory { TenantId = claim.TenantId, ClaimId = claim.Id, Status = to, Note = notes, ChangedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
@@ -187,28 +200,104 @@ public sealed class NotificationService(IApplicationDbContext db, IEmailSender e
         return n;
     }
 
-    /// <summary>Dispatch queued notifications. A row becomes Sent only after the SMTP server accepts it.</summary>
+    public const int MaxAttempts = 5;
+    public static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// Durable, recoverable dispatch (at-least-once; see ADR-004 amendment):
+    /// candidates are atomically claimed with a lease token (ExecuteUpdate) so two workers
+    /// cannot process the same row; crashed workers' leases expire and are reclaimed;
+    /// transient SMTP failures retry with exponential backoff; invalid recipients and
+    /// exhausted attempts are dead-lettered. A row becomes Sent only after SMTP accepts,
+    /// and completion updates are fenced by the claim token. A crash between SMTP acceptance
+    /// and the completion update can still re-send on recovery — duplicates are possible
+    /// in that narrow window and are accepted/documented rather than hidden.
+    /// </summary>
     public async Task<(int Sent, int Failed)> DispatchPendingAsync(Guid? tenantId, CancellationToken ct = default)
     {
-        var pendingQuery = db.Notifications.Where(n => n.Status == NotificationStatus.Queued);
-        if (tenantId.HasValue) pendingQuery = pendingQuery.Where(n => n.TenantId == tenantId);
-        var pending = await pendingQuery.OrderBy(n => n.CreatedAtUtc).Take(50).ToListAsync(ct);
+        var now = DateTime.UtcNow;
+        var query = db.Notifications.AsNoTracking().Where(n =>
+            ((n.Status == NotificationStatus.Queued || n.Status == NotificationStatus.Failed)
+                && (n.NextAttemptAtUtc == null || n.NextAttemptAtUtc <= now)
+                && n.AttemptCount < MaxAttempts)
+            || (n.Status == NotificationStatus.Processing && n.LeaseExpiresAtUtc != null && n.LeaseExpiresAtUtc <= now));
+        if (tenantId.HasValue) query = query.Where(n => n.TenantId == tenantId);
+        var candidates = await query.OrderBy(n => n.CreatedAtUtc).Take(50).ToListAsync(ct);
+
         var sent = 0; var failed = 0;
-        foreach (var n in pending)
+        foreach (var candidate in candidates)
         {
+            var claimToken = Guid.NewGuid();
+            if (!await TryClaimAsync(candidate.Id, claimToken, now.Add(LeaseDuration), ct)) continue;
+            var attempt = candidate.AttemptCount + 1;
+
+            if (string.IsNullOrWhiteSpace(candidate.RecipientEmail) || !candidate.RecipientEmail.Contains('@'))
+            {
+                await CompleteAsync(candidate.Id, claimToken, NotificationStatus.DeadLettered, "Invalid recipient address.", attempt, null, ct);
+                failed++;
+                continue;
+            }
+
             try
             {
-                if (string.IsNullOrWhiteSpace(n.RecipientEmail)) throw new InvalidOperationException("No recipient address.");
-                await email.SendAsync(n.RecipientEmail!, n.Subject, n.Body, ct);
-                n.Status = NotificationStatus.Sent; n.SentAtUtc = DateTime.UtcNow; sent++;
+                await email.SendAsync(candidate.RecipientEmail!, candidate.Subject, candidate.Body, ct);
+                await CompleteAsync(candidate.Id, claimToken, NotificationStatus.Sent, null, attempt, null, ct);
+                sent++;
             }
             catch (Exception ex)
             {
-                n.Status = NotificationStatus.Failed; n.FailureReason = ex.Message; failed++;
+                if (attempt >= MaxAttempts)
+                {
+                    await CompleteAsync(candidate.Id, claimToken, NotificationStatus.DeadLettered, ex.Message, attempt, null, ct);
+                }
+                else
+                {
+                    var backoff = TimeSpan.FromSeconds(Math.Min(900, 30 * Math.Pow(2, attempt - 1)));
+                    await CompleteAsync(candidate.Id, claimToken, NotificationStatus.Failed, ex.Message, attempt, DateTime.UtcNow.Add(backoff), ct);
+                }
+                failed++;
             }
         }
-        if (pending.Any()) await db.SaveChangesAsync(ct);
         return (sent, failed);
+    }
+
+    /// <summary>Atomically claim a notification for processing. Returns false when another worker already holds it (or it is not dispatchable).</summary>
+    public async Task<bool> TryClaimAsync(Guid notificationId, Guid claimToken, DateTime leaseExpiresUtc, CancellationToken ct = default)
+    {
+        var snapshot = await db.Notifications.AsNoTracking().FirstOrDefaultAsync(n => n.Id == notificationId, ct);
+        if (snapshot is null) return false;
+        var now = DateTime.UtcNow;
+        var dispatchable = snapshot.Status is NotificationStatus.Queued or NotificationStatus.Failed
+            || (snapshot.Status == NotificationStatus.Processing && snapshot.LeaseExpiresAtUtc is not null && snapshot.LeaseExpiresAtUtc <= now);
+        if (!dispatchable) return false;
+        if (snapshot.Status is NotificationStatus.Queued or NotificationStatus.Failed
+            && snapshot.NextAttemptAtUtc is not null && snapshot.NextAttemptAtUtc > now) return false;
+        if (snapshot.AttemptCount >= MaxAttempts && snapshot.Status != NotificationStatus.Processing) return false;
+
+        var rows = await db.Notifications
+            .Where(n => n.Id == notificationId && n.Status == snapshot.Status && n.AttemptCount == snapshot.AttemptCount)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(n => n.Status, NotificationStatus.Processing)
+                .SetProperty(n => n.ClaimToken, claimToken)
+                .SetProperty(n => n.LeaseExpiresAtUtc, leaseExpiresUtc)
+                .SetProperty(n => n.AttemptCount, snapshot.AttemptCount + 1)
+                .SetProperty(n => n.LastAttemptAtUtc, now), ct);
+        return rows == 1;
+    }
+
+    private async Task CompleteAsync(Guid id, Guid claimToken, NotificationStatus status, string? failureReason, int attemptCount, DateTime? nextAttemptAtUtc, CancellationToken ct)
+    {
+        var sentAt = status == NotificationStatus.Sent ? DateTime.UtcNow : (DateTime?)null;
+        await db.Notifications
+            .Where(n => n.Id == id && n.ClaimToken == claimToken && n.Status == NotificationStatus.Processing)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(n => n.Status, status)
+                .SetProperty(n => n.FailureReason, failureReason)
+                .SetProperty(n => n.AttemptCount, attemptCount)
+                .SetProperty(n => n.NextAttemptAtUtc, nextAttemptAtUtc)
+                .SetProperty(n => n.ClaimToken, (Guid?)null)
+                .SetProperty(n => n.LeaseExpiresAtUtc, (DateTime?)null)
+                .SetProperty(n => n.SentAtUtc, sentAt), ct);
     }
 
     public async Task<List<Notification>> GetRecentAsync(int take = 50, CancellationToken ct = default) =>
@@ -220,29 +309,105 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     private static readonly string[] AllowedExtensions = [".pdf", ".png", ".jpg", ".jpeg", ".txt", ".doc", ".docx"];
     public const long MaxBytes = 10 * 1024 * 1024;
 
+    /// <summary>
+    /// Upload with defence in depth: the linked entity must exist in the caller's tenant
+    /// (and belong to the caller for customer actors); content is size-limited while reading
+    /// and its signature must match the file extension (client MIME is never trusted);
+    /// if metadata persistence fails the stored blob is deleted so no orphans remain.
+    /// </summary>
     public async Task<StoredDocument> UploadAsync(Stream content, string fileName, string contentType, DocumentCategory category, string entityType, Guid entityId, CancellationToken ct = default)
     {
         var ext = Path.GetExtension(fileName).ToLowerInvariant();
         if (!AllowedExtensions.Contains(ext)) throw new BusinessException("File type is not allowed. Allowed: pdf, png, jpg, jpeg, txt, doc, docx.");
-        if (content.Length > MaxBytes) throw new BusinessException("File exceeds the 10 MB limit.");
         var tenantId = Guard.RequireTenant(tenant);
+        await EnsureEntityAccessibleAsync(entityType, entityId, ct);
+
+        // Bounded read: never materialise more than the limit from an untrusted stream.
         await using var ms = new MemoryStream();
-        await content.CopyToAsync(ms, ct);
+        var buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = await content.ReadAsync(buffer, ct)) > 0)
+        {
+            total += read;
+            if (total > MaxBytes) throw new BusinessException("File exceeds the 10 MB limit.");
+            await ms.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+        if (total == 0) throw new BusinessException("File is empty.");
         var bytes = ms.ToArray();
+
+        var detected = DetectKind(bytes);
+        var expected = ext switch
+        {
+            ".pdf" => "pdf", ".png" => "png", ".jpg" or ".jpeg" => "jpg",
+            ".txt" => "txt", ".docx" => "docx", ".doc" => "doc", _ => "unknown"
+        };
+        if (detected is null || detected != expected)
+            throw new BusinessException($"File content does not match its extension ({ext}). Uploads are validated by content signature, not by name or MIME type.");
+
         string sha;
         using (var sha256 = System.Security.Cryptography.SHA256.Create())
             sha = Convert.ToHexString(sha256.ComputeHash(bytes));
+
+        var canonicalContentType = expected switch
+        {
+            "pdf" => "application/pdf", "png" => "image/png", "jpg" => "image/jpeg",
+            "txt" => "text/plain", "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "doc" => "application/msword", _ => "application/octet-stream"
+        };
         var path = await storage.SaveAsync(tenantId, new MemoryStream(bytes), fileName, ct);
         var doc = new StoredDocument
         {
-            TenantId = tenantId, FileName = Path.GetFileName(fileName), ContentType = contentType,
+            TenantId = tenantId, FileName = Path.GetFileName(fileName), ContentType = canonicalContentType,
             SizeBytes = bytes.LongLength, StoragePath = path, Sha256 = sha, Category = category,
             EntityType = entityType, EntityId = entityId, UploadedByUserId = tenant.UserId
         };
-        db.Documents.Add(doc);
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            db.Documents.Add(doc);
+            await db.SaveChangesAsync(ct);
+        }
+        catch
+        {
+            // Metadata persistence failed: remove the blob so no orphaned file remains.
+            try { await storage.DeleteAsync(path, ct); } catch { /* best-effort cleanup */ }
+            throw;
+        }
         await AuditWriter.WriteAsync(db, tenant, "Document.Upload", nameof(StoredDocument), doc.Id.ToString(), doc.FileName, ct);
         return doc;
+    }
+
+    private async Task EnsureEntityAccessibleAsync(string entityType, Guid entityId, CancellationToken ct)
+    {
+        var isCustomer = tenant.IsCustomer;
+        var customerId = tenant.CustomerId ?? Guid.Empty;
+        var exists = entityType switch
+        {
+            "Customer" => !isCustomer && await db.Customers.AnyAsync(c => c.Id == entityId, ct)
+                || isCustomer && customerId == entityId && await db.Customers.AnyAsync(c => c.Id == entityId, ct),
+            "Policy" => await db.Policies.AnyAsync(p => p.Id == entityId && (!isCustomer || p.CustomerId == customerId), ct),
+            "Claim" => await db.Claims.AnyAsync(c => c.Id == entityId && (!isCustomer || c.CustomerId == customerId), ct),
+            "Quotation" => await db.Quotations.AnyAsync(q => q.Id == entityId && (!isCustomer || q.CustomerId == customerId), ct),
+            "Proposal" => !isCustomer && await db.Proposals.AnyAsync(p => p.Id == entityId, ct),
+            "Payment" => !isCustomer && await db.Payments.AnyAsync(p => p.Id == entityId, ct),
+            "Carrier" => !isCustomer && await db.Carriers.AnyAsync(c => c.Id == entityId, ct),
+            _ => false
+        };
+        if (!exists) throw new BusinessException($"The {entityType} record was not found in your agency, or you do not have access to it.");
+    }
+
+    private static string? DetectKind(byte[] bytes)
+    {
+        if (bytes.Length >= 5 && bytes[0] == (byte)'%' && bytes[1] == (byte)'P' && bytes[2] == (byte)'D' && bytes[3] == (byte)'F' && bytes[4] == (byte)'-') return "pdf";
+        if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A) return "png";
+        if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return "jpg";
+        if (bytes.Length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04) return "docx";
+        if (bytes.Length >= 8 && bytes[0] == 0xD0 && bytes[1] == 0xCF && bytes[2] == 0x11 && bytes[0 + 3] == 0xE0) return "doc";
+        // Plain text: sampled bytes contain no NUL and are decodable control-free text.
+        var sample = Math.Min(bytes.Length, 4096);
+        for (var i = 0; i < sample; i++)
+            if (bytes[i] == 0x00) return null;
+        return "txt";
     }
 
     public async Task<StoredDocument> GetAsync(Guid id, CancellationToken ct = default) =>

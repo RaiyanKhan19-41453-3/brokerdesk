@@ -154,11 +154,13 @@ public static class SeedData
         await db.SaveChangesAsync(ct);
 
         // Payments + ledger + commissions for full/partial payments.
+        var paymentSeq = 0;
         async Task<Payment> AddPayment(Customer cust, Policy policy, decimal amount, int daysAgo, string reference, bool recognizeCommission)
         {
+            paymentSeq++;
             var payment = new Payment
             {
-                TenantId = tid, ReceiptNumber = $"RC-{db.Payments.Count(p => p.TenantId == tid) + 1:D5}",
+                TenantId = tid, ReceiptNumber = $"RC-{paymentSeq:D5}",
                 CustomerId = cust.Id, PolicyId = policy.Id, Amount = amount, CurrencyCode = "BDT",
                 Method = PaymentMethod.BankTransfer, Reference = reference,
                 PaymentDateUtc = now.AddDays(-daysAgo), Status = PaymentStatus.Recorded,
@@ -205,7 +207,11 @@ public static class SeedData
             var cp = new CommissionPayment { TenantId = tid, CarrierId = carriers[0].Id, Amount = total, CurrencyCode = "BDT", PaymentDateUtc = now.AddDays(-20), Reference = "DEMO-COMM-001", RecordedByUserId = finance?.Id };
             db.CommissionPayments.Add(cp);
             db.LedgerEntries.Add(new FinancialLedgerEntry { TenantId = tid, Type = LedgerEntryType.CommissionPaid, Amount = total, CurrencyCode = "BDT", ReferenceType = nameof(CommissionPayment), ReferenceId = cp.Id, Description = "Commission received from Padma General (Demo)" });
-            foreach (var e in padmaEntries) { e.Status = CommissionStatus.Paid; e.PaidAtUtc = now.AddDays(-20); }
+            foreach (var e in padmaEntries)
+            {
+                e.Status = CommissionStatus.Paid; e.PaidAtUtc = now.AddDays(-20);
+                db.CommissionPaymentAllocations.Add(new CommissionPaymentAllocation { TenantId = tid, CommissionPaymentId = cp.Id, CommissionEntryId = e.Id, Amount = e.Amount, CurrencyCode = "BDT", CreatedAtUtc = now.AddDays(-20) });
+            }
             await db.SaveChangesAsync(ct);
         }
 

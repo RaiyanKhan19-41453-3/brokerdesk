@@ -124,7 +124,7 @@ public class NotificationsController(NotificationService service) : Controller
 }
 
 [Authorize(Policy = "ReportsAccess")]
-public class ReportsController(AppDbContext db, PaymentService payments, CommissionService commissions) : Controller
+public class ReportsController(AppDbContext db, PaymentService payments, CommissionService commissions, ITenantContext tenantContext) : Controller
 {
     public IActionResult Index()
     {
@@ -169,7 +169,9 @@ public class ReportsController(AppDbContext db, PaymentService payments, Commiss
 
     public async Task<IActionResult> AgentPerformance(CancellationToken ct = default)
     {
-        var users = await db.Users.AsNoTracking().Where(u => u.IsActive).OrderBy(u => u.FullName).ToListAsync(ct);
+        var users = await db.Users.AsNoTracking()
+            .Where(u => u.IsActive && (tenantContext.IsPlatformAdmin || u.TenantId == tenantContext.TenantId))
+            .OrderBy(u => u.FullName).ToListAsync(ct);
         var policies = await db.Policies.AsNoTracking().ToListAsync(ct);
         var commission = await db.CommissionEntries.AsNoTracking().ToListAsync(ct);
         var rows = users.Select(u => new
@@ -202,11 +204,13 @@ public class ReportsController(AppDbContext db, PaymentService payments, Commiss
     public async Task<IActionResult> ExportPremium(DateTime? from, DateTime? to, CancellationToken ct = default)
     {
         var (fromUtc, toUtc) = Range(from, to);
-        var policies = await db.Policies.AsNoTracking().Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc).ToListAsync(ct);
+        var policies = await db.Policies.AsNoTracking()
+            .Include(p => p.Customer).Include(p => p.Carrier)
+            .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc).ToListAsync(ct);
         var sb = new StringBuilder();
-        sb.AppendLine("Policy,CustomerId,CarrierId,Premium,Currency,Status,Start,End");
+        sb.AppendLine("Policy,Customer,Carrier,Premium,Currency,Status,Start,End");
         foreach (var p in policies)
-            sb.AppendLine(string.Join(",", p.Number, p.CustomerId, p.CarrierId, p.Premium, p.CurrencyCode, p.Status, p.StartDateUtc.ToString("yyyy-MM-dd"), p.EndDateUtc.ToString("yyyy-MM-dd")));
+            sb.AppendLine(string.Join(",", CustomersController.Csv(p.Number), CustomersController.Csv(p.Customer?.DisplayName), CustomersController.Csv(p.Carrier?.Name), p.Premium.ToString(System.Globalization.CultureInfo.InvariantCulture), CustomersController.Csv(p.CurrencyCode), p.Status, p.StartDateUtc.ToString("yyyy-MM-dd"), p.EndDateUtc.ToString("yyyy-MM-dd")));
         return File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", "premium-production.csv");
     }
 

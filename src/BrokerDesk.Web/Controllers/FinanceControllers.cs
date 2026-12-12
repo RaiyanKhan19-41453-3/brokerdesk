@@ -132,6 +132,9 @@ public class CommissionsController(CommissionService service, CatalogService cat
         ViewData["Carrier"] = carrier;
         ViewData["Entries"] = await service.SearchAsync(null, carrierId, ct);
         ViewData["Payments"] = await db.CommissionPayments.AsNoTracking().Where(p => p.CarrierId == carrierId).OrderByDescending(p => p.PaymentDateUtc).ToListAsync(ct);
+        ViewData["Allocations"] = await db.CommissionPaymentAllocations.AsNoTracking()
+            .Where(a => a.CommissionPayment!.CarrierId == carrierId)
+            .OrderByDescending(a => a.CreatedAtUtc).ToListAsync(ct);
         ViewData["Title"] = $"Commission statement — {carrier.Name}";
         return View();
     }
@@ -169,7 +172,7 @@ public class RenewalsController(RenewalService renewals, NotificationService not
 }
 
 [Authorize(Policy = "ClaimsAccess")]
-public class ClaimsController(ClaimService service, AppDbContext db, NotificationService notifications) : Controller
+public class ClaimsController(ClaimService service, AppDbContext db, NotificationService notifications, ITenantUserDirectory userDirectory, ITenantContext tenantContext) : Controller
 {
     public async Task<IActionResult> Index(ClaimStatus? status, int page = 1, CancellationToken ct = default)
     {
@@ -214,7 +217,9 @@ public class ClaimsController(ClaimService service, AppDbContext db, Notificatio
         {
             var claim = await service.GetAsync(id, ct);
             ViewData["Documents"] = await db.Documents.AsNoTracking().Where(d => d.EntityType == "Claim" && d.EntityId == id).OrderByDescending(d => d.CreatedAtUtc).ToListAsync(ct);
-            ViewData["Officers"] = await db.Users.AsNoTracking().Where(u => u.IsActive).OrderBy(u => u.FullName).ToListAsync(ct);
+            // Tenant-scoped, role-appropriate assignees only (service re-validates on assignment).
+            var tenantIdForOfficers = tenantContext.TenantId ?? Guid.Empty;
+            ViewData["Officers"] = await userDirectory.ListTenantUsersAsync(tenantIdForOfficers, activeOnly: true, roles: RolePolicy.ClaimsAssignableRoles, ct);
             ViewData["Title"] = $"Claim {claim.Number}";
             return View(claim);
         }

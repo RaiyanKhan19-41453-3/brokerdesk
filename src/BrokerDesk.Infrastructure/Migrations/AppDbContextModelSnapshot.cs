@@ -17,7 +17,7 @@ namespace BrokerDesk.Infrastructure.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.1")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -210,7 +210,7 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<decimal>("Percent")
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<Guid?>("ProductId")
                         .HasColumnType("uuid");
@@ -271,10 +271,13 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("uuid");
 
                     b.Property<decimal>("RatePercent")
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<DateTime?>("RecognizedAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ReversesEntryId")
+                        .HasColumnType("uuid");
 
                     b.Property<byte[]>("RowVersion")
                         .IsConcurrencyToken()
@@ -301,6 +304,8 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .IsUnique();
 
                     b.HasIndex("PolicyId");
+
+                    b.HasIndex("ReversesEntryId");
 
                     b.HasIndex("TenantId", "Status", "CarrierId");
 
@@ -347,6 +352,52 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("CommissionPayments");
+                });
+
+            modelBuilder.Entity("BrokerDesk.Domain.CommissionPaymentAllocation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid>("CommissionEntryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("CommissionPaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CurrencyCode")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ReversalReason")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("ReversedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ReversedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CommissionEntryId");
+
+                    b.HasIndex("CommissionPaymentId");
+
+                    b.ToTable("CommissionPaymentAllocations");
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.Customer", b =>
@@ -616,10 +667,10 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<decimal>("DeductiblePercent")
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<decimal>("DefaultCommissionPercent")
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<decimal>("DefaultSumInsured")
                         .HasColumnType("numeric(18,2)");
@@ -653,7 +704,7 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("numeric(18,2)");
 
                     b.Property<decimal>("RatePerThousandOfSumInsured")
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
@@ -676,6 +727,9 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Body")
                         .IsRequired()
                         .HasColumnType("text");
@@ -683,6 +737,9 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.Property<string>("Channel")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<Guid?>("ClaimToken")
+                        .HasColumnType("uuid");
 
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -696,6 +753,15 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.Property<string>("IdempotencyKey")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<DateTime?>("LastAttemptAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LeaseExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("NextAttemptAtUtc")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("RecipientEmail")
                         .HasColumnType("text");
@@ -729,6 +795,8 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasIndex("IdempotencyKey")
                         .IsUnique();
+
+                    b.HasIndex("Status", "NextAttemptAtUtc");
 
                     b.ToTable("Notifications");
                 });
@@ -1260,7 +1328,7 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("numeric(18,2)");
 
                     b.Property<decimal>("TaxRatePercent")
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
@@ -1360,8 +1428,7 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("text");
 
                     b.Property<decimal>("DefaultTaxRatePercent")
-                        .HasPrecision(18, 2)
-                        .HasColumnType("numeric(18,2)");
+                        .HasColumnType("numeric(9,4)");
 
                     b.Property<bool>("IsActive")
                         .HasColumnType("boolean");
@@ -1390,6 +1457,36 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .IsUnique();
 
                     b.ToTable("Tenants");
+                });
+
+            modelBuilder.Entity("BrokerDesk.Domain.TenantSequence", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("NextValue")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SequenceName")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "SequenceName")
+                        .IsUnique();
+
+                    b.ToTable("TenantSequences");
                 });
 
             modelBuilder.Entity("BrokerDesk.Infrastructure.ApplicationUser", b =>
@@ -1650,6 +1747,25 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.Navigation("Policy");
                 });
 
+            modelBuilder.Entity("BrokerDesk.Domain.CommissionPaymentAllocation", b =>
+                {
+                    b.HasOne("BrokerDesk.Domain.CommissionEntry", "CommissionEntry")
+                        .WithMany()
+                        .HasForeignKey("CommissionEntryId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("BrokerDesk.Domain.CommissionPayment", "CommissionPayment")
+                        .WithMany("Allocations")
+                        .HasForeignKey("CommissionPaymentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("CommissionEntry");
+
+                    b.Navigation("CommissionPayment");
+                });
+
             modelBuilder.Entity("BrokerDesk.Domain.InsuranceProduct", b =>
                 {
                     b.HasOne("BrokerDesk.Domain.InsuranceCarrier", "Carrier")
@@ -1876,6 +1992,11 @@ namespace BrokerDesk.Infrastructure.Migrations
             modelBuilder.Entity("BrokerDesk.Domain.Claim", b =>
                 {
                     b.Navigation("History");
+                });
+
+            modelBuilder.Entity("BrokerDesk.Domain.CommissionPayment", b =>
+                {
+                    b.Navigation("Allocations");
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.Policy", b =>

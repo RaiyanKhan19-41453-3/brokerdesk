@@ -6,17 +6,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends postgresql-clie
     && rm -rf /var/lib/apt/lists/* \
     && dotnet tool install --tool-path /opt/ef-tools dotnet-ef --version 10.0.16
 
+# The container runs as the host user's UID/GID (see docker-compose `user:`), so bind-mounted
+# sources stay writable on any host/CI runner. HOME/NuGet therefore live in a world-writable
+# /tmp location independent of the caller's passwd entry.
 ENV PATH="/opt/ef-tools:${PATH}" \
     DOTNET_USE_POLLING_FILE_WATCHER=true \
-    ASPNETCORE_URLS=http://+:8080
+    ASPNETCORE_URLS=http://+:8080 \
+    HOME=/tmp/app-home \
+    DOTNET_CLI_HOME=/tmp/app-home \
+    NUGET_PACKAGES=/tmp/app-home/.nuget/packages
+
+RUN mkdir -p /tmp/app-home/.nuget/packages /data/documents /data/dataprotection \
+    && chmod -R 0777 /tmp/app-home /data
 
 WORKDIR /work
 COPY BrokerDesk.slnx ./
 COPY src/ ./src/
 COPY tests/ ./tests/
-RUN dotnet restore BrokerDesk.slnx || true
-RUN mkdir -p /data/documents /data/dataprotection && chown -R 1000:1000 /work /data
+# Fail honestly: no suppressed restore errors.
+RUN dotnet restore BrokerDesk.slnx && chmod -R 0777 /tmp/app-home
 
-USER 1000:1000
 EXPOSE 8080
 CMD ["bash", "-lc", "dotnet restore src/BrokerDesk.Web/BrokerDesk.Web.csproj && dotnet watch run --no-launch-profile --project src/BrokerDesk.Web/BrokerDesk.Web.csproj --no-restore"]

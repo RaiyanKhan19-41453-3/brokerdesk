@@ -54,14 +54,12 @@ public class IntegrationTests : IClassFixture<BrokerDeskTestFactory>
     {
         var client = await HttpTestHelpers.LoginAsync(_factory, "agent-a@test.local", "Test123!");
         var response = await client.GetAsync($"/Customers/Details/{_ids.CustomerBId}");
-        // Controller catches the (filtered-out) not-found and redirects to the index.
-        Assert.True(response.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.NotFound,
-            $"Expected denial, got {(int)response.StatusCode}.");
-        if (response.StatusCode == HttpStatusCode.Redirect)
-        {
-            var followed = await client.GetAsync($"/Customers/Details/{_ids.CustomerBId}");
-            Assert.DoesNotContain("beta@test.local", await followed.Content.ReadAsStringAsync());
-        }
+        // Exact expectation: not found at the data layer -> controller redirects to the customer index.
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("/Customers", response.Headers.Location!.ToString());
+        var indexBody = await client.GetStringAsync(response.Headers.Location.ToString());
+        Assert.DoesNotContain($"Details/{_ids.CustomerBId}", indexBody);
+        Assert.DoesNotContain("beta@test.local", indexBody);
     }
 
     [Fact]
@@ -86,8 +84,8 @@ public class IntegrationTests : IClassFixture<BrokerDeskTestFactory>
     {
         var client = await HttpTestHelpers.LoginAsync(_factory, "customer-a@test.local", "Test123!");
         var response = await client.GetAsync("/Customers");
-        Assert.True(response.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Forbidden,
-            $"Expected denial, got {(int)response.StatusCode}.");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Contains("/Account/AccessDenied", response.Headers.Location!.ToString());
     }
 
     [Fact]
@@ -148,8 +146,8 @@ public class IntegrationTests : IClassFixture<BrokerDeskTestFactory>
     {
         var client = await HttpTestHelpers.LoginAsync(_factory, "agent-a@test.local", "Test123!");
         var response = await client.GetAsync("/Payments");
-        Assert.True(response.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Forbidden,
-            $"Expected denial, got {(int)response.StatusCode}.");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Contains("/Account/AccessDenied", response.Headers.Location!.ToString());
     }
 
     [Fact]
@@ -189,10 +187,10 @@ public class IntegrationTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(doc!.StoragePath.StartsWith("wwwroot"), "Documents must not be stored under wwwroot.");
         Assert.True(File.Exists(Path.Combine(_factory.DocsPath, doc.StoragePath)), "Stored file should exist in the private storage root.");
 
-        // Unauthenticated download is denied.
+        // Unauthenticated download is denied (redirect to login, exact).
         var anon = HttpTestHelpers.NoRedirectClient(_factory);
         var download = await anon.GetAsync($"/Documents/Download/{doc.Id}");
-        Assert.True(download.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden,
-            $"Anonymous download should be denied, got {(int)download.StatusCode}.");
+        Assert.Equal(HttpStatusCode.Redirect, download.StatusCode);
+        Assert.Contains("/Account/Login", download.Headers.Location!.ToString());
     }
 }

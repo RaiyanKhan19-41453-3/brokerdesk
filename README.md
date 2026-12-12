@@ -83,6 +83,18 @@ docker compose -f docker-compose.prod.yml up --build -d
 
 Multi-stage build: .NET SDK publish → minimal ASP.NET runtime image (non-root, no SDK). Migrations apply on startup; demo seeding is off. Put TLS in front of the app (the container serves HTTP on 8080).
 
+**First administrator (one-time):** production ships with no accounts. Provision the first platform administrator with the bundled CLI (refuses to run twice), then sign in and rotate the password:
+
+```bash
+docker run --rm --network brokerdesk-prod_backend --entrypoint dotnet \
+  -e "ConnectionStrings__DefaultConnection=Host=postgres;Port=5432;Database=<db>;Username=<user>;Password=<secret>" \
+  -e "PROVISION_ADMIN_EMAIL=admin@your-agency.example" \
+  -e "PROVISION_ADMIN_PASSWORD=<strong-secret>" \
+  brokerdesk-prod-web /app/provisioning/BrokerDesk.Provisioning.dll
+```
+
+Full procedure: `docs/production-provisioning.md`. Security/financial hardening and its evidence: `SECURITY_REMEDIATION_REPORT.md`.
+
 ## Architecture at a glance
 
 ```
@@ -95,7 +107,8 @@ src/
   BrokerDesk.Web/             ASP.NET Core MVC controllers + Razor views, auth policies, tenant middleware
 tests/
   BrokerDesk.UnitTests/       domain calculators, money rules, state machines (19 tests)
-  BrokerDesk.IntegrationTests/ auth, authorization, tenant isolation, IDOR, payments→commission, documents (11)
+  BrokerDesk.IntegrationTests/ auth, authorization, tenant isolation, IDOR, payments→commission, documents,
+                              security/financial/notification/document regression suites + PostgreSQL smoke (54)
   BrokerDesk.E2ETests/        5 end-to-end business scenarios over the real HTTP pipeline (5)
 docs/                         domain guides, glossary, workflows, financial model, architecture,
                               database design, security, .NET learning guide, ADRs, demo script, limitations

@@ -1,5 +1,5 @@
 @model List<(BrokerDesk.Infrastructure.ApplicationUser User, string Roles)>
-<div class="page-head"><div><h1>Team members</h1><p class="lead">Agency accounts and roles. Authorization is enforced server-side by policy — hiding buttons is never the control.</p></div>
+<div class="page-head"><div><h1>Team members</h1><p class="lead">Agency accounts and roles. Role assignment is authorized server-side by a fixed matrix (owners cannot create platform administrators or owners; customers are managed via registration/activation only) — hiding buttons is never the control. Pending customer registrations appear here as inactive accounts to activate.</p></div>
 <div class="actions"><a class="btn" asp-action="Create">Invite / create user</a></div></div>
 <div class="table-wrap"><table aria-label="Users"><thead><tr><th>User</th><th>Roles</th><th>Status</th><th>Actions</th></tr></thead><tbody>
 @foreach (var (u, roles) in Model)
@@ -8,7 +8,7 @@
         <td><strong>@u.FullName</strong><div class="muted small">@u.Email</div></td>
         <td>@roles
             <form asp-action="SetRole" method="post" class="inline-form" style="margin-left:8px;">@Html.AntiForgeryToken()<input type="hidden" name="id" value="@u.Id" />
-            <select name="role" aria-label="Role"><option value="@BrokerDesk.Domain.RoleNames.Agent">Agent</option><option value="@BrokerDesk.Domain.RoleNames.AgencyAdministrator">AgencyAdministrator</option><option value="@BrokerDesk.Domain.RoleNames.AgencyOwner">AgencyOwner</option><option value="@BrokerDesk.Domain.RoleNames.FinanceOfficer">FinanceOfficer</option><option value="@BrokerDesk.Domain.RoleNames.ClaimsOfficer">ClaimsOfficer</option><option value="@BrokerDesk.Domain.RoleNames.OperationsOfficer">OperationsOfficer</option><option value="@BrokerDesk.Domain.RoleNames.Customer">Customer</option></select>
+            <select name="role" aria-label="Role" asp-items="@(new SelectList((List<string>)ViewData["AssignableRoles"]!))"></select>
             <button class="btn btn-outline btn-sm" type="submit">Set role</button></form></td>
         <td><span class="badge @(u.IsActive ? "badge-ok" : "badge-bad")">@(u.IsActive ? "Active" : "Deactivated")</span></td>
         <td class="row-actions">

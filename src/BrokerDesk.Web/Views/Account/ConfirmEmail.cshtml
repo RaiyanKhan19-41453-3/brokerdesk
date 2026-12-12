@@ -1,0 +1,12 @@
+@{ Layout = "_AuthLayout"; ViewData["Title"] = "Email confirmation — BrokerDesk"; }
+@if ((string)ViewData["Result"]! == "confirmed")
+{
+    <h1>Email confirmed</h1>
+    <p class="muted">Your email address is confirmed. Your insurance agency still needs to activate your account before you can sign in — they have been notified. Once activated, sign in with your email and password.</p>
+}
+else
+{
+    <h1>Link invalid or expired</h1>
+    <p class="muted">This confirmation link could not be verified. Please register again or contact your agency.</p>
+}
+<div class="auth-links"><a asp-action="Login">Back to sign in</a></div>

@@ -11,15 +11,16 @@ Last reviewed: 2026-12-12. Nothing below is hidden; several items are deliberate
 ## Documents & files
 
 - Storage is a local Docker volume (`LocalDocumentStorage`). The `IDocumentStorage` seam allows MinIO/S3 later (ADR-003), but multi-replica deployments need that swap — a single container's volume is the v1 assumption.
-- No virus scanning, image processing, or PDF generation libraries. Quotations/receipts/statements are printable HTML (browser print → PDF).
+- No virus scanning, image processing, or PDF generation libraries. Quotations/receipts/statements are printable HTML (browser print → PDF). Uploads validate size (while streaming, 10 MB cap) and content signatures against extensions, but signature checks are not malware scanning — a commercial deployment still needs AV scanning at ingestion.
+- Notification dispatch is at-least-once (durable claim/lease/retry/dead-letter protocol; a crash between SMTP acceptance and the completion update can re-send — documented, regression-tested). Exactly-once email is not claimed.
 
 ## Background processing
 
-- In-process `BackgroundService` polling every 2 minutes (ADR-004). No distributed locking — safe only because effects are idempotent by unique keys, and because a single web replica is assumed. Scale-out needs Hangfire/Queues + the existing idempotent services.
+- In-process `BackgroundService` polling every 2 minutes (ADR-004 as amended). Notification dispatch now uses atomic DB claiming with leases/tokens/backoff/dead-letter, so multiple workers cannot double-process a row *in the claim*; end-to-end duplicate sends remain possible only in the SMTP-accept→DB-completion crash window (at-least-once, documented). Safe for the intended single-instance v1; scale-out should still move to Hangfire/Queues keeping the same idempotent services.
 
 ## Business-rule simplifications
 
-- **Commission recognition** is pro-rated on premium receipt (capped at full policy commission). Carrier agreements that pay on *invoiced* rather than *received* premium, clawbacks on cancellations beyond simple reversal of unpaid entries, and split (part-paid) commission entries are not modelled — carrier payment allocation is whole-entry FIFO.
+- **Commission recognition** is pro-rated on total eligible premium received (capped at full entitlement; order-independent and idempotent). Carrier agreements that pay on *invoiced* rather than *received* premium are not modelled. Carrier payments allocate partially across entries via persistent allocation rows (unapplied balances derived); voiding a payment after settlement reverses allocations and posts clawback adjustment entries — but automatically recovering cash already received from the carrier is an operational process (tracked as clawback-recoverable), not an automated repayment.
 - **Premium calculation** uses configurable demo rating (flat + per-1,000). Real filed rates, risk-based rating factors, discounts/loadings and territory rules are configuration/integration work, not present.
 - **Tax** is a single tenant-default rate applied uniformly; per-product/jurisdiction tax rules are not modelled (demo default 0%).
 - **Renewal** creates work items/reminders; issuing the renewed policy remains a manual proposal/issuance flow (no one-click renewal policy generation).

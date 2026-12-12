@@ -3,6 +3,7 @@
     <Project Path="src/BrokerDesk.Application/BrokerDesk.Application.csproj" />
     <Project Path="src/BrokerDesk.Domain/BrokerDesk.Domain.csproj" />
     <Project Path="src/BrokerDesk.Infrastructure/BrokerDesk.Infrastructure.csproj" />
+    <Project Path="src/BrokerDesk.Provisioning/BrokerDesk.Provisioning.csproj" />
     <Project Path="src/BrokerDesk.Web/BrokerDesk.Web.csproj" />
   </Folder>
   <Folder Name="/tests/">

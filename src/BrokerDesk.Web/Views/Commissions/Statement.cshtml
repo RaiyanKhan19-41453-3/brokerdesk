@@ -2,16 +2,24 @@
     var carrier = (BrokerDesk.Domain.InsuranceCarrier)ViewData["Carrier"]!;
     var entries = (List<BrokerDesk.Domain.CommissionEntry>)ViewData["Entries"]!;
     var payments = (List<BrokerDesk.Domain.CommissionPayment>)ViewData["Payments"]!;
+    var allocations = (List<BrokerDesk.Domain.CommissionPaymentAllocation>)ViewData["Allocations"]!;
 }
 <div class="page-head no-print"><div><h1>Commission statement</h1><p class="lead">@carrier.Name</p></div>
 <div class="actions"><button class="btn" onclick="window.print()" type="button">Print</button><a class="btn btn-outline" asp-action="Index">Commissions</a></div></div>
 <div class="card">
-<h2 style="margin-top:0;">@carrier.Name — recognised commission</h2>
+<h2 style="margin-top:0;">@carrier.Name — commission entries</h2>
 @if (entries.Count == 0) { <p class="muted">No entries.</p> }
-else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Date</th><th>Policy</th><th>Amount</th><th>Status</th><th>Paid</th></tr></thead><tbody>
-@foreach (var e in entries) { <tr><td>@Fmt.Date(e.CreatedAtUtc)</td><td>@e.Policy?.Number</td><td>@Fmt.Money(e.Amount, e.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(e.Status.ToString())">@e.Status</span></td><td>@(e.PaidAtUtc.HasValue ? Fmt.Date(e.PaidAtUtc.Value) : "—")</td></tr> }
+else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Date</th><th>Policy</th><th>Amount</th><th>Allocated</th><th>Status</th><th>Paid</th></tr></thead><tbody>
+@foreach (var e in entries) {
+    var allocated = allocations.Where(a => a.CommissionEntryId == e.Id && a.ReversedAtUtc == null).Sum(a => a.Amount);
+    <tr><td>@Fmt.Date(e.CreatedAtUtc)</td><td>@e.Policy?.Number</td><td>@Fmt.Money(e.Amount, e.CurrencyCode)</td><td>@Fmt.Money(allocated, e.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(e.Status.ToString())">@e.Status</span>@if (e.ReversesEntryId.HasValue) { <span class="muted small"> (reversal adjustment)</span> }</td><td>@(e.PaidAtUtc.HasValue ? Fmt.Date(e.PaidAtUtc.Value) : "—")</td></tr> }
 </tbody></table></div> }
-<h3>Carrier payments received</h3>
+<h3>Carrier payments received (with unapplied balances)</h3>
 @if (payments.Count == 0) { <p class="muted">None.</p> }
-else { foreach (var p in payments) { <div>@Fmt.Money(p.Amount, p.CurrencyCode) · @Fmt.Date(p.PaymentDateUtc) · @p.Reference</div> } }
+else { foreach (var p in payments) { var applied = allocations.Where(a => a.CommissionPaymentId == p.Id && a.ReversedAtUtc == null).Sum(a => a.Amount); <div>@Fmt.Money(p.Amount, p.CurrencyCode) · @Fmt.Date(p.PaymentDateUtc) · @p.Reference <span class="muted small">(unapplied @Fmt.Money(p.Amount - applied, p.CurrencyCode))</span></div> } }
+<h3>Allocations</h3>
+@if (allocations.Count == 0) { <p class="muted">No allocations recorded.</p> }
+else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Date</th><th>Payment ref</th><th>Entry policy</th><th>Amount</th><th>Status</th></tr></thead><tbody>
+@foreach (var a in allocations) { var pay = payments.FirstOrDefault(p => p.Id == a.CommissionPaymentId); var ent = entries.FirstOrDefault(e => e.Id == a.CommissionEntryId); <tr><td>@Fmt.Date(a.CreatedAtUtc)</td><td>@(pay?.Reference ?? a.CommissionPaymentId.ToString())</td><td>@(ent?.Policy?.Number ?? a.CommissionEntryId.ToString())</td><td>@Fmt.Money(a.Amount, a.CurrencyCode)</td><td>@(a.ReversedAtUtc.HasValue ? $"Reversed {Fmt.Date(a.ReversedAtUtc.Value)}" : "Applied")</td></tr> }
+</tbody></table></div> }
 </div>

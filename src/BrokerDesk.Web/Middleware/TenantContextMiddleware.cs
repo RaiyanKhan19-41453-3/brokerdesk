@@ -2,14 +2,19 @@ using System.Security.Claims;
 using BrokerDesk.Application;
 using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Web.Middleware;
 
 /// <summary>
 /// Populates the scoped tenant context from the signed-in user record on every request.
-/// Deactivated accounts are signed out here as a defence-in-depth check in addition to
-/// Identity lockout. The EF query filters then enforce tenant isolation for all queries.
+/// Deactivated (or deleted) accounts are signed out here and continue as anonymous:
+/// protected routes then challenge to login, while public login/registration pages keep
+/// working. Combined with zero-interval security-stamp validation in Program.cs, account
+/// deactivation and role changes (which bump the stamp in AdminControllers) invalidate
+/// stale privileged claims immediately. EF query filters then enforce tenant isolation.
 /// </summary>
 public sealed class TenantContextMiddleware(RequestDelegate next)
 {
@@ -25,6 +30,7 @@ public sealed class TenantContextMiddleware(RequestDelegate next)
             if (user is null || !user.IsActive)
             {
                 tenantContext.Clear();
+                await context.SignOutAsync(IdentityConstants.ApplicationScheme);
                 await next(context);
                 return;
             }

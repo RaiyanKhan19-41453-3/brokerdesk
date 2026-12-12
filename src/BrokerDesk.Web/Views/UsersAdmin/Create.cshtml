@@ -6,7 +6,7 @@
     <div class="form-grid">
         <div class="field"><label asp-for="FullName"></label><input asp-for="FullName" required /></div>
         <div class="field"><label asp-for="Email"></label><input asp-for="Email" type="email" required /><span asp-validation-for="Email" class="field-validation-error"></span></div>
-        <div class="field"><label asp-for="Role"></label><select asp-for="Role" asp-items="@(new SelectList(Model.Roles))"></select></div>
+        <div class="field"><label asp-for="Role"></label><select asp-for="Role" asp-items="@(new SelectList(Model.Roles))"></select><span asp-validation-for="Role" class="field-validation-error"></span></div>
         <div class="field"><label asp-for="Password">Temporary password</label><input asp-for="Password" type="password" required /><span asp-validation-for="Password" class="field-validation-error"></span></div>
         @if (User.IsInRole("PlatformAdministrator"))
         {

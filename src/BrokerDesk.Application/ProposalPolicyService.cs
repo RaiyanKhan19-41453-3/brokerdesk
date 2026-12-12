@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Application;
 
-public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantContext tenant, QuotationService quotations)
+public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantContext tenant, QuotationService quotations, NumberService numbers)
 {
     public async Task<List<Proposal>> SearchAsync(string? search, ProposalStatus? status, CancellationToken ct = default)
     {
@@ -28,10 +28,10 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
             throw new BusinessException("Only an accepted quotation with a selected offer can become a proposal.");
         var option = quotation.Options.First(o => o.Id == quotation.SelectedOptionId);
         var tenantId = Guard.RequireTenant(tenant);
-        var count = await db.Proposals.CountAsync(p => p.TenantId == tenantId, ct);
+        var number = await numbers.NextAsync(NumberService.Proposal, "PR", () => numbers.MaxProposalSuffixAsync(ct), ct);
         var proposal = new Proposal
         {
-            TenantId = tenantId, Number = $"PR-{count + 1:D5}",
+            TenantId = tenantId, Number = number,
             QuotationId = quotation.Id, QuotationOptionId = option.Id,
             CustomerId = quotation.CustomerId, CarrierId = option.CarrierId, ProductId = quotation.ProductId,
             Status = ProposalStatus.Draft, DocumentChecklist = checklist,
@@ -74,12 +74,12 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         var quotation = await db.Quotations.Include(q => q.Options).FirstAsync(q => q.Id == proposal.QuotationId, ct);
         var option = quotation.Options.First(o => o.Id == proposal.QuotationOptionId);
         var tenantId = Guard.RequireTenant(tenant);
-        var count = await db.Policies.CountAsync(p => p.TenantId == tenantId, ct);
+        var number = await numbers.NextAsync(NumberService.Policy, "PO", () => numbers.MaxPolicySuffixAsync(ct), ct);
         var start = DateTime.SpecifyKind(startDateUtc, DateTimeKind.Utc);
         var end = start.AddMonths(Math.Max(1, termMonths));
         var policy = new Policy
         {
-            TenantId = tenantId, Number = $"PO-{count + 1:D5}", CarrierPolicyNumber = carrierPolicyNumber.Trim(),
+            TenantId = tenantId, Number = number, CarrierPolicyNumber = carrierPolicyNumber.Trim(),
             CustomerId = proposal.CustomerId, CarrierId = proposal.CarrierId, ProductId = proposal.ProductId,
             QuotationId = quotation.Id, ProposalId = proposal.Id, AgentUserId = quotation.AssignedAgentUserId,
             Status = PolicyStatus.Active, SumInsured = option.CoverageLimit, Premium = option.TotalPremium,
@@ -117,6 +117,9 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
     public async Task AddEndorsementAsync(Guid policyId, string type, string description, decimal additionalPremium, string currencyCode, DateTime effectiveUtc, CancellationToken ct = default)
     {
         var policy = await GetPolicyAsync(policyId, ct);
+        MoneyRules.ValidateCurrency(currencyCode);
+        if (!string.Equals(policy.CurrencyCode, currencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
+            throw new BusinessException("Endorsement currency must match the policy currency.");
         MoneyRules.EnsureNotNegative(additionalPremium, "Additional premium");
         using var tx = db.BeginTransaction();
         db.PolicyEndorsements.Add(new PolicyEndorsement

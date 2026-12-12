@@ -1,6 +1,8 @@
 # BrokerDesk — Implementation Status
 
-Last updated: 2026-12-12 (implementation session)
+Last updated: 2026-12-12 (security-remediation session; see `SECURITY_REMEDIATION_REPORT.md`)
+
+> **Remediation note:** a hostile-audit pass landed after the initial build — server-side role matrix (P0 privilege-escalation fix), tenant-scoped identity/audit queries + write-side tenant validation, immediate session invalidation (security stamps), chronological/idempotent commission recognition with clawback adjustments and persistent partial allocations, durable lease-based notification dispatch, production provisioning CLI, signature-validated documents, concurrency-safe numbering, deliberate decimal precision, and Docker/CI permission fixes. Test suite grew 35 → **78 tests** (plus a real-PostgreSQL smoke test). Details, severities and evidence: `SECURITY_REMEDIATION_REPORT.md`.
 
 ## Summary
 
@@ -35,11 +37,12 @@ BrokerDesk is implemented as a .NET 10 ASP.NET Core MVC modular monolith (Domain
 | Suite | Result | Command |
 |---|---|---|
 | Unit tests (domain calculators, state machines, money rules) | **19 passed, 0 failed** | `docker compose exec web dotnet test tests/BrokerDesk.UnitTests` |
-| Integration tests (auth, authorization, tenant query filters, portal IDOR protection, payment→commission, document storage, health) | **11 passed, 0 failed** | `docker compose exec web dotnet test tests/BrokerDesk.IntegrationTests` |
+| Integration + security/financial/ops regression tests (role-matrix forgery, tenant isolation incl. audit/users/write-side, session invalidation, registration activation, commission chronology/clawback/allocations, currency & overpayment, numbering concurrency, notification leases/retries, document signatures/paths/orphans) | **54 passed, 0 failed** | `docker compose exec web dotnet test tests/BrokerDesk.IntegrationTests` |
 | End-to-end workflow tests (5 required scenarios over the real HTTP/MVC pipeline) | **5 passed, 0 failed** | `docker compose exec web dotnet test tests/BrokerDesk.E2ETests` |
-| Production Docker build + fresh-DB startup | ✅ health 200, login renders, 0 tenants/users seeded | `docker compose -f docker-compose.prod.yml up --build -d` |
+| PostgreSQL smoke (dedicated DB: migrations, precision round-trip, financial flow) | **1 passed** | `BROKERDESK_TEST_POSTGRES_BASE=… dotnet test --filter PostgresSmokeTests` |
+| Production Docker build + provisioning CLI + fresh-DB startup | ✅ health 200, PA login works, duplicate bootstrap refused (exit 2), 0 tenants seeded | `docker build` + CLI inside production image |
 
-Total: **35 automated tests passing.** E2E tests drive the real HTTP pipeline via `WebApplicationFactory` (TestServer) rather than a browser; see `docs/known-limitations.md`.
+Total: **78 automated tests passing** in the default suite (+1 PostgreSQL smoke with env set). E2E tests drive the real HTTP pipeline via `WebApplicationFactory` (TestServer) rather than a browser; see `docs/known-limitations.md`. Full remediation evidence: `SECURITY_REMEDIATION_REPORT.md`.
 
 ## Known defects / limitations (honest list)
 

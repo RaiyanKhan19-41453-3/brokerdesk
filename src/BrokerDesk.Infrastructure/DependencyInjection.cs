@@ -16,6 +16,7 @@ public static class DependencyInjection
         services.Configure<SeedData.DemoPasswords>(config.GetSection("Seed:DemoPasswords"));
 
         services.AddScoped<ITenantContext, TenantContext>();
+        services.AddScoped<ITenantUserDirectory, TenantUserDirectory>();
         services.AddScoped<IApplicationDbContext>(sp => sp.GetRequiredService<AppDbContext>());
         services.AddScoped<IEmailSender, SmtpEmailSender>();
         services.AddScoped<IDocumentStorage, LocalDocumentStorage>();
@@ -37,6 +38,7 @@ public static class DependencyInjection
         services.AddScoped<NotificationService>();
         services.AddScoped<DocumentService>();
         services.AddScoped<DashboardService>();
+        services.AddScoped<NumberService>();
         return services;
     }
 }

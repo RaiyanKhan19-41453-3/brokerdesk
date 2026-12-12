@@ -65,6 +65,8 @@ public interface IApplicationDbContext
     DbSet<FinancialLedgerEntry> LedgerEntries { get; }
     DbSet<CommissionEntry> CommissionEntries { get; }
     DbSet<CommissionPayment> CommissionPayments { get; }
+    DbSet<CommissionPaymentAllocation> CommissionPaymentAllocations { get; }
+    DbSet<TenantSequence> TenantSequences { get; }
     DbSet<Claim> Claims { get; }
     DbSet<ClaimHistory> ClaimHistories { get; }
     DbSet<StoredDocument> Documents { get; }
@@ -72,6 +74,19 @@ public interface IApplicationDbContext
     DbSet<AuditLog> AuditLogs { get; }
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
     Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction BeginTransaction();
+    Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? CurrentTransaction { get; }
+}
+
+/// <summary>Tenant-aware read model over Identity users. The Application layer never queries Identity tables directly;
+/// agency-scoped user lookups go through this port so tenant filtering cannot be forgotten.</summary>
+public sealed record TenantUserInfo(Guid Id, string FullName, string Email, Guid? TenantId, Guid? CustomerId, bool IsActive, IReadOnlyList<string> Roles);
+
+public interface ITenantUserDirectory
+{
+    Task<TenantUserInfo?> GetByIdAsync(Guid userId, CancellationToken ct = default);
+    /// <summary>Users of one tenant (active only when <paramref name="activeOnly"/>), optionally restricted to users holding any of <paramref name="roles"/>.</summary>
+    Task<List<TenantUserInfo>> ListTenantUsersAsync(Guid tenantId, bool activeOnly = true, string[]? roles = null, CancellationToken ct = default);
+    Task<bool> HasAnyRoleAsync(Guid userId, params string[] roles);
 }
 
 public interface IEmailSender

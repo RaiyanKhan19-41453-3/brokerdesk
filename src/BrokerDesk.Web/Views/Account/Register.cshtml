@@ -1,7 +1,7 @@
 @model BrokerDesk.Web.Models.RegisterViewModel
 @{ Layout = "_AuthLayout"; ViewData["Title"] = "Customer registration — BrokerDesk"; }
 <h1>Create customer account</h1>
-<p class="muted">Register at your insurance agency to view policies, quotations and claims online.</p>
+<p class="muted">Register at your insurance agency to view policies, quotations and claims online. You will confirm your email address, and your agency will activate the account before you can sign in.</p>
 <form asp-action="Register" method="post">
     <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
     <div class="field" style="margin-bottom:11px;"><label asp-for="TenantId">Insurance agency</label>

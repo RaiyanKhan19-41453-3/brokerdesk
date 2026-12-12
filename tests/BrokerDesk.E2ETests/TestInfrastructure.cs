@@ -25,14 +25,21 @@ public sealed class FakeEmailSender : IEmailSender
 
 public sealed class BrokerDeskTestFactory : WebApplicationFactory<Program>, IDisposable
 {
-    private readonly SqliteConnection _connection;
+    private readonly SqliteConnection? _connection;
+    public string? PostgresConnectionString { get; }
     public string DocsPath { get; } = Path.Combine(Path.GetTempPath(), "brokerdesk-tests-" + Guid.NewGuid().ToString("N"));
     public FakeEmailSender FakeEmail { get; } = new();
 
-    public BrokerDeskTestFactory()
+    public BrokerDeskTestFactory() : this(null) { }
+
+    internal BrokerDeskTestFactory(string? postgresConnectionString)
     {
-        _connection = new SqliteConnection($"Data Source=file:brokerdesk-test-{Guid.NewGuid():N}?mode=memory&cache=shared");
-        _connection.Open();
+        PostgresConnectionString = postgresConnectionString;
+        if (postgresConnectionString is null)
+        {
+            _connection = new SqliteConnection($"Data Source=file:brokerdesk-test-{Guid.NewGuid():N}?mode=memory&cache=shared");
+            _connection.Open();
+        }
         Directory.CreateDirectory(DocsPath);
     }
 
@@ -60,7 +67,10 @@ public sealed class BrokerDeskTestFactory : WebApplicationFactory<Program>, IDis
                 (d.ServiceType.FullName?.Contains("Npgsql") ?? false)).ToList();
             foreach (var d in dbDescriptors) services.Remove(d);
 
-            services.AddDbContext<AppDbContext>(options => options.UseSqlite(_connection));
+            if (PostgresConnectionString is not null)
+                services.AddDbContext<AppDbContext>(options => options.UseNpgsql(PostgresConnectionString));
+            else
+                services.AddDbContext<AppDbContext>(options => options.UseSqlite(_connection!));
             services.AddScoped<IApplicationDbContext>(sp => sp.GetRequiredService<AppDbContext>());
             services.AddSingleton<IEmailSender>(FakeEmail);
         });
@@ -69,7 +79,7 @@ public sealed class BrokerDeskTestFactory : WebApplicationFactory<Program>, IDis
     public new void Dispose()
     {
         base.Dispose();
-        _connection.Dispose();
+        _connection?.Dispose();
         try { Directory.Delete(DocsPath, true); } catch { /* best effort */ }
         GC.SuppressFinalize(this);
     }
@@ -80,6 +90,15 @@ public sealed class SeededIds
     public Guid TenantA { get; set; }
     public Guid TenantB { get; set; }
     public Guid AgentAUserId { get; set; }
+    public Guid AgentBUserId { get; set; }
+    public Guid AdminAUserId { get; set; }
+    public Guid OwnerBUserId { get; set; }
+    public Guid VictimUserId { get; set; }
+    public Guid DemoteAdminUserId { get; set; }
+    public Guid CustomerAUserId { get; set; }
+    public Guid CustomerA2UserId { get; set; }
+    public Guid ClaimAId { get; set; }
+    public Guid ClaimA2Id { get; set; }
     public Guid CustomerAId { get; set; }
     public Guid CustomerA2Id { get; set; }
     public Guid CustomerBId { get; set; }
@@ -97,6 +116,9 @@ public static class TestSeed
     {
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        // Seeding operates as platform context (write-side tenant validation bypass for setup only).
+        var seedTenantContext = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        seedTenantContext.Set(null, null, "test-seed", isPlatformAdmin: true);
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
         await db.Database.EnsureCreatedAsync();
@@ -123,7 +145,11 @@ public static class TestSeed
         await MkUser("finance-a@test.local", "Test Finance A", tenantA.Id, null, RoleNames.FinanceOfficer);
         await MkUser("claims-a@test.local", "Test Claims A", tenantA.Id, null, RoleNames.ClaimsOfficer);
         await MkUser("owner-a@test.local", "Test Owner A", tenantA.Id, null, RoleNames.AgencyOwner);
-        await MkUser("agent-b@test.local", "Test Agent B", tenantB.Id, null, RoleNames.Agent);
+        var adminA = await MkUser("admin-a@test.local", "Test Admin A", tenantA.Id, null, RoleNames.AgencyAdministrator);
+        var victim = await MkUser("victim@test.local", "Test Victim", tenantA.Id, null, RoleNames.Agent);
+        var demoteAdmin = await MkUser("demote-a@test.local", "Test Demote Admin", tenantA.Id, null, RoleNames.AgencyAdministrator);
+        var agentB = await MkUser("agent-b@test.local", "Test Agent B", tenantB.Id, null, RoleNames.Agent);
+        var ownerB = await MkUser("owner-b@test.local", "Test Owner B", tenantB.Id, null, RoleNames.AgencyOwner);
 
         var customerA = new Customer { TenantId = tenantA.Id, Type = CustomerType.Individual, FirstName = "Alpha", LastName = "Customer", Email = "alpha@test.local", Status = CustomerStatus.Active, AssignedAgentUserId = agentA.Id };
         var customerA2 = new Customer { TenantId = tenantA.Id, Type = CustomerType.Individual, FirstName = "Second", LastName = "Customer", Email = "second@test.local", Status = CustomerStatus.Active, AssignedAgentUserId = agentA.Id };
@@ -131,8 +157,8 @@ public static class TestSeed
         db.Customers.AddRange(customerA, customerA2, customerB);
         await db.SaveChangesAsync();
 
-        await MkUser("customer-a@test.local", "Alpha Customer", tenantA.Id, customerA.Id, RoleNames.Customer);
-        await MkUser("customer-a2@test.local", "Second Customer", tenantA.Id, customerA2.Id, RoleNames.Customer);
+        var customerAUser = await MkUser("customer-a@test.local", "Alpha Customer", tenantA.Id, customerA.Id, RoleNames.Customer);
+        var customerA2User = await MkUser("customer-a2@test.local", "Second Customer", tenantA.Id, customerA2.Id, RoleNames.Customer);
         await MkUser("customer-b@test.local", "Beta Customer", tenantB.Id, customerB.Id, RoleNames.Customer);
 
         var carrierA = new InsuranceCarrier { TenantId = tenantA.Id, Name = "Test Carrier A (Demo)", Code = "TESTA", Status = CarrierStatus.Active };
@@ -168,9 +194,18 @@ public static class TestSeed
         db.Policies.AddRange(policyA, policyA2, policyB);
         await db.SaveChangesAsync();
 
+        var claimA = new Claim { TenantId = tenantA.Id, Number = "CL-TA-001", PolicyId = policyA.Id, CustomerId = customerA.Id, IncidentDateUtc = now.AddDays(-2), Description = "Seed claim A", EstimatedAmount = 10000m, CurrencyCode = "BDT", Status = ClaimStatus.Reported };
+        var claimA2 = new Claim { TenantId = tenantA.Id, Number = "CL-TA-002", PolicyId = policyA2.Id, CustomerId = customerA2.Id, IncidentDateUtc = now.AddDays(-1), Description = "Seed claim A2", EstimatedAmount = 20000m, CurrencyCode = "BDT", Status = ClaimStatus.Reported };
+        db.Claims.AddRange(claimA, claimA2);
+        await db.SaveChangesAsync();
+
         return new SeededIds
         {
             TenantA = tenantA.Id, TenantB = tenantB.Id, AgentAUserId = agentA.Id,
+            AgentBUserId = agentB.Id, AdminAUserId = adminA.Id, OwnerBUserId = ownerB.Id,
+            VictimUserId = victim.Id, DemoteAdminUserId = demoteAdmin.Id,
+            CustomerAUserId = customerAUser.Id, CustomerA2UserId = customerA2User.Id,
+            ClaimAId = claimA.Id, ClaimA2Id = claimA2.Id,
             CustomerAId = customerA.Id, CustomerA2Id = customerA2.Id, CustomerBId = customerB.Id,
             CarrierAId = carrierA.Id, ProductAId = productA.Id,
             PolicyAId = policyA.Id, PolicyA2Id = policyA2.Id, PolicyBId = policyB.Id,

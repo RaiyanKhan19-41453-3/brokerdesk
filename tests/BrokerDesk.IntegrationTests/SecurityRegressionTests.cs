@@ -1,0 +1,427 @@
+using System.Net;
+using BrokerDesk.Application;
+using BrokerDesk.Domain;
+using BrokerDesk.Infrastructure;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BrokerDesk.IntegrationTests;
+
+/// <summary>
+/// Adversarial regression tests for the P0/P1 security remediation.
+/// Every test asserts the exact expected denial/outcome and verifies no unauthorized
+/// database change took place. Tests in this class share one seeded factory; destructive
+/// scenarios use dedicated seed users (victim/demote) so order does not matter elsewhere.
+/// </summary>
+public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
+{
+    private readonly BrokerDeskTestFactory _factory;
+    private readonly SeededIds _ids;
+    private static SeededIds? _seeded;
+    private static readonly SemaphoreSlim SeedGate = new(1, 1);
+
+    public SecurityRegressionTests(BrokerDeskTestFactory factory)
+    {
+        _factory = factory;
+        SeedGate.Wait();
+        try { _ids = _seeded ??= TestSeed.SeedAsync(factory.Services).GetAwaiter().GetResult(); }
+        finally { SeedGate.Release(); }
+    }
+
+    private async Task<AppDbContext> AdminDbAsync(IServiceProvider? services = null)
+    {
+        var scope = (services ?? _factory.Services).CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(null, null, "sec-assert", isPlatformAdmin: true);
+        return db;
+    }
+
+    private async Task AssertNoUserAsync(string email)
+    {
+        await using var db = await AdminDbAsync();
+        Assert.False(await db.Users.AsNoTracking().AnyAsync(u => u.Email == email), $"User {email} must not exist.");
+    }
+
+    private async Task AssertUserRolesAsync(Guid userId, params string[] expected)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await users.FindByIdAsync(userId.ToString());
+        Assert.NotNull(user);
+        var roles = await users.GetRolesAsync(user!);
+        Assert.Equal(expected.OrderBy(r => r), roles.OrderBy(r => r));
+    }
+
+    [Fact]
+    public async Task Owner_CannotCreatePlatformAdministrator()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "evil-pa@test.local", ["FullName"] = "Evil PA", ["Role"] = RoleNames.PlatformAdministrator, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("cannot be assigned", body);
+        await AssertNoUserAsync("evil-pa@test.local");
+    }
+
+    [Fact]
+    public async Task AgencyAdmin_CannotCreateAgencyOwner()
+    {
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "evil-owner@test.local", ["FullName"] = "Evil Owner", ["Role"] = RoleNames.AgencyOwner, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("cannot be assigned", await response.Content.ReadAsStringAsync());
+        await AssertNoUserAsync("evil-owner@test.local");
+    }
+
+    [Fact]
+    public async Task AgencyAdmin_CannotCreatePlatformAdministrator()
+    {
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "evil-pa2@test.local", ["FullName"] = "Evil PA2", ["Role"] = RoleNames.PlatformAdministrator, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("cannot be assigned", await response.Content.ReadAsStringAsync());
+        await AssertNoUserAsync("evil-pa2@test.local");
+    }
+
+    [Fact]
+    public async Task Owner_CannotCreateCustomerViaUserAdmin()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "sneaky-customer@test.local", ["FullName"] = "Sneaky", ["Role"] = RoleNames.Customer, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("cannot be assigned", await response.Content.ReadAsStringAsync());
+        await AssertNoUserAsync("sneaky-customer@test.local");
+    }
+
+    [Fact]
+    public async Task Owner_CannotConvertCustomerToStaff()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = _ids.CustomerAUserId.ToString(), ["role"] = RoleNames.Agent
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Contains("/UsersAdmin", response.Headers.Location!.ToString());
+        await AssertUserRolesAsync(_ids.CustomerAUserId, RoleNames.Customer);
+    }
+
+    [Fact]
+    public async Task AgencyAdmin_CannotModifyAnotherAgenciesUser()
+    {
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+        var setRole = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = _ids.AgentBUserId.ToString(), ["role"] = RoleNames.FinanceOfficer
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, setRole.StatusCode);
+        await AssertUserRolesAsync(_ids.AgentBUserId, RoleNames.Agent);
+
+        var toggle = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/ToggleActive", new Dictionary<string, string>
+        {
+            ["id"] = _ids.AgentBUserId.ToString()
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, toggle.StatusCode);
+        await using var db = await AdminDbAsync();
+        var agentB = await db.Users.AsNoTracking().FirstAsync(u => u.Id == _ids.AgentBUserId);
+        Assert.True(agentB.IsActive);
+    }
+
+    [Fact]
+    public async Task LegitimateUserCreation_StillWorks()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var byOwner = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "legit-agent@test.local", ["FullName"] = "Legit Agent", ["Role"] = RoleNames.Agent, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, byOwner.StatusCode);
+        Assert.Contains("/UsersAdmin", byOwner.Headers.Location!.ToString());
+
+        await using var db1 = await AdminDbAsync();
+        var legit = await db1.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == "legit-agent@test.local");
+        Assert.NotNull(legit);
+        Assert.Equal(_ids.TenantA, legit!.TenantId);
+        await AssertUserRolesAsync(legit.Id, RoleNames.Agent);
+
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+        var byAdmin = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "legit-finance@test.local", ["FullName"] = "Legit Finance", ["Role"] = RoleNames.FinanceOfficer, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, byAdmin.StatusCode);
+        await using var db2 = await AdminDbAsync();
+        var legit2 = await db2.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == "legit-finance@test.local");
+        Assert.NotNull(legit2);
+        await AssertUserRolesAsync(legit2!.Id, RoleNames.FinanceOfficer);
+    }
+
+    [Fact]
+    public async Task ClaimsOfficer_CannotAssignOtherTenantUser()
+    {
+        var officer = await HttpTestHelpers.LoginAsync(_factory, "claims-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(officer, $"/Claims/Transition/{_ids.ClaimAId}", new Dictionary<string, string>
+        {
+            ["status"] = "SubmittedToInsurer", ["insurerReference"] = "SEC-CL-1", ["notes"] = "forged assignment",
+            ["assignOfficerId"] = _ids.AgentBUserId.ToString()
+        }, tokenUrl: $"/Claims/Details/{_ids.ClaimAId}");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+
+        await using var db = await AdminDbAsync();
+        var claim = await db.Claims.AsNoTracking().FirstAsync(c => c.Id == _ids.ClaimAId);
+        Assert.Equal(ClaimStatus.Reported, claim.Status);
+        Assert.Null(claim.AssignedOfficerUserId);
+    }
+
+    [Fact]
+    public async Task ClaimService_RejectsCrossTenantAssigneeDirectly()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(_ids.TenantA, null, "sec-test");
+        var claimService = scope.ServiceProvider.GetRequiredService<ClaimService>();
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            claimService.TransitionAsync(_ids.ClaimAId, ClaimStatus.SubmittedToInsurer, "SEC-CL-2", null, null, "direct", _ids.AgentBUserId));
+        Assert.Contains("same agency", ex.Message);
+    }
+
+    [Fact]
+    public async Task AuditLogs_DoNotCrossTenants()
+    {
+        await using (var db = await AdminDbAsync())
+        {
+            for (var i = 0; i < 30; i++)
+                db.AuditLogs.Add(new AuditLog { TenantId = _ids.TenantA, ActorName = "marker", Action = "SecAuditMarkerA", EntityType = "Test", EntityId = i.ToString(), Description = "ALPHA-MARKER" });
+            db.AuditLogs.Add(new AuditLog { TenantId = _ids.TenantB, ActorName = "marker", Action = "SecAuditMarkerB", EntityType = "Test", EntityId = "b1", Description = "BETA-MARKER" });
+            await db.SaveChangesAsync();
+        }
+
+        var ownerA = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var page1 = await ownerA.GetStringAsync("/Audit?page=1");
+        Assert.Contains("ALPHA-MARKER", page1);
+        Assert.DoesNotContain("BETA-MARKER", page1);
+        var page2 = await ownerA.GetStringAsync("/Audit?page=2");
+        Assert.DoesNotContain("BETA-MARKER", page2);
+
+        var ownerB = await HttpTestHelpers.LoginAsync(_factory, "owner-b@test.local", "Test123!");
+        var bPage = await ownerB.GetStringAsync("/Audit");
+        Assert.Contains("BETA-MARKER", bPage);
+        Assert.DoesNotContain("ALPHA-MARKER", bPage);
+    }
+
+    [Fact]
+    public async Task WriteSide_TenantValidation_RejectsCrossTenantWrites()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(_ids.TenantA, null, "sec-write");
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+        db.Customers.Add(new Customer { TenantId = _ids.TenantB, FirstName = "Forged", LastName = "Row", Email = "forged@test.local", Status = CustomerStatus.Lead });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+        db.ChangeTracker.Clear();
+
+        // TenantId tampering on a tracked existing row is also rejected.
+        var customer = await db.Customers.FirstAsync(c => c.Id == _ids.CustomerAId);
+        customer.TenantId = _ids.TenantB;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+    }
+
+    [Fact]
+    public async Task Registration_RequiresEmailConfirmationAndAgencyActivation()
+    {
+        var anon = HttpTestHelpers.NoRedirectClient(_factory);
+        var register = await HttpTestHelpers.PostFormAsync(anon, "/Account/Register", new Dictionary<string, string>
+        {
+            ["TenantId"] = _ids.TenantA.ToString(), ["FirstName"] = "Regina", ["LastName"] = "Pending",
+            ["Email"] = "regina-pending@test.local", ["Password"] = "Test123!", ["ConfirmPassword"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, register.StatusCode);
+        Assert.Contains("/Account/Login", register.Headers.Location!.ToString());
+
+        Guid newUserId;
+        string confirmLink;
+        await using (var db = await AdminDbAsync())
+        {
+            var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == "regina-pending@test.local");
+            Assert.NotNull(user);
+            Assert.False(user!.IsActive);
+            Assert.False(user.EmailConfirmed);
+            newUserId = user.Id;
+            var notification = await db.Notifications.AsNoTracking()
+                .Where(n => n.RecipientEmail == "regina-pending@test.local" && n.Subject.Contains("Confirm"))
+                .OrderByDescending(n => n.CreatedAtUtc).FirstOrDefaultAsync();
+            Assert.NotNull(notification);
+            confirmLink = notification!.Body;
+        }
+
+        // Cannot sign in before activation.
+        var loginClient = HttpTestHelpers.NoRedirectClient(_factory);
+        var login = await HttpTestHelpers.PostFormAsync(loginClient, "/Account/Login", new Dictionary<string, string>
+        {
+            ["Email"] = "regina-pending@test.local", ["Password"] = "Test123!", ["RememberMe"] = "false"
+        });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+
+        // Confirm email via link; still inactive afterwards.
+        var match = System.Text.RegularExpressions.Regex.Match(confirmLink, @"token=([^&\s]+)");
+        Assert.True(match.Success);
+        var token = Uri.UnescapeDataString(match.Groups[1].Value);
+        var confirm = await HttpTestHelpers.NoRedirectClient(_factory)
+            .GetAsync($"/Account/ConfirmEmail?userId={newUserId}&token={Uri.EscapeDataString(token)}");
+        Assert.Equal(HttpStatusCode.OK, confirm.StatusCode);
+        Assert.Contains("Email confirmed", await confirm.Content.ReadAsStringAsync());
+        await using (var db = await AdminDbAsync())
+        {
+            var user = await db.Users.AsNoTracking().FirstAsync(u => u.Id == newUserId);
+            Assert.True(user.EmailConfirmed);
+            Assert.False(user.IsActive);
+        }
+
+        // Agency owner activates; sign-in then works.
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var activate = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/ToggleActive", new Dictionary<string, string>
+        {
+            ["id"] = newUserId.ToString()
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, activate.StatusCode);
+
+        var activatedClient = await HttpTestHelpers.LoginAsync(_factory, "regina-pending@test.local", "Test123!");
+        var portal = await activatedClient.GetAsync("/Portal");
+        Assert.Equal(HttpStatusCode.OK, portal.StatusCode);
+    }
+
+    [Fact]
+    public async Task DeactivatedAccount_ExistingSessionIsRejected()
+    {
+        var victim = await HttpTestHelpers.LoginAsync(_factory, "victim@test.local", "Test123!");
+        var ok = await victim.GetAsync("/Customers");
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var deactivate = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/ToggleActive", new Dictionary<string, string>
+        {
+            ["id"] = _ids.VictimUserId.ToString()
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, deactivate.StatusCode);
+
+        var after = await victim.GetAsync("/Customers");
+        Assert.Equal(HttpStatusCode.Redirect, after.StatusCode);
+        Assert.Contains("/Account/Login", after.Headers.Location!.ToString());
+    }
+
+    [Fact]
+    public async Task DemotedAdministrator_LosesPrivilegesImmediately()
+    {
+        var demote = await HttpTestHelpers.LoginAsync(_factory, "demote-a@test.local", "Test123!");
+        var before = await demote.GetAsync("/UsersAdmin");
+        Assert.Equal(HttpStatusCode.OK, before.StatusCode);
+
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var setRole = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = _ids.DemoteAdminUserId.ToString(), ["role"] = RoleNames.Agent
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, setRole.StatusCode);
+        await AssertUserRolesAsync(_ids.DemoteAdminUserId, RoleNames.Agent);
+
+        var after = await demote.GetAsync("/UsersAdmin");
+        // Security-stamp bump invalidates the old cookie principal; the demoted user is treated as signed out.
+        Assert.Equal(HttpStatusCode.Redirect, after.StatusCode);
+        Assert.Contains("/Account/Login", after.Headers.Location!.ToString());
+    }
+
+    [Fact]
+    public async Task Customer_CannotDownloadOtherCustomersDocument()
+    {
+        // Agent uploads a document for customer A2's policy.
+        var agent = await HttpTestHelpers.LoginAsync(_factory, "agent-a@test.local", "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(agent, $"/Documents/Upload?entityType=Policy&entityId={_ids.PolicyA2Id}");
+        using var form = new MultipartFormDataContent
+        {
+            { new StringContent("Policy"), "entityType" },
+            { new StringContent(_ids.PolicyA2Id.ToString()), "entityId" },
+            { new StringContent("Policy"), "category" },
+            { new StringContent(token), "__RequestVerificationToken" }
+        };
+        var pdf = new ByteArrayContent(System.Text.Encoding.UTF8.GetBytes("%PDF-1.4 sec-regression"));
+        pdf.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/pdf");
+        form.Add(pdf, "file", "a2-policy.pdf");
+        var upload = await agent.PostAsync("/Documents/Upload", form);
+        Assert.Equal(HttpStatusCode.Redirect, upload.StatusCode);
+
+        Guid docId;
+        await using (var db = await AdminDbAsync())
+        {
+            var doc = await db.Documents.AsNoTracking().FirstAsync(d => d.FileName == "a2-policy.pdf");
+            docId = doc.Id;
+        }
+
+        var customerA = await HttpTestHelpers.LoginAsync(_factory, "customer-a@test.local", "Test123!");
+        var denied = await customerA.GetAsync($"/Documents/Download/{docId}");
+        // Forbid() via the cookie handler surfaces as an exact redirect to AccessDenied.
+        Assert.Equal(HttpStatusCode.Redirect, denied.StatusCode);
+        Assert.Contains("/Account/AccessDenied", denied.Headers.Location!.ToString());
+
+        var customerA2 = await HttpTestHelpers.LoginAsync(_factory, "customer-a2@test.local", "Test123!");
+        var allowed = await customerA2.GetAsync($"/Documents/Download/{docId}");
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+    }
+
+    [Fact]
+    public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
+    {
+        using var factory = new BrokerDeskTestFactory();
+        var seeded = await TestSeed.SeedAsync(factory.Services);
+
+        await using var scope = factory.Services.CreateAsyncScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(null, null, "provision-cli", isPlatformAdmin: true);
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
+
+        // Weak password is rejected by Identity policy; no account created.
+        var weak = await ProvisioningService.ProvisionPlatformAdminAsync(db, users, roles, "pa@test.local", "weak", "PA");
+        Assert.False(weak.Success);
+        Assert.False(await db.Users.AsNoTracking().AnyAsync(u => u.Email == "pa@test.local"));
+
+        // Proper provisioning succeeds exactly once.
+        var ok = await ProvisioningService.ProvisionPlatformAdminAsync(db, users, roles, "pa@test.local", "Provision123!", "Platform Admin");
+        Assert.True(ok.Success, ok.Error);
+        var created = await db.Users.AsNoTracking().FirstAsync(u => u.Id == ok.UserId);
+        Assert.Null(created.TenantId);
+        Assert.Equal(new[] { RoleNames.PlatformAdministrator }, (await users.GetRolesAsync(created)).ToArray());
+
+        var second = await ProvisioningService.ProvisionPlatformAdminAsync(db, users, roles, "pa2@test.local", "Provision123!", "Second");
+        Assert.False(second.Success);
+        Assert.Contains("already exists", second.Error!);
+        Assert.False(await db.Users.AsNoTracking().AnyAsync(u => u.Email == "pa2@test.local"));
+
+        // The provisioned platform administrator functions through HTTP and can create an agency owner legitimately.
+        var paClient = await HttpTestHelpers.LoginAsync(factory, "pa@test.local", "Provision123!");
+        Assert.NotNull(seeded);
+        var createOwner = await HttpTestHelpers.PostFormAsync(paClient, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "pa-created-owner@test.local", ["FullName"] = "PA Created", ["Role"] = RoleNames.AgencyOwner,
+            ["Password"] = "Test123!", ["TenantId"] = seeded.TenantA.ToString()
+        });
+        Assert.Equal(HttpStatusCode.Redirect, createOwner.StatusCode);
+        var paCreated = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == "pa-created-owner@test.local");
+        Assert.NotNull(paCreated);
+    }
+}

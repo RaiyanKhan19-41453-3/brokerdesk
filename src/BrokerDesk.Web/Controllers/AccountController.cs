@@ -62,7 +62,15 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
         return View(model);
     }
 
-    /// <summary>Customer self-registration: creates a customer record and a portal login inside the chosen agency. Staff accounts are created by administrators only.</summary>
+    /// <summary>
+    /// Customer self-registration with verified onboarding:
+    /// 1) a customer record + INACTIVE, UNCONFIRMED portal account is created (email ownership is
+    ///    never claimed until proven); 2) a confirmation link is queued to the supplied email —
+    ///    <see cref="ConfirmEmail"/> proves ownership; 3) an agency owner/admin must still activate
+    ///    the account in Team administration before sign-in works. This prevents fraudulent
+    ///    takeover of an existing customer profile by registering their email first.
+    /// Staff accounts are created by administrators only (UsersAdmin matrix).
+    /// </summary>
     [HttpPost, AllowAnonymous, EnableRateLimiting("auth"), ValidateAntiForgeryToken]
     public async Task<IActionResult> Register(RegisterViewModel model, CancellationToken ct = default)
     {
@@ -72,7 +80,8 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
         if (tenantEntity is null) { ModelState.AddModelError(nameof(model.TenantId), "Select a valid agency."); return View(model); }
         if (await users.FindByEmailAsync(model.Email.Trim()) is not null)
         {
-            ModelState.AddModelError(nameof(model.Email), "An account with this email already exists.");
+            // Neutral message: does not confirm whether the email is registered.
+            ModelState.AddModelError(string.Empty, "Registration could not be completed with these details. If you already have an account, please sign in.");
             return View(model);
         }
         tenantContext.Set(tenantEntity.Id, null, "registration");
@@ -80,16 +89,16 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
         {
             TenantId = tenantEntity.Id, Type = CustomerType.Individual, FirstName = model.FirstName.Trim(),
             LastName = model.LastName?.Trim() ?? string.Empty, Email = model.Email.Trim().ToLower(),
-            Phone = model.Phone, Status = CustomerStatus.Lead, Source = "Portal registration"
+            Phone = model.Phone, Status = CustomerStatus.Lead, Source = "Portal registration (pending activation)"
         };
         db.Customers.Add(customer);
         await db.SaveChangesAsync(ct);
 
         var user = new ApplicationUser
         {
-            UserName = model.Email.Trim(), Email = model.Email.Trim(), EmailConfirmed = true,
+            UserName = model.Email.Trim(), Email = model.Email.Trim(), EmailConfirmed = false,
             FullName = $"{model.FirstName} {model.LastName}".Trim(), TenantId = tenantEntity.Id,
-            CustomerId = customer.Id, IsActive = true
+            CustomerId = customer.Id, IsActive = false
         };
         var result = await users.CreateAsync(user, model.Password);
         if (!result.Succeeded)
@@ -97,11 +106,49 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
             foreach (var e in result.Errors) ModelState.AddModelError(string.Empty, e.Description);
             return View(model);
         }
-        await users.AddToRoleAsync(user, RoleNames.Customer);
+        var roleResult = await users.AddToRoleAsync(user, RoleNames.Customer);
+        if (!roleResult.Succeeded)
+        {
+            await users.DeleteAsync(user);
+            db.Customers.Remove(customer);
+            await db.SaveChangesAsync(ct);
+            ModelState.AddModelError(string.Empty, "Registration could not be completed. Please try again.");
+            return View(model);
+        }
+
+        var confirmToken = await users.GenerateEmailConfirmationTokenAsync(user);
+        var confirmLink = Url.Action(nameof(ConfirmEmail), "Account", new { userId = user.Id, token = confirmToken }, Request.Scheme);
+        await notifications.QueueEmailAsync(tenantEntity.Id, user.Id, customer.Id, user.Email,
+            "Confirm your BrokerDesk customer account",
+            $"Confirm your email address to continue setting up your customer portal account: {confirmLink}\nYour agency will then activate the account before you can sign in.", "ApplicationUser", user.Id, ct);
+
+        // Notify agency owners/admins that an activation decision is pending.
+        var ownerRoleIds = await db.Roles.AsNoTracking().Where(r => r.Name == RoleNames.AgencyOwner || r.Name == RoleNames.AgencyAdministrator).Select(r => r.Id).ToListAsync(ct);
+        var ownerUserIds = await db.UserRoles.AsNoTracking().Where(ur => ownerRoleIds.Contains(ur.RoleId)).Select(ur => ur.UserId).ToListAsync(ct);
+        var owners = await db.Users.AsNoTracking()
+            .Where(u => u.TenantId == tenantEntity.Id && u.IsActive && ownerUserIds.Contains(u.Id)).ToListAsync(ct);
+        foreach (var owner in owners)
+        {
+            await notifications.QueueEmailAsync(tenantEntity.Id, owner.Id, null, owner.Email,
+                "New customer registration pending activation",
+                $"A new customer ({user.Email}) registered at {tenantEntity.Name} and confirmed/awaiting email confirmation. Review and activate the account in BrokerDesk Team administration if they are a genuine customer.", "ApplicationUser", user.Id, ct);
+        }
         tenantContext.Clear();
-        await signIn.SignInAsync(user, false);
-        TempData["Success"] = "Your customer account has been created. Welcome to BrokerDesk.";
-        return RedirectToAction("Index", "Portal");
+        TempData["Success"] = "Registration received. Check your email to confirm your address; your agency will activate the account, after which you can sign in.";
+        return RedirectToAction(nameof(Login));
+    }
+
+    /// <summary>Proves email ownership for a pending customer account. Does not by itself activate sign-in (agency activation is separate).</summary>
+    [AllowAnonymous]
+    public async Task<IActionResult> ConfirmEmail(Guid userId, string token)
+    {
+        ViewData["Title"] = "Confirm email";
+        if (string.IsNullOrWhiteSpace(token)) { ViewData["Result"] = "invalid"; return View(); }
+        var user = await users.FindByIdAsync(userId.ToString());
+        if (user is null) { ViewData["Result"] = "invalid"; return View(); }
+        var result = await users.ConfirmEmailAsync(user, token);
+        ViewData["Result"] = result.Succeeded ? "confirmed" : "invalid";
+        return View();
     }
 
     [AllowAnonymous, EnableRateLimiting("auth")]

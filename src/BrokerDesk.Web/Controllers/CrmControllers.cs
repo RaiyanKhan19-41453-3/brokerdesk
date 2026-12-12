@@ -36,7 +36,7 @@ public class CustomersController(CustomerService service, AppDbContext db, ITena
             ViewData["Activities"] = await service.GetActivitiesAsync(id, ct);
             ViewData["Documents"] = await db.Documents.AsNoTracking().Where(d => d.TenantId == tid && d.EntityType == "Customer" && d.EntityId == id).ToListAsync(ct);
             ViewData["AssignedAgentName"] = customer.AssignedAgentUserId.HasValue
-                ? (await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == customer.AssignedAgentUserId, ct))?.FullName
+                ? (await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == customer.AssignedAgentUserId && u.TenantId == tid, ct))?.FullName
                 : null;
             ViewData["Title"] = customer.DisplayName;
             return View(customer);
@@ -103,8 +103,17 @@ public class CustomersController(CustomerService service, AppDbContext db, ITena
         return File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", "customers.csv");
     }
 
-    private async Task<List<ApplicationUser>> StaffUsersAsync(CancellationToken ct) =>
-        await db.Users.AsNoTracking().Where(u => u.TenantId == tenantContext.TenantId && u.IsActive).OrderBy(u => u.FullName).ToListAsync(ct);
+    private async Task<List<ApplicationUser>> StaffUsersAsync(CancellationToken ct)
+    {
+        // Active staff of this tenant only (customer accounts are never assignable agents).
+        var staffRoleIds = await db.Roles.AsNoTracking()
+            .Where(r => RoleNames.Staff.Contains(r.Name!)).Select(r => r.Id).ToListAsync(ct);
+        var staffUserIds = await db.UserRoles.AsNoTracking()
+            .Where(ur => staffRoleIds.Contains(ur.RoleId)).Select(ur => ur.UserId).ToListAsync(ct);
+        return await db.Users.AsNoTracking()
+            .Where(u => u.TenantId == tenantContext.TenantId && u.IsActive && staffUserIds.Contains(u.Id))
+            .OrderBy(u => u.FullName).ToListAsync(ct);
+    }
 
     private async Task<CustomerFormViewModel> FormModelAsync(CustomerFormViewModel model, CancellationToken ct)
     {
@@ -116,11 +125,14 @@ public class CustomersController(CustomerService service, AppDbContext db, ITena
         m.Type, m.FirstName, m.LastName ?? string.Empty, m.CompanyName, m.Email, m.Phone, m.Mobile, m.Address, m.City,
         m.DateOfBirth, m.Occupation, m.NationalId, m.Status, m.Source, m.AssignedAgentUserId, m.Notes);
 
+    /// <summary>CSV cell escaping incl. spreadsheet formula-injection guard (leading =, +, −, @, tab/CR are neutralised with a leading apostrophe).</summary>
     internal static string Csv(string? value)
     {
         if (string.IsNullOrEmpty(value)) return string.Empty;
-        var v = value.Replace("\"", "\"\"");
-        return value.Contains(',') || value.Contains('"') || value.Contains('\n') ? $"\"{v}\"" : v;
+        var v = value;
+        if (v[0] is '=' or '+' or '-' or '@' or '\t' or '\r') v = "'" + v;
+        v = v.Replace("\"", "\"\"");
+        return value.Contains(',') || value.Contains('"') || value.Contains('\n') || value.Contains('\r') ? $"\"{v}\"" : v;
     }
 }
 

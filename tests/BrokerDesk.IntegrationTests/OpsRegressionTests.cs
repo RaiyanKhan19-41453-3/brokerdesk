@@ -1,0 +1,325 @@
+using BrokerDesk.Application;
+using BrokerDesk.Domain;
+using BrokerDesk.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace BrokerDesk.IntegrationTests;
+
+/// <summary>Notification-dispatch durability and document-storage hardening regressions (P1 §6, P2 §9).</summary>
+public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
+{
+    private readonly BrokerDeskTestFactory _factory;
+    private readonly SeededIds _ids;
+    private static SeededIds? _seeded;
+    private static readonly SemaphoreSlim SeedGate = new(1, 1);
+
+    public OpsRegressionTests(BrokerDeskTestFactory factory)
+    {
+        _factory = factory;
+        SeedGate.Wait();
+        try { _ids = _seeded ??= TestSeed.SeedAsync(factory.Services).GetAwaiter().GetResult(); }
+        finally { SeedGate.Release(); }
+    }
+
+    private sealed class DelegateEmailSender(Func<Task> behaviour) : IEmailSender
+    {
+        public int Calls;
+        public List<string> Recipients { get; } = new();
+        public async Task SendAsync(string toEmail, string subject, string body, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Calls);
+            lock (Recipients) Recipients.Add(toEmail);
+            await behaviour();
+        }
+        public int CallsFor(string email) { lock (Recipients) return Recipients.Count(r => r == email); }
+    }
+
+    private async Task<(AppDbContext Db, ITenantContext Tenant)> TenantDbAsync()
+    {
+        var scope = _factory.Services.CreateScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(_ids.TenantA, null, "ops-test");
+        return (scope.ServiceProvider.GetRequiredService<AppDbContext>(), tenant);
+    }
+
+    private async Task<Notification> QueueAsync(AppDbContext db, string email, string key)
+    {
+        var n = new Notification
+        {
+            TenantId = _ids.TenantA, Channel = "Email", RecipientEmail = email,
+            Subject = "ops-test", Body = "body", IdempotencyKey = key + Guid.NewGuid().ToString("N"),
+            Status = NotificationStatus.Queued
+        };
+        db.Notifications.Add(n);
+        await db.SaveChangesAsync();
+        return n;
+    }
+
+    private NotificationService ServiceWith(AppDbContext db, IEmailSender sender) => new((IApplicationDbContext)db, sender);
+
+    [Fact]
+    public async Task Dispatch_SmtpFailure_RetriesWithBackoff_NotSent()
+    {
+        var (db, _) = await TenantDbAsync();
+        var n = await QueueAsync(db, "retry@test.local", "NOTIF-FAIL-");
+        var sender = new DelegateEmailSender(() => throw new InvalidOperationException("SMTP connection refused"));
+        var service = ServiceWith(db, sender);
+
+        var (_, _) = await service.DispatchPendingAsync(_ids.TenantA);
+        Assert.Equal(1, sender.CallsFor("retry@test.local"));
+
+        var after = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.Failed, after.Status);
+        Assert.Equal(1, after.AttemptCount);
+        Assert.NotNull(after.NextAttemptAtUtc);
+        Assert.True(after.NextAttemptAtUtc > DateTime.UtcNow);
+        Assert.Contains("refused", after.FailureReason);
+    }
+
+    [Fact]
+    public async Task Dispatch_Success_MarksSentAfterAcceptance()
+    {
+        var (db, _) = await TenantDbAsync();
+        var n = await QueueAsync(db, "ok@test.local", "NOTIF-OK-");
+        var sender = new DelegateEmailSender(() => Task.CompletedTask);
+        await ServiceWith(db, sender).DispatchPendingAsync(_ids.TenantA);
+        var after = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.Sent, after.Status);
+        Assert.NotNull(after.SentAtUtc);
+        Assert.Equal(1, sender.CallsFor("ok@test.local"));
+    }
+
+    [Fact]
+    public async Task Dispatch_InvalidRecipient_DeadLetteredImmediately()
+    {
+        var (db, _) = await TenantDbAsync();
+        var n = await QueueAsync(db, "not-an-email", "NOTIF-BADRCPT-");
+        var sender = new DelegateEmailSender(() => Task.CompletedTask);
+        await ServiceWith(db, sender).DispatchPendingAsync(_ids.TenantA);
+        Assert.Equal(0, sender.CallsFor("not-an-email"));
+        var after = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.DeadLettered, after.Status);
+    }
+
+    [Fact]
+    public async Task Dispatch_ExhaustedRetries_DeadLettered()
+    {
+        var (db, _) = await TenantDbAsync();
+        var n = await QueueAsync(db, "always-fail@test.local", "NOTIF-EXHAUST-");
+        var sender = new DelegateEmailSender(() => throw new InvalidOperationException("down"));
+        var service = ServiceWith(db, sender);
+        for (var attempt = 1; attempt <= NotificationService.MaxAttempts; attempt++)
+        {
+            await service.DispatchPendingAsync(_ids.TenantA);
+            // Simulate time passing for the next retry window.
+            await db.Notifications.Where(x => x.Id == n.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAttemptAtUtc, (DateTime?)DateTime.UtcNow.AddMinutes(-1)));
+            db.ChangeTracker.Clear();
+        }
+        var after = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.DeadLettered, after.Status);
+        Assert.Equal(NotificationService.MaxAttempts, after.AttemptCount);
+        Assert.Equal(NotificationService.MaxAttempts, sender.CallsFor("always-fail@test.local"));
+    }
+
+    [Fact]
+    public async Task Dispatch_ClaimToken_PreventsConcurrentWorkersAndRecoversExpiredLease()
+    {
+        var (db, _) = await TenantDbAsync();
+        var n = await QueueAsync(db, "lease@test.local", "NOTIF-LEASE-");
+        var sender = new DelegateEmailSender(() => Task.CompletedTask);
+        var service = ServiceWith(db, sender);
+
+        var token1 = Guid.NewGuid();
+        Assert.True(await service.TryClaimAsync(n.Id, token1, DateTime.UtcNow.AddMinutes(5)));
+        // Second worker cannot claim while the lease is held.
+        var token2 = Guid.NewGuid();
+        Assert.False(await service.TryClaimAsync(n.Id, token2, DateTime.UtcNow.AddMinutes(5)));
+
+        // Dispatch skips it while leased.
+        await service.DispatchPendingAsync(_ids.TenantA);
+        Assert.Equal(0, sender.CallsFor("lease@test.local"));
+        var leased = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.Processing, leased.Status);
+
+        // Expire the lease (crashed worker) -> reclaimable and dispatchable.
+        await db.Notifications.Where(x => x.Id == n.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseExpiresAtUtc, (DateTime?)DateTime.UtcNow.AddMinutes(-1)));
+        db.ChangeTracker.Clear();
+        await service.DispatchPendingAsync(_ids.TenantA);
+        Assert.Equal(1, sender.CallsFor("lease@test.local"));
+        var after = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.Sent, after.Status);
+    }
+
+    [Fact]
+    public async Task Dispatch_CrashAfterSmtpAccept_RedeliversAtLeastOnce()
+    {
+        var (db, _) = await TenantDbAsync();
+        var n = await QueueAsync(db, "crash@test.local", "NOTIF-CRASH-");
+        var sender = new DelegateEmailSender(() => Task.CompletedTask);
+        var service = ServiceWith(db, sender);
+
+        // Worker 1 claims and the SMTP server accepts, then the process "crashes" before completing.
+        var token = Guid.NewGuid();
+        Assert.True(await service.TryClaimAsync(n.Id, token, DateTime.UtcNow.AddMinutes(5)));
+        await sender.SendAsync(n.RecipientEmail!, n.Subject, n.Body);
+        // (no completion update — crash window)
+
+        await db.Notifications.Where(x => x.Id == n.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseExpiresAtUtc, (DateTime?)DateTime.UtcNow.AddMinutes(-1)));
+        db.ChangeTracker.Clear();
+
+        await service.DispatchPendingAsync(_ids.TenantA);
+        // Documented at-least-once semantics: the recovery send is a second SMTP acceptance.
+        Assert.Equal(2, sender.CallsFor("crash@test.local"));
+        var after = await db.Notifications.AsNoTracking().FirstAsync(x => x.Id == n.Id);
+        Assert.Equal(NotificationStatus.Sent, after.Status);
+    }
+
+    [Fact]
+    public async Task RenewalReminders_AreIdempotentAcrossScans()
+    {
+        var (db, _) = await TenantDbAsync();
+        // Fresh expiring policy in its own right (seed policies end +200d in this suite).
+        string policyNumber;
+        using (var seedScope = _factory.Services.CreateScope())
+        {
+            var seedDb = seedScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            seedScope.ServiceProvider.GetRequiredService<ITenantContext>().Set(null, null, "ops-seed", isPlatformAdmin: true);
+            policyNumber = "PO-OPS-" + Guid.NewGuid().ToString("N")[..6].ToUpperInvariant();
+            seedDb.Policies.Add(new Policy
+            {
+                TenantId = _ids.TenantA, Number = policyNumber, CarrierPolicyNumber = policyNumber,
+                CustomerId = _ids.CustomerAId, CarrierId = _ids.CarrierAId, Status = PolicyStatus.Active,
+                SumInsured = 1000000m, Premium = 10000m, CommissionablePremium = 10000m, CurrencyCode = "BDT",
+                StartDateUtc = DateTime.UtcNow.AddDays(-355), EndDateUtc = DateTime.UtcNow.AddDays(10), RenewalDateUtc = DateTime.UtcNow.AddDays(10)
+            });
+            await seedDb.SaveChangesAsync();
+        }
+
+        using var scope = _factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<ITenantContext>().Set(_ids.TenantA, null, "ops-renewal");
+        var scopedRenewals = scope.ServiceProvider.GetRequiredService<RenewalService>();
+        await scopedRenewals.RunScanAsync();
+        var afterFirst = await db.Notifications.AsNoTracking()
+            .CountAsync(x => x.Subject == $"Renewal reminder: policy {policyNumber}");
+        await scopedRenewals.RunScanAsync();
+        var afterSecond = await db.Notifications.AsNoTracking()
+            .CountAsync(x => x.Subject == $"Renewal reminder: policy {policyNumber}");
+        Assert.Equal(1, afterFirst);
+        Assert.Equal(afterFirst, afterSecond);
+    }
+
+    // ---------- Documents ----------
+
+    private DocumentService DocService(AppDbContext db, ITenantContext tenant) =>
+        new((IApplicationDbContext)db, tenant, new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })));
+
+    [Fact]
+    public async Task Upload_SpoofedContentRejected_NoRowNoFile()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var before = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
+
+        // Text bytes named .png with an image MIME type: signature wins, upload rejected.
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("this is plain text not a png")),
+                "fake.png", "image/png", DocumentCategory.Other, "Customer", _ids.CustomerAId));
+        Assert.Contains("does not match", ex.Message);
+        Assert.False(await db.Documents.AsNoTracking().AnyAsync(d => d.FileName == "fake.png"));
+        var after = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task Upload_ValidPdfSignatureAccepted_AndDownloadRoundTrips()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var pdfBytes = System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 regression content");
+        var doc = await service.UploadAsync(new MemoryStream(pdfBytes), "evidence.pdf", "text/plain", DocumentCategory.ClaimEvidence, "Customer", _ids.CustomerAId);
+        Assert.Equal("application/pdf", doc.ContentType); // canonical type derived from signature, not client MIME
+        Assert.Equal(pdfBytes.LongLength, doc.SizeBytes);
+        await using var stream = await service.OpenReadAsync(doc.Id);
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        Assert.Equal(pdfBytes, ms.ToArray());
+    }
+
+    [Fact]
+    public async Task Upload_OversizedStreamRejected()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var huge = new MemoryStream();
+        await huge.WriteAsync(System.Text.Encoding.UTF8.GetBytes("%PDF-"));
+        var chunk = new byte[1024 * 1024];
+        for (var i = 0; i < 11; i++) await huge.WriteAsync(chunk);
+        huge.Position = 0;
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            service.UploadAsync(huge, "huge.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId));
+        Assert.Contains("10 MB", ex.Message);
+    }
+
+    [Fact]
+    public async Task Upload_CrossTenantEntityRejected()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.4 x")),
+                "x.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerBId));
+        Assert.Contains("not found in your agency", ex.Message);
+    }
+
+    [Fact]
+    public async Task Upload_CustomerCannotUploadToOtherCustomersEntity()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(_ids.TenantA, _ids.CustomerAUserId, "cust", isCustomer: true, customerId: _ids.CustomerAId);
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var service = DocService(db, tenant);
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.4 x")),
+                "x.pdf", "application/pdf", DocumentCategory.Policy, "Policy", _ids.PolicyA2Id));
+        Assert.Contains("not found in your agency", ex.Message);
+    }
+
+    [Fact]
+    public async Task Storage_PathTraversalRejected()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "brokerdesk-docroot-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var storage = new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = root }));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("../secret.txt"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("a/../../secret.txt"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("../" + Path.GetFileName(root) + "-evil/file.txt"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.DeleteAsync("../../etc/passwd"));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task Upload_MetadataFailure_LeavesNoOrphanFile()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var before = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
+
+        // Poison the change tracker with a duplicate-email customer so the metadata SaveChanges fails after the blob is stored.
+        db.Customers.Add(new Customer { TenantId = _ids.TenantA, FirstName = "Dup", LastName = "Row", Email = "alpha@test.local", Status = CustomerStatus.Lead });
+        await Assert.ThrowsAsync<DbUpdateException>(() =>
+            service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.4 orphan-check")),
+                "orphan.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId));
+
+        var after = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
+        Assert.Equal(before, after);
+    }
+}

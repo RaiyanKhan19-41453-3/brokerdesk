@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using BrokerDesk.Application;
 using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
@@ -39,19 +40,30 @@ public class TenantsController(AppDbContext db, UserManager<ApplicationUser> use
         try { MoneyRules.ValidateCurrency(model.CurrencyCode); } catch (Exception ex) { ModelState.AddModelError(nameof(model.CurrencyCode), ex.Message); return View(model); }
         db.Tenants.Add(model);
         await db.SaveChangesAsync(ct);
+        await WriteAuditAsync("Tenant.Create", model.Id.ToString(), model.Name, model.Id, ct);
 
         if (!string.IsNullOrWhiteSpace(ownerEmail) && !string.IsNullOrWhiteSpace(ownerPassword))
         {
+            // Owner role is hard-coded server-side here; never taken from the request.
             var owner = new ApplicationUser { UserName = ownerEmail.Trim(), Email = ownerEmail.Trim(), EmailConfirmed = true, FullName = string.IsNullOrWhiteSpace(ownerName) ? ownerEmail : ownerName, TenantId = model.Id, IsActive = true };
             var result = await users.CreateAsync(owner, ownerPassword);
-            if (result.Succeeded)
+            if (!result.Succeeded)
             {
-                await users.AddToRoleAsync(owner, RoleNames.AgencyOwner);
-                tenantContext.Set(model.Id, tenantContext.UserId, tenantContext.UserName);
-                await notifications.QueueEmailAsync(model.Id, owner.Id, null, owner.Email, "Your BrokerDesk agency owner account",
-                    "An agency owner account has been created for you. Sign in and change your password immediately.", "Tenant", model.Id, ct);
-                tenantContext.Set(null, tenantContext.UserId, tenantContext.UserName, isPlatformAdmin: true);
+                TempData["Error"] = "Agency created, but the owner account could not be created: " + string.Join("; ", result.Errors.Select(e => e.Description));
+                return RedirectToAction(nameof(Index));
             }
+            var roleResult = await users.AddToRoleAsync(owner, RoleNames.AgencyOwner);
+            if (!roleResult.Succeeded)
+            {
+                TempData["Error"] = "Agency created, but assigning the AgencyOwner role failed: " + string.Join("; ", roleResult.Errors.Select(e => e.Description));
+                return RedirectToAction(nameof(Index));
+            }
+            await users.UpdateSecurityStampAsync(owner);
+            tenantContext.Set(model.Id, tenantContext.UserId, tenantContext.UserName);
+            await notifications.QueueEmailAsync(model.Id, owner.Id, null, owner.Email, "Your BrokerDesk agency owner account",
+                "An agency owner account has been created for you. Sign in and change your password immediately.", "Tenant", model.Id, ct);
+            tenantContext.Set(null, tenantContext.UserId, tenantContext.UserName, isPlatformAdmin: true);
+            await WriteAuditAsync("User.Create", owner.Id.ToString(), $"{owner.Email} as {RoleNames.AgencyOwner} in agency {model.Slug}", model.Id, ct);
         }
         TempData["Success"] = $"Agency '{model.Name}' created.";
         return RedirectToAction(nameof(Index));
@@ -60,15 +72,48 @@ public class TenantsController(AppDbContext db, UserManager<ApplicationUser> use
     public async Task<IActionResult> ToggleActive(Guid id, CancellationToken ct)
     {
         var tenant = await db.Tenants.FirstOrDefaultAsync(t => t.Id == id, ct);
-        if (tenant is not null) { tenant.IsActive = !tenant.IsActive; await db.SaveChangesAsync(ct); TempData["Success"] = "Agency status updated."; }
+        if (tenant is not null)
+        {
+            tenant.IsActive = !tenant.IsActive;
+            await db.SaveChangesAsync(ct);
+            await WriteAuditAsync("Tenant.ToggleActive", tenant.Id.ToString(), $"IsActive={tenant.IsActive}", tenant.Id, ct);
+            TempData["Success"] = "Agency status updated.";
+        }
         return RedirectToAction(nameof(Index));
+    }
+
+    private async Task WriteAuditAsync(string action, string entityId, string description, Guid? tenantId, CancellationToken ct)
+    {
+        db.AuditLogs.Add(new AuditLog
+        {
+            TenantId = tenantId, ActorUserId = tenantContext.UserId, ActorName = tenantContext.UserName,
+            Action = action, EntityType = "Tenant", EntityId = entityId, Description = description
+        });
+        await db.SaveChangesAsync(ct);
     }
 }
 
-/// <summary>Agency user administration. Owners/admins manage their own agency's users; platform admins manage any.</summary>
+/// <summary>
+/// Agency user administration with server-side role-assignment authorization
+/// (<see cref="RolePolicy"/>). Agency owners/admins manage only their own tenant's
+/// non-customer staff; platform administrators manage any tenant. Every privileged
+/// change bumps the target's security stamp (immediate session/claims invalidation
+/// via zero-interval stamp validation) and is audit-logged.
+/// </summary>
 [Authorize(Policy = "AgencyOwnerOrAdmin")]
 public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> users, NotificationService notifications, ITenantContext tenantContext) : Controller
 {
+    private string? ActingRole()
+    {
+        if (User.IsInRole(RoleNames.PlatformAdministrator)) return RoleNames.PlatformAdministrator;
+        if (User.IsInRole(RoleNames.AgencyOwner)) return RoleNames.AgencyOwner;
+        if (User.IsInRole(RoleNames.AgencyAdministrator)) return RoleNames.AgencyAdministrator;
+        return null;
+    }
+
+    private bool CanAccessTenantUser(ApplicationUser target) =>
+        tenantContext.IsPlatformAdmin || (target.TenantId.HasValue && target.TenantId == tenantContext.TenantId);
+
     public async Task<IActionResult> Index(CancellationToken ct)
     {
         var tenantId = tenantContext.TenantId;
@@ -77,6 +122,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             .OrderBy(u => u.FullName).ToListAsync(ct);
         var withRoles = new List<(ApplicationUser User, string Roles)>();
         foreach (var u in list) withRoles.Add((u, string.Join(", ", await users.GetRolesAsync(u))));
+        ViewData["AssignableRoles"] = RolePolicy.AssignableRolesFor(ActingRole()).ToList();
         ViewData["Title"] = "Team members";
         return View(withRoles);
     }
@@ -86,7 +132,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         var model = new UserCreateViewModel
         {
             Tenants = await db.Tenants.AsNoTracking().Where(t => t.IsActive).OrderBy(t => t.Name).ToListAsync(ct),
-            Roles = RoleNames.All.Where(r => r != RoleNames.PlatformAdministrator).ToList()
+            Roles = RolePolicy.AssignableRolesFor(ActingRole()).ToList()
         };
         return View(model);
     }
@@ -95,12 +141,19 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
     public async Task<IActionResult> Create(UserCreateViewModel model, CancellationToken ct = default)
     {
         model.Tenants = await db.Tenants.AsNoTracking().Where(t => t.IsActive).OrderBy(t => t.Name).ToListAsync(ct);
-        model.Roles = RoleNames.All.Where(r => r != RoleNames.PlatformAdministrator).ToList();
+        model.Roles = RolePolicy.AssignableRolesFor(ActingRole()).ToList();
         if (!ModelState.IsValid) return View(model);
-        var tenantId = tenantContext.IsPlatformAdmin ? (model.TenantId ?? throw new BusinessException("Select an agency for the new user.")) : Guard.RequireTenant(tenantContext);
+
+        // Server-side matrix enforcement — forged role values never reach Identity.
+        try { RolePolicy.EnsureCanAssign(ActingRole(), model.Role); }
+        catch (BusinessException ex) { ModelState.AddModelError(nameof(model.Role), ex.Message); return View(model); }
+
+        var tenantId = tenantContext.IsPlatformAdmin
+            ? (model.TenantId ?? throw new BusinessException("Select an agency for the new user."))
+            : Guard.RequireTenant(tenantContext);
         if (await users.FindByEmailAsync(model.Email.Trim()) is not null)
         {
-            ModelState.AddModelError(nameof(model.Email), "A user with this email already exists.");
+            ModelState.AddModelError(string.Empty, "Registration could not be completed with these details. If this email is already registered, sign in or use password reset.");
             return View(model);
         }
         var user = new ApplicationUser
@@ -114,9 +167,17 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             foreach (var e in result.Errors) ModelState.AddModelError(string.Empty, e.Description);
             return View(model);
         }
-        await users.AddToRoleAsync(user, model.Role);
+        var roleResult = await users.AddToRoleAsync(user, model.Role);
+        if (!roleResult.Succeeded)
+        {
+            await users.DeleteAsync(user);
+            foreach (var e in roleResult.Errors) ModelState.AddModelError(string.Empty, e.Description);
+            return View(model);
+        }
+        await users.UpdateSecurityStampAsync(user);
         await notifications.QueueEmailAsync(tenantId, user.Id, null, user.Email, "Your BrokerDesk account",
             $"A BrokerDesk account was created for you with the role '{model.Role}'. Sign in with the credentials provided by your administrator and change your password.", "ApplicationUser", user.Id, ct);
+        await WriteAuditAsync("User.Create", user.Id.ToString(), $"{user.Email} as {model.Role} in tenant {tenantId}", tenantId, ct);
         TempData["Success"] = "Team member created and invitation email queued.";
         return RedirectToAction(nameof(Index));
     }
@@ -125,14 +186,37 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
     public async Task<IActionResult> ToggleActive(Guid id, CancellationToken ct = default)
     {
         var user = await users.FindByIdAsync(id.ToString());
-        if (user is not null && (tenantContext.IsPlatformAdmin || user.TenantId == tenantContext.TenantId) && user.Id != tenantContext.UserId)
+        if (user is null || !CanAccessTenantUser(user) || user.Id == tenantContext.UserId)
         {
-            user.IsActive = !user.IsActive;
-            if (!user.IsActive) user.LockoutEnd = DateTimeOffset.UtcNow.AddYears(10);
-            else user.LockoutEnd = null;
-            await users.UpdateAsync(user);
-            TempData["Success"] = user.IsActive ? "Account activated." : "Account deactivated. Existing sessions are rejected by middleware on the next request.";
+            TempData["Error"] = "Account not found or not accessible.";
+            return RedirectToAction(nameof(Index));
         }
+        var currentRoles = await users.GetRolesAsync(user);
+        if (currentRoles.Contains(RoleNames.PlatformAdministrator) && ActingRole() != RoleNames.PlatformAdministrator)
+        {
+            TempData["Error"] = "Platform administrator accounts can only be managed by a platform administrator.";
+            return RedirectToAction(nameof(Index));
+        }
+        if (!user.IsActive && currentRoles.Contains(RoleNames.AgencyOwner)
+            && await CountActiveOwnersAsync(user.TenantId, ct) <= 1)
+        {
+            TempData["Error"] = "The last active agency owner cannot be deactivated.";
+            return RedirectToAction(nameof(Index));
+        }
+        user.IsActive = !user.IsActive;
+        if (!user.IsActive) user.LockoutEnd = DateTimeOffset.UtcNow.AddYears(10);
+        else user.LockoutEnd = null;
+        var update = await users.UpdateAsync(user);
+        if (!update.Succeeded)
+        {
+            TempData["Error"] = "Update failed: " + string.Join("; ", update.Errors.Select(e => e.Description));
+            return RedirectToAction(nameof(Index));
+        }
+        await users.UpdateSecurityStampAsync(user);
+        await WriteAuditAsync(user.IsActive ? "User.Activate" : "User.Deactivate", user.Id.ToString(), user.Email ?? string.Empty, user.TenantId, ct);
+        TempData["Success"] = user.IsActive
+            ? "Account activated."
+            : "Account deactivated. Existing sessions are invalidated on the next request (security stamp).";
         return RedirectToAction(nameof(Index));
     }
 
@@ -140,13 +224,43 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
     public async Task<IActionResult> SetRole(Guid id, string role, CancellationToken ct = default)
     {
         var user = await users.FindByIdAsync(id.ToString());
-        if (user is not null && RoleNames.All.Contains(role) && role != RoleNames.PlatformAdministrator
-            && (tenantContext.IsPlatformAdmin || user.TenantId == tenantContext.TenantId))
+        if (user is null || !CanAccessTenantUser(user))
         {
-            await users.RemoveFromRolesAsync(user, await users.GetRolesAsync(user));
-            await users.AddToRoleAsync(user, role);
-            TempData["Success"] = "Role updated.";
+            TempData["Error"] = "Account not found or not accessible.";
+            return RedirectToAction(nameof(Index));
         }
+        var currentRoles = await users.GetRolesAsync(user);
+        try
+        {
+            RolePolicy.EnsureCanModifyTarget(ActingRole(), currentRoles);
+            RolePolicy.EnsureCanAssign(ActingRole(), role);
+        }
+        catch (BusinessException ex)
+        {
+            TempData["Error"] = ex.Message;
+            return RedirectToAction(nameof(Index));
+        }
+        if (currentRoles.Contains(RoleNames.AgencyOwner) && role != RoleNames.AgencyOwner && user.IsActive
+            && await CountActiveOwnersAsync(user.TenantId, ct) <= 1)
+        {
+            TempData["Error"] = "The last active agency owner cannot be demoted.";
+            return RedirectToAction(nameof(Index));
+        }
+        var remove = await users.RemoveFromRolesAsync(user, currentRoles);
+        if (!remove.Succeeded)
+        {
+            TempData["Error"] = "Role change failed: " + string.Join("; ", remove.Errors.Select(e => e.Description));
+            return RedirectToAction(nameof(Index));
+        }
+        var add = await users.AddToRoleAsync(user, role);
+        if (!add.Succeeded)
+        {
+            TempData["Error"] = "Role change failed: " + string.Join("; ", add.Errors.Select(e => e.Description));
+            return RedirectToAction(nameof(Index));
+        }
+        await users.UpdateSecurityStampAsync(user);
+        await WriteAuditAsync("User.SetRole", user.Id.ToString(), $"{user.Email}: {string.Join(",", currentRoles)} -> {role}", user.TenantId, ct);
+        TempData["Success"] = "Role updated. The user's existing sessions no longer carry the old privileges.";
         return RedirectToAction(nameof(Index));
     }
 
@@ -154,27 +268,67 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
     public async Task<IActionResult> SendPasswordReset(Guid id, CancellationToken ct = default)
     {
         var user = await users.FindByIdAsync(id.ToString());
-        if (user is not null && (tenantContext.IsPlatformAdmin || user.TenantId == tenantContext.TenantId))
+        if (user is null || !CanAccessTenantUser(user))
         {
-            var token = await users.GeneratePasswordResetTokenAsync(user);
-            var link = Url.Action("ResetPassword", "Account", new { email = user.Email, token }, Request.Scheme);
-            var tenantId = user.TenantId ?? Guid.Empty;
-            await notifications.QueueEmailAsync(tenantId, user.Id, user.CustomerId, user.Email, "Reset your BrokerDesk password", $"Reset link: {link}", "ApplicationUser", user.Id, ct);
-            TempData["Success"] = "Password reset email queued.";
+            TempData["Error"] = "Account not found or not accessible.";
+            return RedirectToAction(nameof(Index));
         }
+        var currentRoles = await users.GetRolesAsync(user);
+        if (currentRoles.Contains(RoleNames.PlatformAdministrator) && ActingRole() != RoleNames.PlatformAdministrator)
+        {
+            TempData["Error"] = "Platform administrator accounts can only be managed by a platform administrator.";
+            return RedirectToAction(nameof(Index));
+        }
+        var token = await users.GeneratePasswordResetTokenAsync(user);
+        var link = Url.Action("ResetPassword", "Account", new { email = user.Email, token }, Request.Scheme);
+        var tenantId = user.TenantId ?? Guid.Empty;
+        await notifications.QueueEmailAsync(tenantId, user.Id, user.CustomerId, user.Email, "Reset your BrokerDesk password", $"Reset link: {link}", "ApplicationUser", user.Id, ct);
+        await WriteAuditAsync("User.PasswordResetSent", user.Id.ToString(), user.Email ?? string.Empty, user.TenantId, ct);
+        TempData["Success"] = "Password reset email queued.";
         return RedirectToAction(nameof(Index));
+    }
+
+    private async Task<int> CountActiveOwnersAsync(Guid? tenantId, CancellationToken ct)
+    {
+        if (!tenantId.HasValue) return 0;
+        var ownerRoleIds = await db.Roles.AsNoTracking()
+            .Where(r => r.Name == RoleNames.AgencyOwner).Select(r => r.Id).ToListAsync(ct);
+        var ownerUserIds = await db.UserRoles.AsNoTracking()
+            .Where(ur => ownerRoleIds.Contains(ur.RoleId)).Select(ur => ur.UserId).ToListAsync(ct);
+        return await db.Users.AsNoTracking()
+            .CountAsync(u => u.TenantId == tenantId && u.IsActive && ownerUserIds.Contains(u.Id), ct);
+    }
+
+    private async Task WriteAuditAsync(string action, string entityId, string description, Guid? tenantId, CancellationToken ct)
+    {
+        db.AuditLogs.Add(new AuditLog
+        {
+            TenantId = tenantId, ActorUserId = tenantContext.UserId, ActorName = tenantContext.UserName,
+            Action = action, EntityType = "ApplicationUser", EntityId = entityId, Description = description
+        });
+        await db.SaveChangesAsync(ct);
     }
 }
 
-/// <summary>Append-only audit trail viewer (agency owners/admins and platform admins).</summary>
+/// <summary>
+/// Append-only audit trail viewer. Agency users see only their own tenant's events
+/// (EF query filter + explicit predicate, defence in depth); platform administrators
+/// see platform-wide events for platform administration.
+/// </summary>
 [Authorize(Policy = "AgencyOwnerOrAdmin")]
-public class AuditController(AppDbContext db) : Controller
+public class AuditController(AppDbContext db, ITenantContext tenantContext) : Controller
 {
     public async Task<IActionResult> Index(int page = 1, CancellationToken ct = default)
     {
-        var logs = await db.AuditLogs.AsNoTracking().OrderByDescending(a => a.CreatedAtUtc).Take(500).ToListAsync(ct);
+        var query = db.AuditLogs.AsNoTracking()
+            .Where(a => tenantContext.IsPlatformAdmin || a.TenantId == tenantContext.TenantId)
+            .OrderByDescending(a => a.CreatedAtUtc);
+        var total = await query.CountAsync(ct);
+        var pageSize = 25;
+        page = Math.Clamp(page, 1, Math.Max(1, (int)Math.Ceiling(total / (double)pageSize)));
+        var items = await query.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
         ViewData["Title"] = "Audit trail";
-        ViewData["Model"] = Paging.Paginate(logs, page, 25);
+        ViewData["Model"] = new PagedResult<AuditLog> { Items = items, Page = page, PageSize = pageSize, TotalCount = total };
         return View();
     }
 }

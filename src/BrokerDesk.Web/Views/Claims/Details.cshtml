@@ -1,6 +1,6 @@
 @model BrokerDesk.Domain.Claim
 @{
-    var officers = (List<BrokerDesk.Infrastructure.ApplicationUser>)ViewData["Officers"]!;
+    var officers = (List<BrokerDesk.Application.TenantUserInfo>)ViewData["Officers"]!;
 }
 <div class="page-head"><div><h1>Claim @Model.Number</h1>
 <p class="lead"><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · @Model.Customer?.DisplayName · Policy @Model.Policy?.Number</p></div>

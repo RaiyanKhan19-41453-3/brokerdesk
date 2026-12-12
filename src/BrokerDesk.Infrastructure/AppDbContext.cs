@@ -39,6 +39,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
     public DbSet<FinancialLedgerEntry> LedgerEntries => Set<FinancialLedgerEntry>();
     public DbSet<CommissionEntry> CommissionEntries => Set<CommissionEntry>();
     public DbSet<CommissionPayment> CommissionPayments => Set<CommissionPayment>();
+    public DbSet<CommissionPaymentAllocation> CommissionPaymentAllocations => Set<CommissionPaymentAllocation>();
+    public DbSet<TenantSequence> TenantSequences => Set<TenantSequence>();
     public DbSet<Claim> Claims => Set<Claim>();
     public DbSet<ClaimHistory> ClaimHistories => Set<ClaimHistory>();
     public DbSet<StoredDocument> Documents => Set<StoredDocument>();
@@ -46,6 +48,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
 
     public Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction BeginTransaction() => Database.BeginTransaction();
+    public Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? CurrentTransaction => Database.CurrentTransaction;
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -60,16 +63,22 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         builder.Entity<Tenant>(b =>
         {
             b.HasIndex(t => t.Slug).IsUnique();
-            b.Property(t => t.DefaultTaxRatePercent).HasPrecision(18, 2);
         });
 
-        // Money / percent columns: fixed precision, never floating point.
+        // Deliberate decimal precision (never floating point):
+        // - monetary values: numeric(18,2)
+        // - percentages and per-thousand rating factors: numeric(9,4) so configured
+        //   rates such as 12.3456 are not silently rounded to two places.
         foreach (var entityType in builder.Model.GetEntityTypes())
         {
             foreach (var property in entityType.GetProperties())
             {
                 if (property.ClrType == typeof(decimal))
-                    property.SetColumnType("numeric(18,2)");
+                {
+                    var isRate = property.Name.EndsWith("Percent", StringComparison.Ordinal)
+                        || property.Name == nameof(InsuranceProduct.RatePerThousandOfSumInsured);
+                    property.SetColumnType(isRate ? "numeric(9,4)" : "numeric(18,2)");
+                }
             }
             foreach (var fk in entityType.GetForeignKeys())
                 fk.DeleteBehavior = DeleteBehavior.Restrict;
@@ -131,9 +140,28 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(c => new { c.TenantId, c.Status });
             b.HasMany(c => c.History).WithOne().HasForeignKey(h => h.ClaimId);
         });
-        builder.Entity<Notification>(b => b.HasIndex(n => n.IdempotencyKey).IsUnique());
+        builder.Entity<CommissionPaymentAllocation>(b =>
+        {
+            b.HasIndex(a => a.CommissionPaymentId);
+            b.HasIndex(a => a.CommissionEntryId);
+            b.HasOne(a => a.CommissionPayment).WithMany(p => p.Allocations).HasForeignKey(a => a.CommissionPaymentId);
+            b.HasOne(a => a.CommissionEntry).WithMany().HasForeignKey(a => a.CommissionEntryId);
+        });
+        builder.Entity<TenantSequence>(b => b.HasIndex(s => new { s.TenantId, s.SequenceName }).IsUnique());
+        builder.Entity<CommissionEntry>(b => b.HasIndex(c => c.ReversesEntryId));
+        builder.Entity<Notification>(b =>
+        {
+            b.HasIndex(n => n.IdempotencyKey).IsUnique();
+            b.HasIndex(n => new { n.Status, n.NextAttemptAtUtc });
+        });
         builder.Entity<StoredDocument>(b => b.HasIndex(d => new { d.TenantId, d.EntityType, d.EntityId }));
-        builder.Entity<AuditLog>(b => b.HasIndex(a => new { a.TenantId, a.CreatedAtUtc }));
+        builder.Entity<AuditLog>(b =>
+        {
+            b.HasIndex(a => new { a.TenantId, a.CreatedAtUtc });
+            // Tenantless (platform) audit rows are visible only to platform administrators;
+            // agency users see only their own tenant's rows. Enforced for every query.
+            b.HasQueryFilter(a => tenantContext.IsPlatformAdmin || a.TenantId == tenantContext.TenantId);
+        });
 
         ApplyTenantFilter<Customer>(builder);
         ApplyTenantFilter<CustomerNote>(builder);
@@ -153,6 +181,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         ApplyTenantFilter<FinancialLedgerEntry>(builder);
         ApplyTenantFilter<CommissionEntry>(builder);
         ApplyTenantFilter<CommissionPayment>(builder);
+        ApplyTenantFilter<CommissionPaymentAllocation>(builder);
+        ApplyTenantFilter<TenantSequence>(builder);
         ApplyTenantFilter<Claim>(builder);
         ApplyTenantFilter<ClaimHistory>(builder);
         ApplyTenantFilter<StoredDocument>(builder);
@@ -169,15 +199,46 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         builder.Entity<T>().HasQueryFilter(e => tenantContext.IsPlatformAdmin || e.TenantId == tenantContext.TenantId);
     }
 
+    /// <summary>
+    /// Write-side tenant enforcement (complementing the read-side query filters):
+    /// non-platform actors may only insert rows for their own tenant and may never
+    /// change a row's TenantId. Platform administrators (and provisioning/seed under a
+    /// platform context) bypass, by design and only there.
+    /// </summary>
     public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
         var now = DateTime.UtcNow;
         foreach (var entry in ChangeTracker.Entries<TenantEntity>())
         {
-            if (entry.State == EntityState.Added && entry.Entity.TenantId == Guid.Empty && tenantContext.TenantId.HasValue)
-                entry.Entity.TenantId = tenantContext.TenantId.Value;
+            if (entry.State == EntityState.Added)
+            {
+                if (entry.Entity.TenantId == Guid.Empty)
+                {
+                    if (tenantContext.TenantId.HasValue)
+                        entry.Entity.TenantId = tenantContext.TenantId.Value;
+                    else if (!tenantContext.IsPlatformAdmin)
+                        throw new InvalidOperationException("Cannot create a tenant record without an agency context.");
+                }
+                else if (!tenantContext.IsPlatformAdmin && tenantContext.TenantId.HasValue
+                    && entry.Entity.TenantId != tenantContext.TenantId.Value)
+                {
+                    throw new InvalidOperationException("Cross-tenant write rejected: new records must belong to the current agency.");
+                }
+                else if (!tenantContext.IsPlatformAdmin && !tenantContext.TenantId.HasValue)
+                {
+                    throw new InvalidOperationException("Cannot create a tenant record without an agency context.");
+                }
+            }
             if (entry.State == EntityState.Modified)
+            {
                 entry.Entity.UpdatedAtUtc = now;
+                if (!tenantContext.IsPlatformAdmin)
+                {
+                    var originalTenantId = entry.OriginalValues.GetValue<Guid>(nameof(TenantEntity.TenantId));
+                    if (entry.Entity.TenantId != originalTenantId)
+                        throw new InvalidOperationException("Tenant ownership of a record cannot be changed.");
+                }
+            }
         }
         return await base.SaveChangesAsync(cancellationToken);
     }

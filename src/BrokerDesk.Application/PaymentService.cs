@@ -5,7 +5,7 @@ namespace BrokerDesk.Application;
 
 public sealed record PaymentRecordInput(Guid CustomerId, Guid? PolicyId, decimal Amount, string CurrencyCode, PaymentMethod Method, string? Reference, DateTime PaymentDateUtc, string? Notes, string? IdempotencyKey);
 
-public sealed class PaymentService(IApplicationDbContext db, ITenantContext tenant)
+public sealed class PaymentService(IApplicationDbContext db, ITenantContext tenant, NumberService numbers, CommissionService commissions)
 {
     public async Task<List<Payment>> SearchAsync(string? search, Guid? customerId, Guid? policyId, CancellationToken ct = default)
     {
@@ -26,12 +26,15 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
     /// <summary>
     /// Record a premium receipt. Financial records are append-only: a correction is made by
     /// voiding, which writes a reversing ledger entry. Idempotency keys make retries safe.
+    /// Overpayment against a linked policy is rejected (no silent negative receivables);
+    /// payments with no policy link are recorded as unallocated customer receipts.
     /// </summary>
     public async Task<Payment> RecordAsync(PaymentRecordInput input, CancellationToken ct = default)
     {
         MoneyRules.ValidateCurrency(input.CurrencyCode);
         MoneyRules.ValidateAmount(input.Amount);
         var tenantId = Guard.RequireTenant(tenant);
+        var amount = MoneyRules.Round(input.Amount);
 
         if (!string.IsNullOrWhiteSpace(input.IdempotencyKey))
         {
@@ -49,13 +52,21 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
             if (policy.CustomerId != customer.Id) throw new BusinessException("The policy does not belong to the selected customer.");
             if (!string.Equals(policy.CurrencyCode, input.CurrencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
                 throw new BusinessException("Payment currency must match the policy currency. Different currencies are never silently aggregated.");
+            if (policy.Status is PolicyStatus.Cancelled or PolicyStatus.Lapsed)
+                throw new BusinessException("Payments cannot be recorded against a cancelled or lapsed policy.");
+            var alreadyPaid = await db.Payments
+                .Where(p => p.PolicyId == policy.Id && p.Status == PaymentStatus.Recorded)
+                .SumAsync(p => p.Amount, ct);
+            var outstanding = policy.Premium - alreadyPaid;
+            if (amount > outstanding)
+                throw new BusinessException($"Payment of {amount} {policy.CurrencyCode} exceeds the outstanding premium of {MoneyRules.Round(outstanding)} {policy.CurrencyCode} for policy {policy.Number}. Overpayments are not accepted; record the exact outstanding amount or an endorsement must increase the premium first.");
         }
 
-        var count = await db.Payments.CountAsync(p => p.TenantId == tenantId, ct);
+        var receiptNumber = await numbers.NextAsync(NumberService.Payment, "RC", () => numbers.MaxPaymentSuffixAsync(ct), ct);
         var payment = new Payment
         {
-            TenantId = tenantId, ReceiptNumber = $"RC-{count + 1:D5}", CustomerId = customer.Id, PolicyId = policy?.Id,
-            Amount = MoneyRules.Round(input.Amount), CurrencyCode = input.CurrencyCode.Trim().ToUpperInvariant(),
+            TenantId = tenantId, ReceiptNumber = receiptNumber, CustomerId = customer.Id, PolicyId = policy?.Id,
+            Amount = amount, CurrencyCode = input.CurrencyCode.Trim().ToUpperInvariant(),
             Method = input.Method, Reference = input.Reference,
             PaymentDateUtc = DateTime.SpecifyKind(input.PaymentDateUtc, DateTimeKind.Utc),
             Status = PaymentStatus.Recorded, RecordedByUserId = tenant.UserId, Notes = input.Notes,
@@ -76,6 +87,12 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
         return payment;
     }
 
+    /// <summary>
+    /// Void a receipt: reversing ledger entry for the premium, and commission correction via
+    /// <see cref="CommissionService.ReverseForVoidedPaymentAsync"/> in the same transaction —
+    /// including clawback adjustment entries and reversed carrier-payment allocations when
+    /// commission had already been paid. Original records are preserved.
+    /// </summary>
     public async Task VoidAsync(Guid paymentId, string reason, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(reason)) throw new BusinessException("A reason is required to void a payment.");
@@ -91,14 +108,14 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
             CurrencyCode = payment.CurrencyCode, ReferenceType = nameof(Payment), ReferenceId = payment.Id,
             Description = $"Reversal of {payment.ReceiptNumber}: {reason}"
         });
-        var commission = await db.CommissionEntries.Where(c => c.PaymentId == payment.Id && c.Status != CommissionStatus.Paid).ToListAsync(ct);
-        foreach (var c in commission) c.Status = CommissionStatus.Reversed;
+        // Joins the current transaction (no nested BeginTransaction).
+        await commissions.ReverseForVoidedPaymentAsync(payment, reason, ct);
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Payment.Void", nameof(Payment), payment.Id.ToString(), $"{payment.ReceiptNumber}: {reason}", ct);
     }
 
-    /// <summary>Outstanding premium per policy: premium + endorsements minus recorded (non-voided) receipts, same currency only.</summary>
+    /// <summary>Outstanding premium per policy: premium (as endorsed) minus recorded (non-voided) receipts, same currency only. Never negative: overpayment is rejected at recording time.</summary>
     public async Task<Dictionary<string, decimal>> GetOutstandingByCurrencyAsync(CancellationToken ct = default)
     {
         var policies = await db.Policies.AsNoTracking().ToListAsync(ct);

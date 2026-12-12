@@ -29,6 +29,9 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.dev
+    # Run as the host caller's UID/GID so bind-mounted sources are writable
+    # (defaults to 1000 locally; CI passes DEV_UID/DEV_GID from the runner).
+    user: "${DEV_UID:-1000}:${DEV_GID:-1000}"
     working_dir: /work
     volumes:
       - ./:/work

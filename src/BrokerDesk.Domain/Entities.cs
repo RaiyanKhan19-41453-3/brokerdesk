@@ -292,8 +292,31 @@ public class CommissionEntry : TenantEntity
     public DateTime? RecognizedAtUtc { get; set; }
     public DateTime? PaidAtUtc { get; set; }
     public byte[]? RowVersion { get; set; }
+    /// <summary>For adjustment/clawback entries created when a paid commission must be reversed: the original entry this entry reverses. Null for ordinary entries.</summary>
+    public Guid? ReversesEntryId { get; set; }
     public Policy? Policy { get; set; }
     public InsuranceCarrier? Carrier { get; set; }
+}
+
+/// <summary>Allocation of part of a carrier commission payment to one commission entry. Supports partial settlements; an entry is Paid only when its allocations cover it in full.</summary>
+public class CommissionPaymentAllocation : TenantEntity
+{
+    public Guid CommissionPaymentId { get; set; }
+    public Guid CommissionEntryId { get; set; }
+    public decimal Amount { get; set; }
+    public string CurrencyCode { get; set; } = "BDT";
+    public DateTime? ReversedAtUtc { get; set; }
+    public Guid? ReversedByUserId { get; set; }
+    public string? ReversalReason { get; set; }
+    public CommissionPayment? CommissionPayment { get; set; }
+    public CommissionEntry? CommissionEntry { get; set; }
+}
+
+/// <summary>Per-tenant durable business-number sequence (quotation/proposal/policy/payment/claim numbers). Allocated inside a transaction with an atomic increment.</summary>
+public class TenantSequence : TenantEntity
+{
+    public string SequenceName { get; set; } = string.Empty;
+    public int NextValue { get; set; } = 1;
 }
 
 public class CommissionPayment : TenantEntity
@@ -305,6 +328,7 @@ public class CommissionPayment : TenantEntity
     public string? Reference { get; set; }
     public string? Notes { get; set; }
     public Guid? RecordedByUserId { get; set; }
+    public ICollection<CommissionPaymentAllocation> Allocations { get; set; } = new List<CommissionPaymentAllocation>();
 }
 
 public class Claim : TenantEntity
@@ -364,6 +388,12 @@ public class Notification : TenantEntity
     public string? RelatedEntityType { get; set; }
     public Guid? RelatedEntityId { get; set; }
     public string IdempotencyKey { get; set; } = string.Empty;
+    // Durable dispatch state (at-least-once delivery; see ADR-004 amendment).
+    public int AttemptCount { get; set; }
+    public DateTime? LastAttemptAtUtc { get; set; }
+    public DateTime? NextAttemptAtUtc { get; set; }
+    public Guid? ClaimToken { get; set; }
+    public DateTime? LeaseExpiresAtUtc { get; set; }
 }
 
 public class AuditLog : BaseEntity

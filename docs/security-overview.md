@@ -30,6 +30,18 @@ Named policies in `Program.cs`: `PlatformAdminOnly`, `AgencyOwnerOrAdmin`, `Staf
 
 Append-only ledger; voiding a payment writes a reversing entry and reverses unpaid commission; idempotency keys on payments/commissions/notifications/renewals prevent double-recognition on retries; optimistic-concurrency tokens on Policy/Payment/CommissionEntry; all money `decimal(18,2)` with explicit currency. EF parameterizes all queries (no string SQL).
 
+## Remediation hardening (2026-12-12)
+
+The hostile-audit remediation (see `SECURITY_REMEDIATION_REPORT.md`) added, all regression-tested:
+
+- **Role-assignment matrix** enforced server-side for every create/set-role request (`RolePolicy`): agency owners cannot create platform administrators/owners; agency administrators cannot create owners/admins; customers are never created/converted via user administration; target-tenant and platform-account protections; last-active-owner protection; stamp bumps + audit on every privileged change.
+- **Immediate session invalidation:** security-stamp validation interval is zero and deactivation/role changes bump the stamp; `TenantContextMiddleware` signs out deleted/deactivated accounts and continues as anonymous (public endpoints unaffected).
+- **Tenant-scoped Identity access:** agency-level user listing/assignment goes through `ITenantUserDirectory` (always tenant-predicated); claims assignment is re-validated in the service (same-tenant, active, claims-appropriate role).
+- **Audit-log tenant filter** in `AppDbContext` (tenant-less platform rows visible only to platform administrators) plus explicit predicates and EF-level pagination in the viewer.
+- **Write-side tenant validation** in `SaveChangesAsync`: non-platform actors cannot insert for another tenant or change a row's `TenantId`.
+- **Customer registration** now creates inactive + unconfirmed accounts: email confirmation link proves ownership, then an agency owner/admin activates. Duplicate-email responses are neutral.
+- **Document uploads** validate content *signatures* (not names/MIME), enforce a streamed 10 MB cap while reading, verify the linked entity exists in the caller's tenant (customer ownership enforced in the service), delete the blob if metadata persistence fails, and use separator-boundary path containment in storage.
+
 ## Audit
 
 `AuditLog` is append-only from the application's perspective (write-only service helper; viewer is read-only): actor, tenant, action, entity type/id, description, correlation id. Covers logins, CRUD on customers/carriers/products, quotation/proposal/policy/payment/commission/claim transitions, document upload/download, and seeding.

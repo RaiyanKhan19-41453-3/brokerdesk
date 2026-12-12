@@ -11,24 +11,73 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build production image
+      - name: Build production Docker image
         run: docker build -t brokerdesk:ci .
 
-      - name: Start dev stack (SDK container runs the tests)
+      - name: Start dev stack (as runner UID so bind mount is writable)
         run: |
           cp .env.example .env
-          docker compose up -d --build postgres mailpit web
-          for i in $(seq 1 60); do
-            if curl -fs http://localhost:8085/health >/dev/null 2>&1; then break; fi
-            sleep 3
+          export DEV_UID="$(id -u)" DEV_GID="$(id -g)"
+          echo "DEV_UID=$DEV_UID DEV_GID=$DEV_GID" >> "$GITHUB_ENV"
+          docker compose up -d --build
+          for i in $(seq 1 90); do
+            if curl -fs http://localhost:8085/health >/dev/null 2>&1; then
+              echo "App healthy after ${i} checks"; exit 0
+            fi
+            sleep 4
           done
-          curl -fs http://localhost:8085/health
+          echo "App did not become healthy in time" >&2
+          docker compose logs web | tail -100
+          exit 1
 
-      - name: Run full test suite in container
+      - name: Verify migrations applied on PostgreSQL
+        run: |
+          docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -t -c \
+            "select count(*) from \"__EFMigrationsHistory\";" | grep -Eq '^[[:space:]]*[1-9]'
+
+      - name: Run full test suite in container (SQLite-backed integration/E2E)
         run: docker compose exec -T web dotnet test BrokerDesk.slnx --nologo
 
-      - name: Show versions on failure
+      - name: PostgreSQL smoke tests (real provider, migrations, precision, round-trip)
+        env:
+          BROKERDESK_TEST_POSTGRES_BASE: "Host=postgres;Port=5432;Database=brokerdesk_dev;Username=brokerdesk;Password=brokerdesk_dev_password"
+        run: |
+          docker compose exec -T -e BROKERDESK_TEST_POSTGRES_BASE="$BROKERDESK_TEST_POSTGRES_BASE" web \
+            dotnet test tests/BrokerDesk.IntegrationTests/BrokerDesk.IntegrationTests.csproj --nologo --filter "FullyQualifiedName~PostgresSmokeTests"
+
+      - name: Production image smoke test (provision first admin, check health + login page)
+        run: |
+          NET="$(docker network ls --filter name=brokerdesk-dev --format '{{.Name}}')"
+          docker run -d --name brokerdesk-prod-smoke --network "$NET" -p 8086:8080 \
+            -e "ConnectionStrings__DefaultConnection=Host=postgres;Port=5432;Database=brokerdesk_dev;Username=brokerdesk;Password=brokerdesk_dev_password" \
+            -e "Smtp__Host=mailpit" \
+            -e "Seed__DemoData=false" \
+            brokerdesk:ci
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:8086/health >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          curl -fs http://localhost:8086/health
+          # One-time bootstrap inside the production image (fails if repeated).
+          # NOTE: --entrypoint overrides the image ENTRYPOINT (the web app) so the CLI actually runs.
+          docker run --rm --network "$NET" --entrypoint dotnet \
+            -e "ConnectionStrings__DefaultConnection=Host=postgres;Port=5432;Database=brokerdesk_dev;Username=brokerdesk;Password=brokerdesk_dev_password" \
+            -e "PROVISION_ADMIN_EMAIL=ci-admin@example.com" \
+            -e "PROVISION_ADMIN_PASSWORD=CiAdmin123!" \
+            -e "PROVISION_ADMIN_NAME=CI Admin" \
+            brokerdesk:ci /app/provisioning/BrokerDesk.Provisioning.dll
+          curl -fs http://localhost:8086/Account/Login | grep -qi "sign in"
+          docker rm -f brokerdesk-prod-smoke >/dev/null
+
+      - name: Preserve logs on failure
         if: failure()
         run: |
-          docker compose ps
-          docker compose logs --tail=120 web || true
+          docker compose ps || true
+          docker compose logs --tail=200 web || true
+          docker logs brokerdesk-prod-smoke 2>/dev/null || true
+
+      - name: Tear down
+        if: always()
+        run: |
+          docker rm -f brokerdesk-prod-smoke >/dev/null 2>&1 || true
+          docker compose down -v || true
