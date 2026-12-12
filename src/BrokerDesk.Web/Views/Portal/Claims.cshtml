@@ -1,0 +1,7 @@
+@model List<BrokerDesk.Domain.Claim>
+<div class="page-head"><div><h1>My claims</h1><p class="lead">Claims you have reported, with the insurer's progress.</p></div>
+<div class="actions"><a class="btn" asp-action="ReportClaim">Report a claim</a></div></div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">No claims</div><p>If something insured is damaged or lost, report it straight away — prompt reporting helps your claim.</p><a class="btn" asp-action="ReportClaim">Report a claim</a></div> }
+else { <div class="table-wrap"><table aria-label="My claims"><thead><tr><th>Claim</th><th>Policy</th><th>Incident</th><th>Estimated</th><th>Status</th></tr></thead><tbody>
+@foreach (var c in Model) { <tr><td><a asp-action="ClaimDetails" asp-route-id="@c.Id"><strong>@c.Number</strong></a></td><td>@c.Policy?.Number</td><td>@Fmt.Date(c.IncidentDateUtc)</td><td>@Fmt.Money(c.EstimatedAmount, c.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(c.Status.ToString())">@c.Status</span></td></tr> }
+</tbody></table></div> }

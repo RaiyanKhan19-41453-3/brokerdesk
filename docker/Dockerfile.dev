@@ -1,0 +1,22 @@
+# Development image: full .NET SDK so everything (build, EF tools, tests) runs in Docker.
+# The source tree is bind-mounted over /work by docker-compose for hot reload with `dotnet watch`.
+FROM mcr.microsoft.com/dotnet/sdk:10.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && dotnet tool install --tool-path /opt/ef-tools dotnet-ef --version 10.0.16
+
+ENV PATH="/opt/ef-tools:${PATH}" \
+    DOTNET_USE_POLLING_FILE_WATCHER=true \
+    ASPNETCORE_URLS=http://+:8080
+
+WORKDIR /work
+COPY BrokerDesk.slnx ./
+COPY src/ ./src/
+COPY tests/ ./tests/
+RUN dotnet restore BrokerDesk.slnx || true
+RUN mkdir -p /data/documents /data/dataprotection && chown -R 1000:1000 /work /data
+
+USER 1000:1000
+EXPOSE 8080
+CMD ["bash", "-lc", "dotnet restore src/BrokerDesk.Web/BrokerDesk.Web.csproj && dotnet watch run --no-launch-profile --project src/BrokerDesk.Web/BrokerDesk.Web.csproj --no-restore"]

@@ -1,0 +1,10 @@
+@model List<BrokerDesk.Domain.Policy>
+@{ var totalByCurrency = Model.GroupBy(p => p.CurrencyCode).Select(g => (g.Key, g.Sum(p => p.Premium))).ToList(); }
+<div class="page-head"><div><h1>Premium production</h1><p class="lead">Gross written premium from issued policies in the selected period.</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="ExportPremium" asp-route-from="@Context.Request.Query["from"]" asp-route-to="@Context.Request.Query["to"]">Export CSV</a><a class="btn btn-outline" asp-action="Index">All reports</a></div></div>
+<form class="filterbar" method="get"><div class="field"><label for="from">From</label><input id="from" name="from" type="date" value="@Context.Request.Query["from"]" /></div><div class="field"><label for="to">To</label><input id="to" name="to" type="date" value="@Context.Request.Query["to"]" /></div><div class="field"><label for="carrierId">Carrier</label><select id="carrierId" name="carrierId" asp-items="@(new SelectList((List<BrokerDesk.Domain.InsuranceCarrier>)ViewData["Carriers"]!, "Id", "Name"))"><option value="">All carriers</option></select></div><button class="btn btn-outline" type="submit">Apply</button></form>
+<div class="card"><h2 style="margin-top:0;">Totals</h2>
+@if (totalByCurrency.Count == 0) { <p class="muted">No policies in this period.</p> } else { foreach (var t in totalByCurrency) { <div>@Fmt.Money(t.Item2, t.Key) <span class="muted small">(@t.Key) · @Model.Count(p => p.CurrencyCode == t.Key) policies</span></div> } }</div>
+<div class="table-wrap"><table aria-label="Premium production"><thead><tr><th>Policy</th><th>Carrier</th><th>Product</th><th>Premium</th><th>Status</th><th>Issued</th></tr></thead><tbody>
+@foreach (var p in Model) { <tr><td>@p.Number</td><td>@p.Carrier?.Name</td><td>@p.Product?.Name</td><td>@Fmt.Money(p.Premium, p.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td><td>@Fmt.Date(p.CreatedAtUtc)</td></tr> }
+</tbody></table></div>

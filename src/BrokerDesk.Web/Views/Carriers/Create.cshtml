@@ -1,0 +1,3 @@
+@model BrokerDesk.Web.Models.CarrierFormViewModel
+<div class="page-head"><div><h1>Add carrier</h1></div></div>
+<div class="card"><form asp-action="Create" method="post">@Html.AntiForgeryToken()@await Html.PartialAsync("_CarrierForm", Model)<p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Save carrier</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p></form></div>

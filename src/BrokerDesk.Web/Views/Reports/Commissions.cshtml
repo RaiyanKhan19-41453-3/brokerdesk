@@ -1,0 +1,10 @@
+@model List<BrokerDesk.Domain.CommissionEntry>
+@{ var summary = (Dictionary<string, BrokerDesk.Application.CommissionService.CommissionSummary>)ViewData["Summary"]!; }
+<div class="page-head"><div><h1>Commission report</h1><p class="lead">Recognised vs paid, per currency.</p></div><div class="actions"><a class="btn btn-outline" asp-controller="Commissions" asp-action="Index">Commissions module</a><a class="btn btn-outline" asp-action="Index">All reports</a></div></div>
+<div class="grid grid-3" style="margin-bottom:16px;">
+@foreach (var kv in summary) { <div class="kpi"><div class="kpi-label">@kv.Key</div><div class="small">Recognised @Fmt.Money(kv.Value.Recognized, kv.Key)</div><div class="small">Paid @Fmt.Money(kv.Value.Paid, kv.Key)</div></div> }
+@if (summary.Count == 0) { <div class="kpi"><div class="kpi-label">Commission</div><p class="muted">None recognised.</p></div> }
+</div>
+<div class="table-wrap"><table aria-label="Commission entries"><thead><tr><th>Date</th><th>Carrier</th><th>Amount</th><th>Status</th></tr></thead><tbody>
+@foreach (var e in Model) { <tr><td>@Fmt.Date(e.CreatedAtUtc)</td><td>@e.Carrier?.Name</td><td>@Fmt.Money(e.Amount, e.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(e.Status.ToString())">@e.Status</span></td></tr> }
+</tbody></table></div>

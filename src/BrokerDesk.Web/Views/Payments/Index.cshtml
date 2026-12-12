@@ -1,0 +1,20 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.Payment>
+@{
+    var outstanding = (Dictionary<string, decimal>)ViewData["Outstanding"]!;
+    var ledger = (List<BrokerDesk.Domain.FinancialLedgerEntry>)ViewData["Ledger"]!;
+}
+<div class="page-head"><div><h1>Payments &amp; financial ledger</h1><p class="lead">Premium receipts recorded by finance. Records are append-only: corrections are made by voiding, which writes a reversing ledger entry.</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Ledger">Full ledger</a><a class="btn" asp-action="Create">Record receipt</a></div></div>
+<div class="help-box"><strong>Outstanding by currency:</strong>
+@if (outstanding.Count == 0) { <span> nothing outstanding.</span> } else { foreach (var kv in outstanding) { <span> @Fmt.Money(kv.Value, kv.Key) (@kv.Key) </span> } }
+<span class="muted">Currencies are never mixed or converted silently.</span></div>
+<form class="filterbar" method="get"><div class="field grow"><label for="search">Search receipt / reference</label><input id="search" name="search" value="@Context.Request.Query["search"]" /></div><button class="btn btn-outline" type="submit">Filter</button></form>
+@if (Model.Items.Count == 0) { <div class="card empty-state"><div class="es-title">No receipts yet</div><a class="btn" asp-action="Create">Record a receipt</a></div> }
+else { <div class="table-wrap"><table aria-label="Payments"><thead><tr><th>Receipt</th><th>Customer / policy</th><th>Amount</th><th>Method / reference</th><th>Date</th><th>Status</th><th></th></tr></thead><tbody>
+@foreach (var p in Model.Items) { <tr><td><a asp-action="Receipt" asp-route-id="@p.Id"><strong>@p.ReceiptNumber</strong></a></td><td>@p.Customer?.DisplayName<div class="muted small">@p.Policy?.Number</div></td><td>@Fmt.Money(p.Amount, p.CurrencyCode)</td><td>@p.Method<div class="muted small">@p.Reference</div></td><td>@Fmt.Date(p.PaymentDateUtc)</td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td><td class="right nowrap"><a class="btn btn-outline btn-sm" asp-action="Receipt" asp-route-id="@p.Id">Receipt</a></td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", Model) }
+<h2>Recent ledger entries</h2>
+<div class="table-wrap"><table aria-label="Recent ledger"><thead><tr><th>Type</th><th>Description</th><th>Amount</th><th>When</th></tr></thead><tbody>
+@foreach (var l in ledger) { <tr><td>@l.Type</td><td>@l.Description</td><td class="num">@Fmt.Money(l.Amount, l.CurrencyCode)</td><td>@Fmt.Date(l.CreatedAtUtc)</td></tr> }
+</tbody></table></div>

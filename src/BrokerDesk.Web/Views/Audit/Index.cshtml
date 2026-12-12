@@ -1,0 +1,7 @@
+@model dynamic
+@{ var logs = (BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.AuditLog>)ViewData["Model"]; }
+<div class="page-head"><div><h1>Audit trail</h1><p class="lead">Append-only record of significant actions in your agency: actor, action, entity and timestamp.</p></div></div>
+<div class="table-wrap"><table aria-label="Audit log"><thead><tr><th>When (UTC)</th><th>Actor</th><th>Action</th><th>Entity</th><th>Description</th></tr></thead><tbody>
+@foreach (var a in logs.Items) { <tr><td class="nowrap">@Fmt.DateTimeLocal(a.CreatedAtUtc)</td><td>@(a.ActorName ?? "—")</td><td><strong>@a.Action</strong></td><td class="small">@a.EntityType @(a.EntityId)</td><td>@a.Description</td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", logs)

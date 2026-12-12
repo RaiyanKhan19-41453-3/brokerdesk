@@ -1,0 +1,163 @@
+using System.Threading.RateLimiting;
+using BrokerDesk.Application;
+using BrokerDesk.Domain;
+using BrokerDesk.Infrastructure;
+using BrokerDesk.Web.Middleware;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// ---- Data protection keys on a Docker volume in container deployments ----
+var keysPath = builder.Configuration["DataProtection:KeysPath"];
+if (!string.IsNullOrWhiteSpace(keysPath))
+{
+    Directory.CreateDirectory(keysPath);
+    builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(keysPath));
+}
+
+// ---- EF Core / PostgreSQL (Sqlite only when tests replace the registration) ----
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+// PostgreSQL in all deployed environments. Integration tests replace this registration
+// with SQLite via WebApplicationFactory (see tests/BrokerDesk.IntegrationTests).
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(connectionString, npgsql => npgsql.EnableRetryOnFailure(5)));
+
+
+// ---- Identity ----
+builder.Services.AddIdentity<ApplicationUser, IdentityRole<Guid>>(options =>
+{
+    options.Password.RequiredLength = 8;
+    options.Password.RequireDigit = true;
+    options.Password.RequireUppercase = true;
+    options.Password.RequireLowercase = true;
+    options.Password.RequireNonAlphanumeric = false;
+    options.User.RequireUniqueEmail = true;
+    options.Lockout.MaxFailedAccessAttempts = 5;
+    options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
+    options.SignIn.RequireConfirmedAccount = false;
+})
+.AddEntityFrameworkStores<AppDbContext>()
+.AddDefaultTokenProviders();
+
+builder.Services.ConfigureApplicationCookie(options =>
+{
+    options.LoginPath = "/Account/Login";
+    options.LogoutPath = "/Account/Logout";
+    options.AccessDeniedPath = "/Account/AccessDenied";
+    options.ExpireTimeSpan = TimeSpan.FromHours(8);
+    options.SlidingExpiration = true;
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Lax;
+});
+
+// ---- Authorization policies ----
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("PlatformAdminOnly", p => p.RequireRole(RoleNames.PlatformAdministrator));
+    options.AddPolicy("AgencyOwnerOrAdmin", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator));
+    options.AddPolicy("StaffOnly", p => p.RequireRole(RoleNames.Staff));
+    options.AddPolicy("FinanceAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer));
+    options.AddPolicy("ClaimsAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.ClaimsOfficer, RoleNames.Agent));
+    options.AddPolicy("SalesAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.Agent, RoleNames.OperationsOfficer));
+    options.AddPolicy("CustomerOnly", p => p.RequireRole(RoleNames.Customer));
+    options.AddPolicy("ReportsAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer));
+});
+
+// ---- Rate limiting for authentication-sensitive endpoints ----
+builder.Services.AddRateLimiter(options =>
+{
+    options.AddFixedWindowLimiter("auth", opt =>
+    {
+        opt.PermitLimit = builder.Configuration.GetValue<int>("RateLimiting:AuthPermitLimit", 10);
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.QueueLimit = 0;
+    });
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+});
+
+// ---- Application services ----
+builder.Services.AddInfrastructure(builder.Configuration);
+builder.Services.AddApplicationServices();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddControllersWithViews(options =>
+{
+    options.Filters.Add(new Microsoft.AspNetCore.Mvc.AutoValidateAntiforgeryTokenAttribute());
+});
+builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>("database");
+
+var app = builder.Build();
+
+// ---- Startup: migrate (or create for Sqlite/tests) and optionally seed demo data ----
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    try
+    {
+        if (db.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            var retries = 10;
+            while (true)
+            {
+                try { await db.Database.MigrateAsync(); break; }
+                catch (Exception ex) when (retries-- > 0)
+                {
+                    logger.LogWarning(ex, "Database migration attempt failed; retrying ({Retries} left).", retries);
+                    await Task.Delay(TimeSpan.FromSeconds(3));
+                }
+            }
+        }
+        else
+        {
+            await db.Database.EnsureCreatedAsync();
+        }
+
+        if (builder.Configuration.GetValue<bool>("Seed:DemoData"))
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
+            var passwords = builder.Configuration.GetSection("Seed:DemoPasswords").Get<SeedData.DemoPasswords>() ?? new SeedData.DemoPasswords();
+            // Platform-admin context bypasses tenant query filters during seeding.
+            var tenantContext = (TenantContext)scope.ServiceProvider.GetRequiredService<ITenantContext>();
+            tenantContext.Set(null, null, "seed", isPlatformAdmin: true);
+            await SeedData.SeedAsync(db, users, roles, passwords, logger);
+            tenantContext.Clear();
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Database initialization failed.");
+        if (!app.Environment.IsDevelopment()) throw;
+    }
+}
+
+// ---- Middleware pipeline ----
+if (!app.Environment.IsDevelopment())
+{
+    app.UseExceptionHandler("/Home/Error");
+    app.UseHsts();
+}
+if (!app.Environment.IsDevelopment() && !app.Environment.IsEnvironment("Testing"))
+    app.UseHttpsRedirection();
+app.UseStaticFiles();
+app.UseRouting();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseMiddleware<TenantContextMiddleware>();
+app.UseAuthorization();
+
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    await next();
+});
+
+app.MapStaticAssets();
+app.MapControllerRoute(name: "default", pattern: "{controller=Home}/{action=Index}/{id?}");
+app.MapHealthChecks("/health");
+app.Run();

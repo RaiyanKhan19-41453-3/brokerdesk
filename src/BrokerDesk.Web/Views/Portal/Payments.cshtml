@@ -1,0 +1,8 @@
+@model List<BrokerDesk.Domain.Payment>
+@{ var outstanding = (Dictionary<string, decimal>)ViewData["Outstanding"]!; }
+<div class="page-head"><div><h1>My payments</h1><p class="lead">Premium receipts your agency has recorded for you.</p></div></div>
+<div class="help-box"><strong>Outstanding:</strong> @if (outstanding.Count == 0) { <span>nothing due — thank you.</span> } else { foreach (var kv in outstanding) { <span>@Fmt.Money(kv.Value, kv.Key) </span> } }</div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">No payments recorded</div></div> }
+else { <div class="table-wrap"><table aria-label="My payments"><thead><tr><th>Receipt</th><th>Policy</th><th>Amount</th><th>Method</th><th>Date</th><th>Status</th></tr></thead><tbody>
+@foreach (var p in Model) { <tr><td>@p.ReceiptNumber</td><td>@(p.Policy?.Number ?? "—")</td><td>@Fmt.Money(p.Amount, p.CurrencyCode)</td><td>@p.Method<div class="muted small">@p.Reference</div></td><td>@Fmt.Date(p.PaymentDateUtc)</td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td></tr> }
+</tbody></table></div> }

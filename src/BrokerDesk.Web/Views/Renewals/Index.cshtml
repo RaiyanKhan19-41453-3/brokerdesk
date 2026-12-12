@@ -1,0 +1,11 @@
+@model List<BrokerDesk.Domain.PolicyRenewal>
+<div class="page-head"><div><h1>Renewal work queue</h1><p class="lead">Policies approaching expiry, created by an idempotent background scan at your agency's reminder offsets (30/15/7/0 days by default). Re-running the scan never duplicates items or reminders.</p></div>
+<div class="actions">
+    <form asp-action="RunScan" method="post" class="inline-form">@Html.AntiForgeryToken()<button class="btn" type="submit">Run renewal scan now</button></form>
+</div></div>
+<div class="help-box"><strong>How renewals work:</strong> the background job creates one renewal item per policy per cycle and queues customer reminders. Work the queue oldest-due first: contact the customer, obtain a renewal quotation, and record the outcome. See the <a asp-controller="Learning" asp-action="Topic" asp-route-slug="policies-and-renewals">Learning Center</a>.</div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">Queue is empty</div><p>No policies are within the renewal window. Run the scan to check.</p></div> }
+else { <div class="table-wrap"><table aria-label="Renewals"><thead><tr><th>Policy</th><th>Customer</th><th>Due</th><th>Premium</th><th>Status</th><th>Update</th></tr></thead><tbody>
+@foreach (var r in Model) { <tr><td><a asp-controller="Policies" asp-action="Details" asp-route-id="@r.PolicyId"><strong>@r.Policy?.Number</strong></a></td><td>@r.Customer?.DisplayName<div class="muted small">@r.Customer?.Email</div></td><td>@Fmt.Date(r.DueDateUtc)</td><td>@Fmt.Money(r.Policy?.Premium ?? 0m, r.Policy?.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(r.Status.ToString())">@r.Status</span><div class="muted small">@(r.Notes ?? "")</div></td>
+<td><form asp-action="UpdateStatus" method="post" class="row-actions">@Html.AntiForgeryToken()<input type="hidden" name="id" value="@r.Id" /><select name="status" aria-label="Renewal status"><option value="Contacted">Contacted</option><option value="Quoted">Quoted</option><option value="Renewed">Renewed</option><option value="Declined">Declined</option><option value="Lapsed">Lapsed</option></select><input name="notes" placeholder="Notes" aria-label="Notes" style="max-width:130px;" /><button class="btn btn-outline btn-sm" type="submit">Save</button></form></td></tr> }
+</tbody></table></div> }

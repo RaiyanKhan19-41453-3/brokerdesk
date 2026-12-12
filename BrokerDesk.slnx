@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BrokerDesk.Application/BrokerDesk.Application.csproj" />
+    <Project Path="src/BrokerDesk.Domain/BrokerDesk.Domain.csproj" />
+    <Project Path="src/BrokerDesk.Infrastructure/BrokerDesk.Infrastructure.csproj" />
+    <Project Path="src/BrokerDesk.Web/BrokerDesk.Web.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/BrokerDesk.E2ETests/BrokerDesk.E2ETests.csproj" />
+    <Project Path="tests/BrokerDesk.IntegrationTests/BrokerDesk.IntegrationTests.csproj" />
+    <Project Path="tests/BrokerDesk.UnitTests/BrokerDesk.UnitTests.csproj" />
+  </Folder>
+</Solution>

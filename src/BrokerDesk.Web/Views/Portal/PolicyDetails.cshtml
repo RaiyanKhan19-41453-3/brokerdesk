@@ -1,0 +1,20 @@
+@model BrokerDesk.Domain.Policy
+@{ var docs = (List<BrokerDesk.Domain.StoredDocument>)ViewData["Documents"]!; }
+<div class="page-head"><div><h1>Policy @Model.Number</h1><p class="lead"><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · @Model.Carrier?.Name</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Policies">All my policies</a><a class="btn" asp-action="ReportClaim" asp-route-policyId="@Model.Id">Report a claim</a></div></div>
+<div class="grid grid-2">
+    <section class="card"><h2>Cover details</h2><dl class="kv">
+        <dt>Product</dt><dd>@(Model.Product?.Name ?? "—")</dd>
+        <dt>Carrier policy no.</dt><dd>@(Model.CarrierPolicyNumber ?? "—")</dd>
+        <dt>Sum insured</dt><dd>@Fmt.Money(Model.SumInsured, Model.CurrencyCode)</dd>
+        <dt>Premium</dt><dd>@Fmt.Money(Model.Premium, Model.CurrencyCode)</dd>
+        <dt>Deductible (you pay first)</dt><dd>@Fmt.Money(Model.DeductibleAmount, Model.CurrencyCode)</dd>
+        <dt>Cover period</dt><dd>@Fmt.Date(Model.StartDateUtc) → @Fmt.Date(Model.EndDateUtc)</dd>
+        <dt>Coverage</dt><dd>@(Model.CoverageSummary ?? "—")</dd></dl>
+        @if (Model.Endorsements.Count > 0) { <h3>Endorsements</h3>@foreach (var e in Model.Endorsements) { <p class="small"><strong>@e.Type</strong> — @e.Description (@Fmt.Date(e.EffectiveDateUtc))</p> } }
+    </section>
+    <section class="card"><h2>Policy documents</h2>
+        @if (docs.Count == 0) { <p class="muted">Your agency has not uploaded documents for this policy yet. Ask them if you need a copy.</p> }
+        else { foreach (var d in docs) { <div><a asp-controller="Documents" asp-action="Download" asp-route-id="@d.Id">@d.FileName</a> <span class="muted small">(@d.Category)</span></div> } }
+    </section>
+</div>

@@ -1,0 +1,97 @@
+@model BrokerDesk.Domain.Customer
+@{
+    var policies = (List<BrokerDesk.Domain.Policy>)ViewData["Policies"]!;
+    var quotations = (List<BrokerDesk.Domain.Quotation>)ViewData["Quotations"]!;
+    var claims = (List<BrokerDesk.Domain.Claim>)ViewData["Claims"]!;
+    var payments = (List<BrokerDesk.Domain.Payment>)ViewData["Payments"]!;
+    var notes = (List<BrokerDesk.Domain.CustomerNote>)ViewData["Notes"]!;
+    var activities = (List<BrokerDesk.Domain.CustomerActivity>)ViewData["Activities"]!;
+    var documents = (List<BrokerDesk.Domain.StoredDocument>)ViewData["Documents"]!;
+}
+<div class="page-head">
+    <div>
+        <h1>@Model.DisplayName</h1>
+        <p class="lead">@Model.Type customer · <span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · Assigned agent: @(ViewData["AssignedAgentName"] ?? "Unassigned")</p>
+    </div>
+    <div class="actions">
+        <a class="btn btn-outline" asp-action="Edit" asp-route-id="@Model.Id">Edit</a>
+        <a class="btn" asp-controller="Quotations" asp-action="Create">New quotation</a>
+    </div>
+</div>
+
+<div class="grid grid-2">
+    <section class="card" aria-label="Contact details">
+        <h2>Contact &amp; profile</h2>
+        <dl class="kv">
+            <dt>Email</dt><dd>@Model.Email</dd>
+            <dt>Phone</dt><dd>@(Model.Phone ?? "—")</dd>
+            <dt>Mobile</dt><dd>@(Model.Mobile ?? "—")</dd>
+            <dt>Address</dt><dd>@(Model.Address ?? "—") @(Model.City ?? "")</dd>
+            <dt>Occupation / business</dt><dd>@(Model.Occupation ?? "—")</dd>
+            <dt>Date of birth</dt><dd>@(Model.DateOfBirth.HasValue ? Fmt.Date(Model.DateOfBirth.Value) : "—")</dd>
+            <dt>Source</dt><dd>@(Model.Source ?? "—")</dd>
+        </dl>
+        @if (!string.IsNullOrWhiteSpace(Model.Notes)) { <p class="muted">@Model.Notes</p> }
+        <h3>Documents</h3>
+        @if (documents.Count == 0) { <p class="muted small">No documents yet. <a asp-controller="Documents" asp-action="Upload" asp-route-entityType="Customer" asp-route-entityId="@Model.Id">Upload one</a>.</p> }
+        else { foreach (var d in documents) { <div><a asp-controller="Documents" asp-action="Download" asp-route-id="@d.Id">@d.FileName</a> <span class="muted small">(@d.Category)</span></div> } }
+    </section>
+
+    <section class="card" aria-label="Relationship summary">
+        <h2>At a glance</h2>
+        <dl class="kv">
+            <dt>Active policies</dt><dd>@policies.Count(p => p.Status == BrokerDesk.Domain.PolicyStatus.Active)</dd>
+            <dt>Open quotations</dt><dd>@quotations.Count(q => q.Status is BrokerDesk.Domain.QuotationStatus.Draft or BrokerDesk.Domain.QuotationStatus.Presented or BrokerDesk.Domain.QuotationStatus.QuotesReceived)</dd>
+            <dt>Claims</dt><dd>@claims.Count</dd>
+            <dt>Total premiums (issued)</dt><dd>@string.Join(" · ", policies.GroupBy(p => p.CurrencyCode).Select(g => Fmt.Money(g.Sum(p => p.Premium), g.Key)))</dd>
+            <dt>Total paid to agency</dt><dd>@string.Join(" · ", payments.Where(p => p.Status == BrokerDesk.Domain.PaymentStatus.Recorded).GroupBy(p => p.CurrencyCode).Select(g => Fmt.Money(g.Sum(p => p.Amount), g.Key)))</dd>
+        </dl>
+    </section>
+</div>
+
+<h2>Policies</h2>
+@if (policies.Count == 0) { <div class="card empty-state"><div class="es-title">No policies yet</div><p>Policies appear here after carrier approval and issuance.</p></div> }
+else {
+<div class="table-wrap"><table aria-label="Customer policies"><thead><tr><th>Policy</th><th>Carrier</th><th>Premium</th><th>Term</th><th>Status</th></tr></thead><tbody>
+@foreach (var p in policies) { <tr><td><a asp-controller="Policies" asp-action="Details" asp-route-id="@p.Id"><strong>@p.Number</strong></a><div class="muted small">@p.CarrierPolicyNumber</div></td><td>@p.CarrierId</td><td>@Fmt.Money(p.Premium, p.CurrencyCode)</td><td>@Fmt.Date(p.StartDateUtc) → @Fmt.Date(p.EndDateUtc)</td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td></tr> }
+</tbody></table></div>
+}
+
+<div class="grid grid-2">
+    <section aria-label="Quotations">
+        <h2>Recent quotations</h2>
+        @if (quotations.Count == 0) { <div class="card empty-state"><div class="es-title">None yet</div><a class="btn btn-outline btn-sm" asp-controller="Quotations" asp-action="Create">Create quotation</a></div> }
+        else { <div class="table-wrap"><table><thead><tr><th>Number</th><th>Sum insured</th><th>Status</th></tr></thead><tbody>
+            @foreach (var q in quotations.Take(8)) { <tr><td><a asp-controller="Quotations" asp-action="Details" asp-route-id="@q.Id">@q.Number</a></td><td>@Fmt.Money(q.SumInsured, q.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(q.Status.ToString())">@q.Status</span></td></tr> }
+        </tbody></table></div> }
+    </section>
+    <section aria-label="Claims and payments">
+        <h2>Claims &amp; payments</h2>
+        @if (claims.Count == 0 && payments.Count == 0) { <div class="card empty-state"><div class="es-title">No claims or payments</div></div> }
+        else {
+            <div class="table-wrap"><table><thead><tr><th>Reference</th><th>Detail</th><th>Status</th></tr></thead><tbody>
+            @foreach (var c in claims.Take(5)) { <tr><td><a asp-controller="Claims" asp-action="Details" asp-route-id="@c.Id">@c.Number</a></td><td>Est. @Fmt.Money(c.EstimatedAmount, c.CurrencyCode)<div class="muted small">@Fmt.Date(c.ReportedDateUtc)</div></td><td><span class="badge @Fmt.StatusClass(c.Status.ToString())">@c.Status</span></td></tr> }
+            @foreach (var p in payments.Take(5)) { <tr><td>@p.ReceiptNumber</td><td>@Fmt.Money(p.Amount, p.CurrencyCode)<div class="muted small">@Fmt.Date(p.PaymentDateUtc) · @p.Method</div></td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td></tr> }
+            </tbody></table></div>
+        }
+    </section>
+</div>
+
+<div class="grid grid-2">
+    <section class="card" aria-label="Notes">
+        <h2>Notes</h2>
+        @if (notes.Count == 0) { <p class="muted">No notes yet.</p> }
+        else { foreach (var n in notes) { <p><strong>@Fmt.DateTimeLocal(n.CreatedAtUtc)</strong><br />@n.Body</p> } }
+        <form asp-action="AddNote" method="post">
+            @Html.AntiForgeryToken()
+            <input type="hidden" name="customerId" value="@Model.Id" />
+            <div class="field"><label for="noteBody">Add a note / follow-up</label><textarea id="noteBody" name="body" required></textarea></div>
+            <p><button class="btn btn-outline btn-sm" type="submit">Add note</button></p>
+        </form>
+    </section>
+    <section class="card" aria-label="Activity history">
+        <h2>Communication &amp; activity history</h2>
+        @if (activities.Count == 0) { <p class="muted">No recorded activity.</p> }
+        else { <ul class="timeline">@foreach (var a in activities.Take(15)) { <li><div><strong>@a.Type</strong> — @a.Description</div><div class="t-when">@Fmt.DateTimeLocal(a.ActivityAtUtc)</div></li> }</ul> }
+    </section>
+</div>

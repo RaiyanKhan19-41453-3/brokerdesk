@@ -1,0 +1,7 @@
+@model List<BrokerDesk.Domain.InsuranceCarrier>
+<div class="page-head"><div><h1>Insurance carriers</h1><p class="lead">Insurance companies your agency places business with. Demo carriers are fictional — BrokerDesk integrates with real carriers only through recorded quotations and decisions.</p></div>
+<div class="actions"><a class="btn" asp-action="Create">Add carrier</a></div></div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">No carriers yet</div><a class="btn" asp-action="Create">Add your first carrier</a></div> }
+else { <div class="table-wrap"><table aria-label="Carriers"><thead><tr><th>Carrier</th><th>Code</th><th>Lines</th><th>Status</th><th></th></tr></thead><tbody>
+@foreach (var c in Model) { <tr><td><a asp-action="Details" asp-route-id="@c.Id"><strong>@c.Name</strong></a>@if (c.IsDemoData) { <span class="badge badge-info" style="margin-left:6px;">Demo</span> }<div class="muted small">@c.Email</div></td><td>@c.Code</td><td>@c.SupportedBusinessLines</td><td><span class="badge @Fmt.StatusClass(c.Status.ToString())">@c.Status</span></td><td class="right"><a class="btn btn-outline btn-sm" asp-action="Details" asp-route-id="@c.Id">View</a></td></tr> }
+</tbody></table></div> }

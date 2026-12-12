@@ -1,0 +1,37 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.Customer>
+<div class="page-head">
+    <div><h1>Customers</h1><p class="lead">Individuals and businesses your agency serves. Open a profile for the full relationship: policies, quotations, claims and payments.</p></div>
+    <div class="actions">
+        <a class="btn btn-outline" asp-action="Export" asp-route-search="@Context.Request.Query["search"]" asp-route-status="@Context.Request.Query["status"]">Export CSV</a>
+        <a class="btn" asp-action="Create">New customer</a>
+    </div>
+</div>
+<form class="filterbar" method="get" role="search">
+    <div class="field grow"><label for="search">Search</label><input id="search" name="search" value="@Context.Request.Query["search"]" placeholder="Name, email or phone" /></div>
+    <div class="field"><label for="status">Status</label><select id="status" name="status" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.CustomerStatus>()"><option value="">All statuses</option></select></div>
+    <div class="field"><label for="agent">Assigned agent</label><select id="agent" name="agent" asp-items="ViewBag.Agents as Microsoft.AspNetCore.Mvc.Rendering.SelectList"><option value="">All agents</option></select></div>
+    <button class="btn btn-outline" type="submit">Filter</button>
+</form>
+@if (Model.Items.Count == 0)
+{
+    <div class="card empty-state"><div class="es-title">No customers match</div><p>Try a different search, or create your first customer.</p><a class="btn" asp-action="Create">New customer</a></div>
+}
+else
+{
+    <div class="table-wrap"><table aria-label="Customers">
+        <thead><tr><th>Customer</th><th>Type</th><th>Contact</th><th>Status</th><th>Source</th><th></th></tr></thead>
+        <tbody>
+        @foreach (var c in Model.Items)
+        {
+            <tr>
+                <td><a asp-action="Details" asp-route-id="@c.Id"><strong>@c.DisplayName</strong></a><div class="muted small">@c.City</div></td>
+                <td>@c.Type</td>
+                <td>@c.Email<div class="muted small">@c.Phone</div></td>
+                <td><span class="badge @Fmt.StatusClass(c.Status.ToString())">@c.Status</span></td>
+                <td class="muted">@c.Source</td>
+                <td class="right nowrap"><a class="btn btn-outline btn-sm" asp-action="Details" asp-route-id="@c.Id">Profile</a></td>
+            </tr>
+        }
+        </tbody></table></div>
+    @await Html.PartialAsync("_Pager", Model)
+}

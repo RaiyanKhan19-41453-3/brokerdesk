@@ -1,0 +1,9 @@
+@model BrokerDesk.Web.Models.CustomerFormViewModel
+<div class="page-head"><div><h1>New customer</h1><p class="lead">Create a lead or customer record. You can request quotations for them immediately afterwards.</p></div></div>
+<div class="card">
+<form asp-action="Create" method="post">
+    @Html.AntiForgeryToken()
+    @await Html.PartialAsync("_CustomerForm", Model)
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Create customer</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p>
+</form>
+</div>

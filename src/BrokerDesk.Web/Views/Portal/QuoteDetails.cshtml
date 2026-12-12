@@ -1,0 +1,29 @@
+@model BrokerDesk.Domain.Quotation
+@{ var canAccept = Model.Status is BrokerDesk.Domain.QuotationStatus.Presented or BrokerDesk.Domain.QuotationStatus.QuotesReceived; }
+<div class="page-head"><div><h1>Quotation @Model.Number</h1><p class="lead"><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · @Model.BusinessLine · sum insured @Fmt.Money(Model.SumInsured, Model.CurrencyCode) · expires @Fmt.Date(Model.ExpiresAtUtc)</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Quotations">All quotations</a></div></div>
+@if (!string.IsNullOrWhiteSpace(Model.RiskSummary)) { <div class="card"><h2 style="margin-top:0;">What you asked your agent to cover</h2><p>@Model.RiskSummary</p></div> }
+@if (Model.Options.Count == 0) { <div class="card empty-state"><div class="es-title">No offers received yet</div><p>Your agent is collecting offers from insurers. Check back soon.</p></div> }
+else {
+<div class="compare-grid">
+@foreach (var o in Model.Options.OrderBy(x => x.TotalPremium))
+{
+    <article class="compare-card @(o.IsSelected ? "selected" : "")">
+        <h3 style="margin-top:0;">@o.Carrier?.Name</h3>
+        <div class="compare-price">@Fmt.Money(o.TotalPremium, o.CurrencyCode)</div>
+        <dl class="kv" style="grid-template-columns:120px 1fr;margin-top:10px;">
+            <dt>Coverage limit</dt><dd>@Fmt.Money(o.CoverageLimit, o.CurrencyCode)</dd>
+            <dt>Deductible</dt><dd>@Fmt.Money(o.DeductibleAmount, o.CurrencyCode)</dd>
+            <dt>Valid until</dt><dd>@Fmt.Date(o.ValidUntilUtc)</dd>
+        </dl>
+        @if (!string.IsNullOrWhiteSpace(o.CoverageNotes)) { <p class="small"><strong>Cover:</strong> @o.CoverageNotes</p> }
+        @if (!string.IsNullOrWhiteSpace(o.ExclusionsNotes)) { <p class="small"><strong>Not covered:</strong> @o.ExclusionsNotes</p> }
+        @if (o.IsSelected) { <span class="badge badge-ok">You selected this offer</span> }
+        else if (canAccept) {
+            <form asp-action="AcceptQuote" asp-route-id="@Model.Id" method="post" style="margin-top:10px;">@Html.AntiForgeryToken()<input type="hidden" name="optionId" value="@o.Id" /><button class="btn btn-sm" type="submit">Accept this offer</button></form>
+        }
+    </article>
+}
+</div>
+<p class="muted small" style="margin-top:12px;">Accepting an offer tells your agent to prepare a proposal for the insurer. It does not by itself start cover — the insurer must approve and issue the policy.</p>
+}

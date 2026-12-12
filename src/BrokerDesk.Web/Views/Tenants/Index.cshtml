@@ -1,0 +1,6 @@
+@model List<BrokerDesk.Domain.Tenant>
+<div class="page-head"><div><h1>Agencies (tenants)</h1><p class="lead">Platform administration. Each agency is fully isolated: its users, customers, policies and money.</p></div>
+<div class="actions"><a class="btn" asp-action="Create">New agency</a></div></div>
+<div class="table-wrap"><table aria-label="Tenants"><thead><tr><th>Agency</th><th>Slug</th><th>Currency</th><th>Timezone</th><th>Active</th><th></th></tr></thead><tbody>
+@foreach (var t in Model) { <tr><td><strong>@t.Name</strong><div class="muted small">@t.ContactEmail</div></td><td>@t.Slug</td><td>@t.CurrencyCode</td><td>@t.TimeZoneId</td><td><span class="badge @(t.IsActive ? "badge-ok" : "badge-bad")">@t.IsActive</span></td><td class="right"><form asp-action="ToggleActive" asp-route-id="@t.Id" method="post" class="inline-form">@Html.AntiForgeryToken()<button class="btn btn-outline btn-sm" type="submit">@(t.IsActive ? "Deactivate" : "Activate")</button></form></td></tr> }
+</tbody></table></div>

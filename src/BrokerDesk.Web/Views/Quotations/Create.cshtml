@@ -1,0 +1,19 @@
+@model BrokerDesk.Web.Models.QuotationCreateViewModel
+<div class="page-head"><div><h1>New quotation</h1><p class="lead">Step 1: customer and risk. Step 2 (on the detail page): add carrier offers and compare.</p></div></div>
+<div class="card">
+<form asp-action="Create" method="post">
+    @Html.AntiForgeryToken()
+    <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+    <div class="form-grid">
+        <div class="field"><label asp-for="CustomerId">Customer</label><select asp-for="CustomerId" asp-items="@(new SelectList(Model.Customers, "Id", "DisplayName"))"><option value="">Select customer…</option></select><span asp-validation-for="CustomerId" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="ProductId">Product (optional — required for calculated offers)</label><select asp-for="ProductId" asp-items="@(new SelectList(Model.Products, "Id", "Name"))"><option value="">Not selected</option></select></div>
+        <div class="field"><label asp-for="BusinessLine"></label><select asp-for="BusinessLine" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.BusinessLine>()"></select></div>
+        <div class="field"><label asp-for="CurrencyCode"></label><input asp-for="CurrencyCode" maxlength="3" /><div class="hint">3-letter code. All offers on this quotation use it.</div><span asp-validation-for="CurrencyCode" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="SumInsured"></label><input asp-for="SumInsured" type="number" step="0.01" /><span asp-validation-for="SumInsured" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="DesiredStartDate">Desired start date</label><input asp-for="DesiredStartDate" type="date" /></div>
+        <div class="field"><label asp-for="ValidDays">Valid for (days)</label><input asp-for="ValidDays" type="number" /></div>
+        <div class="field span-2"><label asp-for="RiskSummary">Risk information</label><textarea asp-for="RiskSummary" placeholder="Vehicle, property or travel details; driver age; claims history…"></textarea></div>
+    </div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Create quotation</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p>
+</form>
+</div>

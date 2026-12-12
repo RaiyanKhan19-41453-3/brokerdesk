@@ -1,0 +1,96 @@
+﻿@using BrokerDesk.Application
+@model DashboardData
+@{
+    var maxLine = Model.PremiumByLine.Count > 0 ? Model.PremiumByLine.Max(x => x.Value) : 0m;
+    var maxMonth = Model.PremiumByMonth.Count > 0 ? Model.PremiumByMonth.Max(x => x.Value) : 0m;
+}
+<div class="page-head">
+    <div>
+        <h1>Good day, @(User.IsInRole("FinanceOfficer") ? "Finance team" : User.IsInRole("ClaimsOfficer") ? "Claims team" : "team")</h1>
+        <p class="lead">Live operational picture from your agency's records — customers, policies, money and claims. Every number below comes from the database.</p>
+    </div>
+    <div class="actions">
+        <a class="btn btn-outline" asp-controller="Reports" asp-action="Index">Open reports</a>
+        <a class="btn" asp-controller="Quotations" asp-action="Create">New quotation</a>
+    </div>
+</div>
+
+<div class="grid grid-4" role="list" aria-label="Key figures">
+    <div class="kpi" role="listitem"><div class="kpi-label">Customers</div><div class="kpi-value">@Model.TotalCustomers</div><div class="kpi-hint">@Model.ActiveCustomers active relationships</div></div>
+    <div class="kpi" role="listitem"><div class="kpi-label">Active policies</div><div class="kpi-value">@Model.ActivePolicies</div><div class="kpi-hint">@Model.PoliciesExpiring30d expiring within 30 days</div></div>
+    <div class="kpi" role="listitem"><div class="kpi-label">Quote conversion</div><div class="kpi-value">@Model.QuoteConversionRate%</div><div class="kpi-hint">@Model.NewQuotations30d new quotations in 30 days</div></div>
+    <div class="kpi" role="listitem"><div class="kpi-label">Open claims</div><div class="kpi-value">@Model.OpenClaims</div><div class="kpi-hint">@Model.PendingRenewals renewal(s) awaiting action</div></div>
+</div>
+
+<div class="grid grid-2" style="margin-top:16px;">
+    <section class="card" aria-label="Premium volume">
+        <h2>Active premium volume</h2>
+        @if (Model.PremiumByCurrency.Count == 0) { <p class="muted">No active policies yet. Issued policies will appear here.</p> }
+        else { foreach (var kv in Model.PremiumByCurrency) { <div class="kpi-hint">@kv.Key</div><div class="kpi-value" style="font-size:22px;">@Fmt.Money(kv.Value, kv.Key)</div> } }
+        <h3>Received receipts</h3>
+        @if (Model.ReceivedPaymentsByCurrency.Count == 0) { <p class="muted">No receipts recorded yet.</p> }
+        else { foreach (var kv in Model.ReceivedPaymentsByCurrency) { <div>@Fmt.Money(kv.Value, kv.Key) <span class="muted small">received</span></div> } }
+        <h3>Outstanding premium</h3>
+        @if (Model.OutstandingByCurrency.Count == 0) { <p class="muted">Nothing outstanding.</p> }
+        else { foreach (var kv in Model.OutstandingByCurrency) { <div>@Fmt.Money(kv.Value, kv.Key) <span class="muted small">outstanding</span></div> } }
+        <h3>Commission earned (recognised + paid)</h3>
+        @if (Model.EarnedCommissionByCurrency.Count == 0) { <p class="muted">No commission recognised yet.</p> }
+        else { foreach (var kv in Model.EarnedCommissionByCurrency) { <div>@Fmt.Money(kv.Value, kv.Key)</div> } }
+    </section>
+
+    <section class="card" aria-label="Production charts">
+        <h2>Premium by business line</h2>
+        @if (Model.PremiumByLine.Count == 0) { <p class="muted">No premium data yet.</p> }
+        else {
+            <div class="bars">
+                @foreach (var (label, value) in Model.PremiumByLine)
+                {
+                    var pct = maxLine == 0 ? 0 : (double)(value / maxLine * 100m);
+                    <div class="bar-row"><span>@label</span><span class="bar-track" role="img" aria-label="@label premium @Fmt.Money(value, "")"><span class="bar-fill" style="display:block;width:@pct.ToString("0")%"></span></span><span class="bar-val">@Fmt.Money(value, "")</span></div>
+                }
+            </div>
+        }
+        <h3>Premium issued by month (last 6 months)</h3>
+        @if (Model.PremiumByMonth.Count == 0) { <p class="muted">No recent production.</p> }
+        else {
+            <div class="bars">
+                @foreach (var (label, value) in Model.PremiumByMonth)
+                {
+                    var pct = maxMonth == 0 ? 0 : (double)(value / maxMonth * 100m);
+                    <div class="bar-row"><span>@label</span><span class="bar-track"><span class="bar-fill" style="display:block;width:@pct.ToString("0")%"></span></span><span class="bar-val">@Fmt.Money(value, "")</span></div>
+                }
+            </div>
+        }
+        <h3>Claims by status</h3>
+        @if (Model.ClaimsByStatus.Count == 0) { <p class="muted">No claims recorded.</p> }
+        else { foreach (var (label, count) in Model.ClaimsByStatus) { <div>@label — <strong>@count</strong></div> } }
+    </section>
+</div>
+
+<div class="grid grid-2">
+    <section class="card" aria-label="Upcoming renewals">
+        <h2>Upcoming renewals</h2>
+        @if (Model.UpcomingRenewals.Count == 0) { <p class="muted">No renewals in the queue. Run the renewal scan from the Renewals page.</p> }
+        else {
+            <ul class="timeline">
+                @foreach (var r in Model.UpcomingRenewals)
+                {
+                    <li><div><strong>@(r.Policy?.Number)</strong> — @(r.Customer?.DisplayName)</div><div class="t-when">Due @Fmt.Date(r.DueDateUtc) · @Fmt.Money(r.Policy?.Premium ?? 0m, r.Policy?.CurrencyCode)</div></li>
+                }
+            </ul>
+            <p style="margin-top:10px;"><a class="btn btn-outline btn-sm" asp-controller="Renewals" asp-action="Index">Open renewal queue</a></p>
+        }
+    </section>
+    <section class="card" aria-label="Recent activity">
+        <h2>Recent activity</h2>
+        @if (Model.RecentActivity.Count == 0) { <p class="muted">No activity recorded yet.</p> }
+        else {
+            <ul class="timeline">
+                @foreach (var a in Model.RecentActivity)
+                {
+                    <li><div><strong>@a.Action</strong> <span class="muted">· @a.EntityType @(a.Description)</span></div><div class="t-when">@(a.ActorName ?? "system") · @Fmt.DateTimeLocal(a.CreatedAtUtc)</div></li>
+                }
+            </ul>
+        }
+    </section>
+</div>

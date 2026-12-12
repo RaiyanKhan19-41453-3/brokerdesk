@@ -1,0 +1,104 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@(ViewData["Title"] != null ? ViewData["Title"] + " — BrokerDesk" : "BrokerDesk")</title>
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+</head>
+<body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+    <div class="app-shell">
+        <aside class="sidebar" id="sidebar" aria-label="Primary">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">BD</div>
+                <div>
+                    <div class="brand-name">BrokerDesk</div>
+                    <div class="brand-sub">Insurance operations</div>
+                </div>
+            </div>
+            <nav class="nav">
+                @if (User.IsInRole("Customer"))
+                {
+                    <a class="nav-item" asp-controller="Portal" asp-action="Index">My overview</a>
+                    <a class="nav-item" asp-controller="Portal" asp-action="Policies">My policies</a>
+                    <a class="nav-item" asp-controller="Portal" asp-action="Quotations">My quotations</a>
+                    <a class="nav-item" asp-controller="Portal" asp-action="Payments">My payments</a>
+                    <a class="nav-item" asp-controller="Portal" asp-action="Claims">My claims</a>
+                    <a class="nav-item" asp-controller="Portal" asp-action="Documents">My documents</a>
+                    <a class="nav-item" asp-controller="Portal" asp-action="Notifications">Notifications</a>
+                }
+                else if (User.Identity?.IsAuthenticated == true)
+                {
+                    <a class="nav-item" asp-controller="Home" asp-action="Index">Dashboard</a>
+                    <a class="nav-item" asp-controller="Customers" asp-action="Index">Customers</a>
+                    <a class="nav-item" asp-controller="Quotations" asp-action="Index">Quotations</a>
+                    <a class="nav-item" asp-controller="Proposals" asp-action="Index">Proposals</a>
+                    <a class="nav-item" asp-controller="Policies" asp-action="Index">Policies</a>
+                    <a class="nav-item" asp-controller="Renewals" asp-action="Index">Renewals</a>
+                    @if (User.IsInRole("PlatformAdministrator") || User.IsInRole("FinanceOfficer") || User.IsInRole("AgencyOwner") || User.IsInRole("AgencyAdministrator"))
+                    {
+                        <a class="nav-item" asp-controller="Payments" asp-action="Index">Payments</a>
+                        <a class="nav-item" asp-controller="Commissions" asp-action="Index">Commissions</a>
+                    }
+                    <a class="nav-item" asp-controller="Claims" asp-action="Index">Claims</a>
+                    <a class="nav-item" asp-controller="Carriers" asp-action="Index">Carriers</a>
+                    <a class="nav-item" asp-controller="Products" asp-action="Index">Products</a>
+                    <a class="nav-item" asp-controller="Documents" asp-action="Index">Documents</a>
+                    <a class="nav-item" asp-controller="Notifications" asp-action="Index">Notifications</a>
+                    @if (User.IsInRole("PlatformAdministrator") || User.IsInRole("AgencyOwner") || User.IsInRole("AgencyAdministrator") || User.IsInRole("FinanceOfficer"))
+                    {
+                        <a class="nav-item" asp-controller="Reports" asp-action="Index">Reports</a>
+                    }
+                    <a class="nav-item" asp-controller="Learning" asp-action="Index">Learning Center</a>
+                    @if (User.IsInRole("PlatformAdministrator") || User.IsInRole("AgencyOwner") || User.IsInRole("AgencyAdministrator"))
+                    {
+                        <a class="nav-item" asp-controller="UsersAdmin" asp-action="Index">Team</a>
+                        <a class="nav-item" asp-controller="Audit" asp-action="Index">Audit trail</a>
+                    }
+                    @if (User.IsInRole("PlatformAdministrator"))
+                    {
+                        <a class="nav-item" asp-controller="Tenants" asp-action="Index">Agencies</a>
+                    }
+                }
+            </nav>
+            <div class="sidebar-foot">
+                <div class="demo-note">Demo environment · fictional carriers &amp; rates</div>
+            </div>
+        </aside>
+
+        <div class="main-wrap">
+            <header class="topbar">
+                <button class="icon-btn only-mobile" type="button" id="menuToggle" aria-label="Toggle navigation" aria-expanded="false">☰</button>
+                <div class="topbar-title">@ViewData["Title"]</div>
+                <div class="topbar-user">
+                    @if (User.Identity?.IsAuthenticated == true)
+                    {
+                        <span class="user-name">@User.Identity.Name</span>
+                        <a class="btn btn-ghost btn-sm" asp-controller="Account" asp-action="Profile">Profile</a>
+                        <form asp-controller="Account" asp-action="Logout" method="post" class="inline-form">
+                            @Html.AntiForgeryToken()
+                            <button class="btn btn-outline btn-sm" type="submit">Sign out</button>
+                        </form>
+                    }
+                </div>
+            </header>
+
+            <main id="main" class="content">
+                @if (TempData["Success"] != null)
+                {
+                    <div class="alert alert-success" role="status">@TempData["Success"]</div>
+                }
+                @if (TempData["Error"] != null)
+                {
+                    <div class="alert alert-danger" role="alert">@TempData["Error"]</div>
+                }
+                @RenderBody()
+            </main>
+            <footer class="footer">BrokerDesk — agency management system. Demo data is fictional; premium calculations are illustrative and not insurer-approved prices.</footer>
+        </div>
+    </div>
+    <script src="~/js/site.js" asp-append-version="true"></script>
+    @await RenderSectionAsync("Scripts", required: false)
+</body>
+</html>

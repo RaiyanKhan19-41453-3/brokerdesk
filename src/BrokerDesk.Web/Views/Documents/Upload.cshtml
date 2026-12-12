@@ -1,0 +1,18 @@
+@{
+    ViewData["Title"] = "Upload document";
+    var entityType = (string)ViewData["EntityType"]!;
+    var entityId = (Guid)ViewData["EntityId"]!;
+}
+<div class="page-head"><div><h1>Upload document</h1><p class="lead">Linked to <strong>@entityType</strong>. Allowed: PDF, PNG/JPG, TXT, DOC/DOCX — max 10 MB. Files are stored privately, never in the web root.</p></div></div>
+<div class="card" style="max-width:640px;">
+<form asp-action="Upload" method="post" enctype="multipart/form-data">
+    @Html.AntiForgeryToken()
+    <input type="hidden" name="entityType" value="@entityType" />
+    <input type="hidden" name="entityId" value="@entityId" />
+    <div class="form-grid">
+        <div class="field"><label for="category">Category</label><select id="category" name="category" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.DocumentCategory>()"></select></div>
+        <div class="field"><label for="file">File</label><input id="file" name="file" type="file" required /></div>
+    </div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Upload securely</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p>
+</form>
+</div>

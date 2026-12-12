@@ -1,0 +1,26 @@
+@model List<BrokerDesk.Domain.CommissionAgreement>
+@{
+    var carriers = (List<BrokerDesk.Domain.InsuranceCarrier>)ViewData["Carriers"]!;
+    var products = (List<BrokerDesk.Domain.InsuranceProduct>)ViewData["Products"]!;
+}
+<div class="page-head"><div><h1>Commission agreements</h1><p class="lead">Product-specific agreements win over carrier-wide ones. Commission is calculated on the commissionable premium (premium excluding tax).</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Index">Back to commissions</a></div></div>
+<div class="card">
+<h2>New agreement</h2>
+<form asp-action="CreateAgreement" method="post">
+    @Html.AntiForgeryToken()
+    <div class="form-grid">
+        <div class="field"><label>Carrier</label><select name="carrierId" asp-items="@(new SelectList(carriers, "Id", "Name"))" required><option value="">Select…</option></select></div>
+        <div class="field"><label>Product (optional = carrier-wide)</label><select name="productId" asp-items="@(new SelectList(products, "Id", "Name"))"><option value="">Carrier-wide</option></select></div>
+        <div class="field"><label>Type</label><select name="type"><option value="Percentage">Percentage of commissionable premium</option><option value="Fixed">Fixed amount</option></select></div>
+        <div class="field"><label>Percent</label><input name="percent" type="number" step="0.01" value="15" /></div>
+        <div class="field"><label>Fixed amount</label><input name="fixedAmount" type="number" step="0.01" value="0" /></div>
+        <div class="field"><label>Currency</label><input name="currencyCode" value="BDT" maxlength="3" /></div>
+    </div>
+    <button class="btn btn-sm" type="submit" style="margin-top:12px;">Save agreement</button>
+</form>
+</div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">No agreements</div><p>Without an agreement, each product's default commission percent is used.</p></div> }
+else { <div class="table-wrap"><table aria-label="Agreements"><thead><tr><th>Carrier</th><th>Scope</th><th>Terms</th><th>Effective</th><th>Active</th></tr></thead><tbody>
+@foreach (var a in Model) { <tr><td>@carriers.FirstOrDefault(c => c.Id == a.CarrierId)?.Name</td><td>@(a.ProductId.HasValue ? products.FirstOrDefault(p => p.Id == a.ProductId)?.Name ?? "Product" : "Carrier-wide")</td><td>@(a.Type == BrokerDesk.Domain.CommissionType.Percentage ? $"{a.Percent}%" : $"Fixed {Fmt.Money(a.FixedAmount, a.CurrencyCode)}")</td><td>@Fmt.Date(a.EffectiveFromUtc)</td><td><span class="badge @(a.IsActive ? "badge-ok" : "badge-bad")">@a.IsActive</span></td></tr> }
+</tbody></table></div> }

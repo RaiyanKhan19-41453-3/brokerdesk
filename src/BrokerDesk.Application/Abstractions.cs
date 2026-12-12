@@ -1,0 +1,133 @@
+using BrokerDesk.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace BrokerDesk.Application;
+
+/// <summary>
+/// Ambient tenant/user context. In web requests it is populated from the authenticated
+/// user's claims by middleware; in background jobs it is set per-tenant inside a scope.
+/// The EF query filters in the infrastructure DbContext read this context, which makes
+/// tenant isolation a data-layer security boundary rather than UI filtering.
+/// </summary>
+public interface ITenantContext
+{
+    Guid? TenantId { get; }
+    Guid? UserId { get; }
+    string? UserName { get; }
+    Guid? CustomerId { get; }
+    bool IsPlatformAdmin { get; }
+    bool IsCustomer { get; }
+    void Set(Guid? tenantId, Guid? userId, string? userName, bool isPlatformAdmin = false, bool isCustomer = false, Guid? customerId = null);
+    void Clear();
+}
+
+public sealed class TenantContext : ITenantContext
+{
+    public Guid? TenantId { get; private set; }
+    public Guid? UserId { get; private set; }
+    public string? UserName { get; private set; }
+    public Guid? CustomerId { get; private set; }
+    public bool IsPlatformAdmin { get; private set; }
+    public bool IsCustomer { get; private set; }
+
+    public void Set(Guid? tenantId, Guid? userId, string? userName, bool isPlatformAdmin = false, bool isCustomer = false, Guid? customerId = null)
+    {
+        TenantId = tenantId; UserId = userId; UserName = userName;
+        IsPlatformAdmin = isPlatformAdmin; IsCustomer = isCustomer; CustomerId = customerId;
+    }
+
+    public void Clear()
+    {
+        TenantId = null; UserId = null; UserName = null; CustomerId = null;
+        IsPlatformAdmin = false; IsCustomer = false;
+    }
+}
+
+/// <summary>Abstraction over the EF DbContext so application services stay persistence-agnostic and testable.</summary>
+public interface IApplicationDbContext
+{
+    DbSet<Tenant> Tenants { get; }
+    DbSet<Customer> Customers { get; }
+    DbSet<CustomerNote> CustomerNotes { get; }
+    DbSet<CustomerActivity> CustomerActivities { get; }
+    DbSet<InsuranceCarrier> Carriers { get; }
+    DbSet<InsuranceProduct> Products { get; }
+    DbSet<CommissionAgreement> CommissionAgreements { get; }
+    DbSet<Quotation> Quotations { get; }
+    DbSet<QuotationOption> QuotationOptions { get; }
+    DbSet<Proposal> Proposals { get; }
+    DbSet<ProposalHistory> ProposalHistories { get; }
+    DbSet<Policy> Policies { get; }
+    DbSet<PolicyEndorsement> PolicyEndorsements { get; }
+    DbSet<PolicyHistory> PolicyHistories { get; }
+    DbSet<PolicyRenewal> PolicyRenewals { get; }
+    DbSet<Payment> Payments { get; }
+    DbSet<FinancialLedgerEntry> LedgerEntries { get; }
+    DbSet<CommissionEntry> CommissionEntries { get; }
+    DbSet<CommissionPayment> CommissionPayments { get; }
+    DbSet<Claim> Claims { get; }
+    DbSet<ClaimHistory> ClaimHistories { get; }
+    DbSet<StoredDocument> Documents { get; }
+    DbSet<Notification> Notifications { get; }
+    DbSet<AuditLog> AuditLogs { get; }
+    Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
+    Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction BeginTransaction();
+}
+
+public interface IEmailSender
+{
+    Task SendAsync(string toEmail, string subject, string body, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Storage boundary for uploaded documents. Implementations must keep files outside the web root.</summary>
+public interface IDocumentStorage
+{
+    Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default);
+    Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default);
+    Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default);
+}
+
+public sealed class BusinessException : Exception
+{
+    public BusinessException(string message) : base(message) { }
+}
+
+public static class Guard
+{
+    public static Guid RequireTenant(ITenantContext tenant) =>
+        tenant.TenantId ?? throw new BusinessException("No agency (tenant) is associated with the current user.");
+
+    public static async Task<T> RequireFound<T>(Task<T?> query, string entityName) where T : class
+    {
+        var entity = await query;
+        return entity ?? throw new BusinessException($"{entityName} was not found.");
+    }
+}
+
+public static class AuditWriter
+{
+    public static async Task WriteAsync(IApplicationDbContext db, ITenantContext tenant, string action, string entityType, string? entityId, string? description = null, CancellationToken ct = default)
+    {
+        db.AuditLogs.Add(new AuditLog
+        {
+            TenantId = tenant.TenantId,
+            ActorUserId = tenant.UserId,
+            ActorName = tenant.UserName,
+            Action = action,
+            EntityType = entityType,
+            EntityId = entityId,
+            Description = description,
+            CorrelationId = Guid.NewGuid().ToString("N")
+        });
+        await db.SaveChangesAsync(ct);
+    }
+}
+
+public static class NumberGenerator
+{
+    public static async Task<string> NextAsync(IApplicationDbContext db, ITenantContext tenant, string prefix, Func<Task<int>> countWithinTenant, CancellationToken ct = default)
+    {
+        var count = await countWithinTenant();
+        return $"{prefix}-{(count + 1):D5}";
+    }
+}

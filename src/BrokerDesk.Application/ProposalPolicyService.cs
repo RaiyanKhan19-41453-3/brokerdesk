@@ -1,0 +1,145 @@
+using BrokerDesk.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace BrokerDesk.Application;
+
+public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantContext tenant, QuotationService quotations)
+{
+    public async Task<List<Proposal>> SearchAsync(string? search, ProposalStatus? status, CancellationToken ct = default)
+    {
+        var q = db.Proposals.Include(p => p.Customer).Include(p => p.Carrier).AsQueryable();
+        if (status.HasValue) q = q.Where(p => p.Status == status);
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var s = search.Trim().ToLower();
+            q = q.Where(p => p.Number.ToLower().Contains(s) || (p.CarrierReference != null && p.CarrierReference.ToLower().Contains(s)));
+        }
+        return await q.OrderByDescending(p => p.CreatedAtUtc).ToListAsync(ct);
+    }
+
+    public async Task<Proposal> GetAsync(Guid id, CancellationToken ct = default) =>
+        await Guard.RequireFound(db.Proposals.Include(p => p.Customer).Include(p => p.Carrier).Include(p => p.History)
+            .FirstOrDefaultAsync(p => p.Id == id, ct), "Proposal");
+
+    public async Task<Proposal> CreateFromQuotationAsync(Guid quotationId, string? checklist, CancellationToken ct = default)
+    {
+        var quotation = await quotations.GetAsync(quotationId, ct);
+        if (quotation.Status != QuotationStatus.Accepted || quotation.SelectedOptionId is null)
+            throw new BusinessException("Only an accepted quotation with a selected offer can become a proposal.");
+        var option = quotation.Options.First(o => o.Id == quotation.SelectedOptionId);
+        var tenantId = Guard.RequireTenant(tenant);
+        var count = await db.Proposals.CountAsync(p => p.TenantId == tenantId, ct);
+        var proposal = new Proposal
+        {
+            TenantId = tenantId, Number = $"PR-{count + 1:D5}",
+            QuotationId = quotation.Id, QuotationOptionId = option.Id,
+            CustomerId = quotation.CustomerId, CarrierId = option.CarrierId, ProductId = quotation.ProductId,
+            Status = ProposalStatus.Draft, DocumentChecklist = checklist,
+            PreparedByUserId = tenant.UserId,
+            History = new List<ProposalHistory> { new() { TenantId = tenantId, Status = ProposalStatus.Draft, Note = "Proposal prepared from accepted quotation.", ChangedByUserId = tenant.UserId } }
+        };
+        db.Proposals.Add(proposal);
+        WorkflowRules.EnsureQuotationCanTransition(quotation.Status, QuotationStatus.Converted);
+        quotation.Status = QuotationStatus.Converted;
+        await db.SaveChangesAsync(ct);
+        await AuditWriter.WriteAsync(db, tenant, "Proposal.Create", nameof(Proposal), proposal.Id.ToString(), proposal.Number, ct);
+        return proposal;
+    }
+
+    public async Task TransitionAsync(Guid id, ProposalStatus to, string? carrierReference, string? notes, CancellationToken ct = default)
+    {
+        var proposal = await GetAsync(id, ct);
+        WorkflowRules.EnsureProposalCanTransition(proposal.Status, to);
+        proposal.Status = to;
+        if (!string.IsNullOrWhiteSpace(carrierReference)) proposal.CarrierReference = carrierReference.Trim();
+        if (!string.IsNullOrWhiteSpace(notes)) proposal.UnderwritingNotes = notes;
+        if (to == ProposalStatus.Submitted) proposal.SubmittedAtUtc = DateTime.UtcNow;
+        if (to is ProposalStatus.Approved or ProposalStatus.Rejected) proposal.ReviewedAtUtc = DateTime.UtcNow;
+        proposal.UpdatedAtUtc = DateTime.UtcNow;
+        db.ProposalHistories.Add(new ProposalHistory { TenantId = proposal.TenantId, ProposalId = proposal.Id, Status = to, Note = notes, ChangedByUserId = tenant.UserId });
+        await db.SaveChangesAsync(ct);
+        await AuditWriter.WriteAsync(db, tenant, "Proposal.Transition", nameof(Proposal), proposal.Id.ToString(), $"{proposal.Number} -> {to}", ct);
+    }
+
+    /// <summary>Issue a policy only after the carrier has approved the proposal. A customer clicking "Accept" never issues cover.</summary>
+    public async Task<Policy> IssuePolicyAsync(Guid proposalId, string carrierPolicyNumber, DateTime startDateUtc, int termMonths, CancellationToken ct = default)
+    {
+        var proposal = await GetAsync(proposalId, ct);
+        if (proposal.Status != ProposalStatus.Approved)
+            throw new BusinessException("A policy can only be issued after the carrier approves the proposal.");
+        if (string.IsNullOrWhiteSpace(carrierPolicyNumber)) throw new BusinessException("Carrier policy number is required.");
+        var existing = await db.Policies.FirstOrDefaultAsync(p => p.ProposalId == proposalId, ct);
+        if (existing is not null) return existing;
+
+        var quotation = await db.Quotations.Include(q => q.Options).FirstAsync(q => q.Id == proposal.QuotationId, ct);
+        var option = quotation.Options.First(o => o.Id == proposal.QuotationOptionId);
+        var tenantId = Guard.RequireTenant(tenant);
+        var count = await db.Policies.CountAsync(p => p.TenantId == tenantId, ct);
+        var start = DateTime.SpecifyKind(startDateUtc, DateTimeKind.Utc);
+        var end = start.AddMonths(Math.Max(1, termMonths));
+        var policy = new Policy
+        {
+            TenantId = tenantId, Number = $"PO-{count + 1:D5}", CarrierPolicyNumber = carrierPolicyNumber.Trim(),
+            CustomerId = proposal.CustomerId, CarrierId = proposal.CarrierId, ProductId = proposal.ProductId,
+            QuotationId = quotation.Id, ProposalId = proposal.Id, AgentUserId = quotation.AssignedAgentUserId,
+            Status = PolicyStatus.Active, SumInsured = option.CoverageLimit, Premium = option.TotalPremium,
+            CommissionablePremium = option.CommissionablePremium, CurrencyCode = option.CurrencyCode,
+            DeductibleAmount = option.DeductibleAmount, CoverageSummary = option.CoverageNotes,
+            StartDateUtc = start, EndDateUtc = end, RenewalDateUtc = end,
+            History = new List<PolicyHistory> { new() { TenantId = tenantId, Action = "Issued", Description = $"Issued after carrier approval. Carrier policy no. {carrierPolicyNumber}", ChangedByUserId = tenant.UserId } }
+        };
+        db.Policies.Add(policy);
+        await db.SaveChangesAsync(ct);
+        await AuditWriter.WriteAsync(db, tenant, "Policy.Issue", nameof(Policy), policy.Id.ToString(), policy.Number, ct);
+        return policy;
+    }
+
+    public async Task<List<Policy>> SearchPoliciesAsync(string? search, PolicyStatus? status, Guid? carrierId, Guid? agentId, CancellationToken ct = default)
+    {
+        var q = db.Policies.Include(p => p.Customer).Include(p => p.Carrier).Include(p => p.Product).AsQueryable();
+        if (status.HasValue) q = q.Where(p => p.Status == status);
+        if (carrierId.HasValue) q = q.Where(p => p.CarrierId == carrierId);
+        if (agentId.HasValue) q = q.Where(p => p.AgentUserId == agentId);
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var s = search.Trim().ToLower();
+            q = q.Where(p => p.Number.ToLower().Contains(s) || (p.CarrierPolicyNumber != null && p.CarrierPolicyNumber.ToLower().Contains(s))
+                || p.Customer!.Email.ToLower().Contains(s));
+        }
+        return await q.OrderByDescending(p => p.CreatedAtUtc).ToListAsync(ct);
+    }
+
+    public async Task<Policy> GetPolicyAsync(Guid id, CancellationToken ct = default) =>
+        await Guard.RequireFound(db.Policies.Include(p => p.Customer).Include(p => p.Carrier).Include(p => p.Product)
+            .Include(p => p.Endorsements).Include(p => p.History)
+            .FirstOrDefaultAsync(p => p.Id == id, ct), "Policy");
+
+    public async Task AddEndorsementAsync(Guid policyId, string type, string description, decimal additionalPremium, string currencyCode, DateTime effectiveUtc, CancellationToken ct = default)
+    {
+        var policy = await GetPolicyAsync(policyId, ct);
+        MoneyRules.EnsureNotNegative(additionalPremium, "Additional premium");
+        using var tx = db.BeginTransaction();
+        db.PolicyEndorsements.Add(new PolicyEndorsement
+        {
+            TenantId = policy.TenantId, PolicyId = policy.Id, Type = type, Description = description,
+            AdditionalPremium = MoneyRules.Round(additionalPremium), CurrencyCode = currencyCode.Trim().ToUpperInvariant(),
+            EffectiveDateUtc = DateTime.SpecifyKind(effectiveUtc, DateTimeKind.Utc), CreatedByUserId = tenant.UserId
+        });
+        policy.Premium = MoneyRules.Round(policy.Premium + additionalPremium);
+        policy.CommissionablePremium = MoneyRules.Round(policy.CommissionablePremium + additionalPremium);
+        policy.UpdatedAtUtc = DateTime.UtcNow;
+        db.PolicyHistories.Add(new PolicyHistory { TenantId = policy.TenantId, PolicyId = policy.Id, Action = "Endorsement", Description = $"{type}: {description}", ChangedByUserId = tenant.UserId });
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+    }
+
+    public async Task TransitionPolicyAsync(Guid policyId, PolicyStatus to, string? description, CancellationToken ct = default)
+    {
+        var policy = await GetPolicyAsync(policyId, ct);
+        WorkflowRules.EnsurePolicyCanTransition(policy.Status, to);
+        policy.Status = to; policy.UpdatedAtUtc = DateTime.UtcNow;
+        db.PolicyHistories.Add(new PolicyHistory { TenantId = policy.TenantId, PolicyId = policy.Id, Action = to.ToString(), Description = description, ChangedByUserId = tenant.UserId });
+        await db.SaveChangesAsync(ct);
+        await AuditWriter.WriteAsync(db, tenant, "Policy.Transition", nameof(Policy), policy.Id.ToString(), $"{policy.Number} -> {to}", ct);
+    }
+}

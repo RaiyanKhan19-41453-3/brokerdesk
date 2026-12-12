@@ -1,0 +1,57 @@
+@model BrokerDesk.Domain.Proposal
+<div class="page-head"><div><h1>Proposal @Model.Number</h1>
+<p class="lead"><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · @Model.Customer?.DisplayName → @Model.Carrier?.Name</p></div>
+<div class="actions"><a class="btn btn-outline" asp-controller="Quotations" asp-action="Details" asp-route-id="@Model.QuotationId">Source quotation</a><a class="btn btn-outline" asp-action="Index">All proposals</a></div></div>
+
+<div class="grid grid-2">
+    <section class="card" aria-label="Proposal details">
+        <h2>Submission</h2>
+        <dl class="kv">
+            <dt>Carrier reference</dt><dd>@(Model.CarrierReference ?? "—")</dd>
+            <dt>Submitted</dt><dd>@(Model.SubmittedAtUtc.HasValue ? Fmt.DateTimeLocal(Model.SubmittedAtUtc.Value) : "Not yet")</dd>
+            <dt>Reviewed</dt><dd>@(Model.ReviewedAtUtc.HasValue ? Fmt.DateTimeLocal(Model.ReviewedAtUtc.Value) : "—")</dd>
+            <dt>Document checklist</dt><dd>@(Model.DocumentChecklist ?? "—")</dd>
+            <dt>Underwriting notes</dt><dd>@(Model.UnderwritingNotes ?? "—")</dd>
+        </dl>
+        <h3 style="margin-top:16px;">Record carrier progress / decision</h3>
+        <form asp-action="Transition" asp-route-id="@Model.Id" method="post">
+            @Html.AntiForgeryToken()
+            <div class="form-grid">
+                <div class="field"><label>New status (carrier-reported)</label>
+                    <select name="status">
+                        <option value="Submitted">Submitted to carrier</option>
+                        <option value="UnderReview">Carrier underwriting</option>
+                        <option value="InfoRequested">Carrier requests more information</option>
+                        <option value="Approved">Carrier approved</option>
+                        <option value="Rejected">Carrier declined</option>
+                        <option value="Withdrawn">Withdrawn</option>
+                    </select></div>
+                <div class="field"><label>Carrier reference</label><input name="carrierReference" value="@Model.CarrierReference" /></div>
+                <div class="field span-2"><label>Notes</label><textarea name="notes"></textarea></div>
+            </div>
+            <p class="hint">Invalid transitions are rejected. Approving here records the carrier's approval — it does not itself issue a policy.</p>
+            <button class="btn btn-sm" type="submit">Save carrier update</button>
+        </form>
+    </section>
+
+    <section class="card" aria-label="Issue policy">
+        <h2>Issue policy (after carrier approval)</h2>
+        @if (Model.Status == BrokerDesk.Domain.ProposalStatus.Approved)
+        {
+            <form asp-action="IssuePolicy" asp-route-id="@Model.Id" method="post">
+                @Html.AntiForgeryToken()
+                <div class="form-grid">
+                    <div class="field"><label>Carrier policy number</label><input name="carrierPolicyNumber" required /></div>
+                    <div class="field"><label>Start date</label><input name="startDate" type="date" value="@DateTime.UtcNow.ToString("yyyy-MM-dd")" required /></div>
+                    <div class="field"><label>Term (months)</label><input name="termMonths" type="number" value="12" min="1" max="60" /></div>
+                </div>
+                <p class="hint">Creates the policy from the accepted offer's premium and coverage. Safe to retry — issuing twice returns the existing policy.</p>
+                <button class="btn btn-sm" type="submit">Issue policy</button>
+            </form>
+        }
+        else { <p class="muted">A policy can be issued only after the carrier approves this proposal (current status: @Model.Status).</p> }
+        <h3 style="margin-top:18px;">Status history</h3>
+        @if (Model.History.Count == 0) { <p class="muted small">No history.</p> }
+        else { <ul class="timeline">@foreach (var h in Model.History.OrderBy(x => x.CreatedAtUtc)) { <li><div><strong>@h.Status</strong> — @(h.Note ?? "")</div><div class="t-when">@Fmt.DateTimeLocal(h.CreatedAtUtc)</div></li> }</ul> }
+    </section>
+</div>

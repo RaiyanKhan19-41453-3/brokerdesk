@@ -1,0 +1,6 @@
+@model List<BrokerDesk.Domain.StoredDocument>
+<div class="page-head"><div><h1>Documents</h1><p class="lead">Files are stored outside the web root on a private volume and downloaded only after authorization + audit logging. PDF, images, txt and Word documents up to 10 MB.</p></div></div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">No documents yet</div><p>Upload documents from customer, policy or claim pages.</p></div> }
+else { <div class="table-wrap"><table aria-label="Documents"><thead><tr><th>File</th><th>Category</th><th>Linked to</th><th>Size</th><th>Uploaded</th><th></th></tr></thead><tbody>
+@foreach (var d in Model) { <tr><td><strong>@d.FileName</strong><div class="muted small">@d.ContentType</div></td><td>@d.Category</td><td>@d.EntityType</td><td>@(d.SizeBytes / 1024) KB</td><td>@Fmt.DateTimeLocal(d.CreatedAtUtc)</td><td class="right"><a class="btn btn-outline btn-sm" asp-action="Download" asp-route-id="@d.Id">Download</a></td></tr> }
+</tbody></table></div> }

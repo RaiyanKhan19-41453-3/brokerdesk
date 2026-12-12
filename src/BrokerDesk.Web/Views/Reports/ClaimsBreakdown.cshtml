@@ -1,0 +1,10 @@
+@model List<BrokerDesk.Domain.Claim>
+@{ var byStatus = (List<(BrokerDesk.Domain.ClaimStatus Status, int Count, decimal Estimated)>)ViewData["ByStatus"]!; }
+<div class="page-head"><div><h1>Claims breakdown</h1><p class="lead">Insurer-tracked claim states. Estimated, approved and paid are different numbers — all three are shown.</p></div><div class="actions"><a class="btn btn-outline" asp-action="Index">All reports</a></div></div>
+<div class="card"><h2 style="margin-top:0;">By insurer status</h2>
+@if (byStatus.Count == 0) { <p class="muted">No claims.</p> } else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Status</th><th class="num">Count</th></tr></thead><tbody>
+@foreach (var r in byStatus) { <tr><td><span class="badge @Fmt.StatusClass(r.Status.ToString())">@r.Status</span></td><td class="num">@r.Count</td></tr> }
+</tbody></table></div><p class="muted small">Amounts below are shown per claim in their own currency and are never totalled across currencies.</p> }</div>
+<div class="table-wrap"><table aria-label="Claims"><thead><tr><th>Claim</th><th>Estimated</th><th>Approved</th><th>Paid</th><th>Status</th></tr></thead><tbody>
+@foreach (var c in Model) { <tr><td>@c.Number</td><td>@Fmt.Money(c.EstimatedAmount, c.CurrencyCode)</td><td>@(c.ApprovedAmount.HasValue ? Fmt.Money(c.ApprovedAmount.Value, c.CurrencyCode) : "—")</td><td>@Fmt.Money(c.PaidAmount, c.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(c.Status.ToString())">@c.Status</span></td></tr> }
+</tbody></table></div>

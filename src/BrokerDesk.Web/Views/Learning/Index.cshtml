@@ -1,0 +1,11 @@
+@model List<BrokerDesk.Web.LearningTopic>
+<div class="page-head"><div><h1>Learning Center</h1><p class="lead">Learn the insurance business BrokerDesk operates in — terminology, workflows and the financial model — using the same concepts the screens use.</p></div></div>
+<div class="grid grid-2">
+@foreach (var t in Model)
+{
+    <a class="card" asp-action="Topic" asp-route-slug="@t.Slug" style="text-decoration:none;color:inherit;">
+        <h2 style="margin-top:0;">@t.Title</h2><p class="muted">@t.Teaser</p><span class="btn btn-outline btn-sm">Read</span>
+    </a>
+}
+</div>
+<div class="card"><h2>Deeper documentation</h2><p class="muted">The repository <code>docs/</code> folder contains the full insurance domain guide, glossary, business workflows, financial model, .NET learning guide and architecture documents used to build this system.</p></div>

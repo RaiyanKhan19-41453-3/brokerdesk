@@ -1,0 +1,22 @@
+@model BrokerDesk.Domain.Payment
+<div class="page-head no-print"><div><h1>Receipt @Model.ReceiptNumber</h1></div><div class="actions"><button class="btn" onclick="window.print()" type="button">Print</button><a class="btn btn-outline" asp-action="Index">All receipts</a></div></div>
+<div class="card">
+    <dl class="kv">
+        <dt>Received from</dt><dd>@Model.Customer?.DisplayName (@Model.Customer?.Email)</dd>
+        <dt>Policy</dt><dd>@(Model.Policy?.Number ?? "—")</dd>
+        <dt>Amount</dt><dd>@Fmt.Money(Model.Amount, Model.CurrencyCode)</dd>
+        <dt>Method</dt><dd>@Model.Method</dd>
+        <dt>Reference</dt><dd>@(Model.Reference ?? "—")</dd>
+        <dt>Date</dt><dd>@Fmt.Date(Model.PaymentDateUtc)</dd>
+        <dt>Status</dt><dd><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span></dd>
+        @if (!string.IsNullOrWhiteSpace(Model.Notes)) { <dt>Notes</dt><dd>@Model.Notes</dd> }
+    </dl>
+    @if (Model.Status == BrokerDesk.Domain.PaymentStatus.Recorded)
+    {
+        <form asp-action="Void" asp-route-id="@Model.Id" method="post" data-confirm="Void this receipt? A reversing ledger entry will be created and the record retained." style="margin-top:16px;">
+            @Html.AntiForgeryToken()
+            <div class="field" style="max-width:420px;"><label for="reason">Void reason (required, kept in the audit trail)</label><input id="reason" name="reason" required /></div>
+            <button class="btn btn-danger btn-sm" type="submit" style="margin-top:8px;">Void receipt with reversal</button>
+        </form>
+    }
+</div>

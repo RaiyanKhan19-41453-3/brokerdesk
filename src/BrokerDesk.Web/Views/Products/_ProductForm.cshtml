@@ -1,0 +1,25 @@
+@model BrokerDesk.Web.Models.ProductFormViewModel
+<div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+<div class="form-grid">
+    <div class="field"><label asp-for="CarrierId">Carrier</label><select asp-for="CarrierId" asp-items="@(new SelectList(Model.Carriers, "Id", "Name"))"><option value="">Select carrier…</option></select><span asp-validation-for="CarrierId" class="field-validation-error"></span></div>
+    <div class="field"><label asp-for="BusinessLine"></label><select asp-for="BusinessLine" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.BusinessLine>()"></select></div>
+    <div class="field span-2"><label asp-for="Name"></label><input asp-for="Name" /><span asp-validation-for="Name" class="field-validation-error"></span></div>
+    <div class="field span-2"><label asp-for="Description"></label><textarea asp-for="Description"></textarea></div>
+    <div class="field span-2"><label asp-for="CoverageSummary">Coverage summary</label><textarea asp-for="CoverageSummary"></textarea></div>
+    <div class="field span-2"><label asp-for="Exclusions"></label><textarea asp-for="Exclusions"></textarea></div>
+    <div class="field span-2"><label asp-for="EligibilityNotes"></label><textarea asp-for="EligibilityNotes"></textarea></div>
+    <div class="field"><label asp-for="DefaultSumInsured"></label><input asp-for="DefaultSumInsured" type="number" step="0.01" /><span asp-validation-for="DefaultSumInsured" class="field-validation-error"></span></div>
+    <div class="field"><label asp-for="MinSumInsured"></label><input asp-for="MinSumInsured" type="number" step="0.01" /></div>
+    <div class="field"><label asp-for="MaxSumInsured"></label><input asp-for="MaxSumInsured" type="number" step="0.01" /></div>
+    <div class="field"><label asp-for="DeductiblePercent">Deductible (% of sum insured)</label><input asp-for="DeductiblePercent" type="number" step="0.01" /><span asp-validation-for="DeductiblePercent" class="field-validation-error"></span></div>
+    <fieldset class="span-2" style="border:1px solid var(--line);border-radius:10px;padding:14px;">
+        <legend class="small" style="font-weight:700;">Illustrative demo rating (clearly fictional — not a filed carrier rate)</legend>
+        <div class="form-grid">
+            <div class="field"><label asp-for="BasePremiumFlat">Base premium (flat)</label><input asp-for="BasePremiumFlat" type="number" step="0.01" /></div>
+            <div class="field"><label asp-for="RatePerThousandOfSumInsured">Rate per 1,000 of sum insured</label><input asp-for="RatePerThousandOfSumInsured" type="number" step="0.01" /></div>
+            <div class="field"><label asp-for="PolicyFee"></label><input asp-for="PolicyFee" type="number" step="0.01" /></div>
+            <div class="field"><label asp-for="DefaultCommissionPercent"></label><input asp-for="DefaultCommissionPercent" type="number" step="0.01" /><span asp-validation-for="DefaultCommissionPercent" class="field-validation-error"></span></div>
+        </div>
+    </fieldset>
+    <div class="field"><label class="checkbox-field"><input asp-for="IsActive" /> Active</label></div>
+</div>

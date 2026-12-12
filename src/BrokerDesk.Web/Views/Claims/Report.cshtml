@@ -1,0 +1,14 @@
+@model BrokerDesk.Web.Models.ClaimReportViewModel
+<div class="page-head"><div><h1>Report a claim (FNOL)</h1><p class="lead">First notification of loss. Record facts only — liability and settlement are decided by the insurer.</p></div></div>
+<div class="card"><form asp-action="Report" method="post">
+    @Html.AntiForgeryToken()
+    <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+    <div class="form-grid">
+        <div class="field"><label asp-for="PolicyId">Policy</label><select asp-for="PolicyId" asp-items="@(new SelectList(Model.Policies, "Id", "Number"))" required><option value="">Select policy…</option></select><span asp-validation-for="PolicyId" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="IncidentDate"></label><input asp-for="IncidentDate" type="date" /></div>
+        <div class="field"><label asp-for="EstimatedAmount">Estimated amount</label><input asp-for="EstimatedAmount" type="number" step="0.01" required /><span asp-validation-for="EstimatedAmount" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="CurrencyCode"></label><input asp-for="CurrencyCode" maxlength="3" required /></div>
+        <div class="field span-2"><label asp-for="Description">Incident description</label><textarea asp-for="Description" required placeholder="What happened, where, when, any third parties or police involvement…"></textarea><span asp-validation-for="Description" class="field-validation-error"></span></div>
+    </div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Record FNOL</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p>
+</form></div>

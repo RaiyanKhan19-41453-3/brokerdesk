@@ -1,0 +1,23 @@
+@model BrokerDesk.Domain.Claim
+@{ var docs = (List<BrokerDesk.Domain.StoredDocument>)ViewData["Documents"]!; }
+<div class="page-head"><div><h1>Claim @Model.Number</h1><p class="lead"><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · Policy @Model.Policy?.Number</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Claims">All my claims</a><a class="btn" asp-action="UploadClaimDocument" asp-route-claimId="@Model.Id">Upload document</a></div></div>
+<div class="grid grid-2">
+    <section class="card"><h2>About this claim</h2><dl class="kv">
+        <dt>Incident</dt><dd>@Fmt.Date(Model.IncidentDateUtc)</dd>
+        <dt>Reported</dt><dd>@Fmt.Date(Model.ReportedDateUtc)</dd>
+        <dt>What happened</dt><dd>@Model.Description</dd>
+        <dt>Estimated loss</dt><dd>@Fmt.Money(Model.EstimatedAmount, Model.CurrencyCode)</dd>
+        <dt>Insurer approved</dt><dd>@(Model.ApprovedAmount.HasValue ? Fmt.Money(Model.ApprovedAmount.Value, Model.CurrencyCode) : "Insurer has not decided yet")</dd>
+        <dt>Paid</dt><dd>@Fmt.Money(Model.PaidAmount, Model.CurrencyCode)</dd>
+        <dt>Insurer reference</dt><dd>@(Model.InsurerReference ?? "—")</dd></dl>
+        <p class="muted small">Approval and payment amounts are the insurer's decisions, updated here by your agency.</p>
+    </section>
+    <section class="card"><h2>Progress</h2>
+        @if (Model.History.Count == 0) { <p class="muted">No updates yet.</p> }
+        else { <ul class="timeline">@foreach (var h in Model.History.OrderBy(x => x.CreatedAtUtc)) { <li><div><strong>@h.Status</strong> — @(h.Note ?? "")</div><div class="t-when">@Fmt.DateTimeLocal(h.CreatedAtUtc)</div></li> }</ul> }
+        <h3 style="margin-top:16px;">Your documents</h3>
+        @if (docs.Count == 0) { <p class="muted small">No documents yet. <a asp-action="UploadClaimDocument" asp-route-claimId="@Model.Id">Upload photos/receipts</a> to support your claim.</p> }
+        else { foreach (var d in docs) { <div><a asp-controller="Documents" asp-action="Download" asp-route-id="@d.Id">@d.FileName</a> <span class="muted small">(@Fmt.Date(d.CreatedAtUtc))</span></div> } }
+    </section>
+</div>

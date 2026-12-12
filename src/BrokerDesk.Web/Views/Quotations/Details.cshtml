@@ -1,0 +1,114 @@
+@model BrokerDesk.Domain.Quotation
+@{
+    var calc = (BrokerDesk.Web.Models.CalcOptionViewModel)ViewData["CalcModel"]!;
+    var manual = (BrokerDesk.Web.Models.ManualOptionViewModel)ViewData["ManualModel"]!;
+    var canEdit = Model.Status is BrokerDesk.Domain.QuotationStatus.Draft or BrokerDesk.Domain.QuotationStatus.QuotesReceived or BrokerDesk.Domain.QuotationStatus.Presented;
+    var canAccept = Model.Status is BrokerDesk.Domain.QuotationStatus.Presented or BrokerDesk.Domain.QuotationStatus.QuotesReceived;
+}
+<div class="page-head">
+    <div><h1>Quotation @Model.Number</h1>
+    <p class="lead"><span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span> · @Model.Customer?.DisplayName · @Model.BusinessLine · expires @Fmt.Date(Model.ExpiresAtUtc)</p></div>
+    <div class="actions no-print">
+        <a class="btn btn-primary" asp-action="Compare" asp-route-id="@Model.Id">Compare offers</a>
+        <a class="btn btn-outline" asp-action="Print" asp-route-id="@Model.Id">Printable summary</a>
+        <a class="btn btn-outline" asp-controller="Customers" asp-action="Details" asp-route-id="@Model.CustomerId">Customer profile</a>
+    </div>
+</div>
+
+<div class="grid grid-2">
+    <section class="card" aria-label="Quotation summary">
+        <h2>Risk &amp; request</h2>
+        <dl class="kv">
+            <dt>Customer</dt><dd>@Model.Customer?.DisplayName (@Model.Customer?.Email)</dd>
+            <dt>Product</dt><dd>@(Model.Product?.Name ?? "To be selected per offer")</dd>
+            <dt>Sum insured</dt><dd>@Fmt.Money(Model.SumInsured, Model.CurrencyCode)</dd>
+            <dt>Desired start</dt><dd>@Fmt.Date(Model.DesiredStartDateUtc)</dd>
+            <dt>Risk information</dt><dd>@(string.IsNullOrWhiteSpace(Model.RiskSummary) ? "—" : Model.RiskSummary)</dd>
+            @if (!string.IsNullOrWhiteSpace(Model.CustomerDecisionNotes)) { <dt>Customer decision</dt><dd>@Model.CustomerDecisionNotes</dd> }
+        </dl>
+        @if (canEdit && Model.Options.Count > 0 && Model.Status == BrokerDesk.Domain.QuotationStatus.QuotesReceived)
+        {
+            <form asp-action="Present" asp-route-id="@Model.Id" method="post" style="margin-top:12px;">@Html.AntiForgeryToken()<button class="btn btn-sm" type="submit">Mark as presented to customer</button></form>
+        }
+        @if (canEdit)
+        {
+            <form asp-action="Reject" asp-route-id="@Model.Id" method="post" data-confirm="Mark this quotation as rejected by the customer?" style="margin-top:10px;">
+                @Html.AntiForgeryToken()
+                <div class="field" style="max-width:340px;"><label for="rejectNotes">Rejection notes (optional)</label><input id="rejectNotes" name="notes" /></div>
+                <button class="btn btn-outline btn-sm" type="submit" style="margin-top:8px;">Record customer rejection</button>
+            </form>
+        }
+        @if (Model.Status == BrokerDesk.Domain.QuotationStatus.Accepted)
+        {
+            <form asp-action="CreateProposal" asp-route-id="@Model.Id" method="post" style="margin-top:14px;">
+                @Html.AntiForgeryToken()
+                <div class="field"><label for="checklist">Required-document checklist</label><textarea id="checklist" name="checklist" placeholder="ID copy; application form; licence…"></textarea></div>
+                <button class="btn btn-sm" type="submit" style="margin-top:8px;">Create proposal for carrier underwriting</button>
+                <div class="hint">Customer acceptance does not create cover. The carrier must approve the proposal.</div>
+            </form>
+        }
+    </section>
+
+    <section class="card no-print" aria-label="Add offers">
+        <h2>Add carrier offers</h2>
+        @if (!canEdit) { <p class="muted">Offers can no longer be added in status @Model.Status.</p> }
+        else
+        {
+            <h3>Calculate an illustrative (demo) offer</h3>
+            <form asp-action="AddCalculatedOption" asp-route-id="@Model.Id" method="post">
+                @Html.AntiForgeryToken()
+                <div class="form-grid">
+                    <div class="field"><label>Carrier</label><select name="CarrierId" asp-items="@(new SelectList(calc.Carriers, "Id", "Name"))" required><option value="">Select…</option></select></div>
+                    <div class="field"><label>Product for rating</label><select name="ProductId" asp-items="@(new SelectList(calc.Products, "Id", "Name"))"><option value="">Use quotation product</option></select></div>
+                    <div class="field"><label>Sum insured</label><input name="SumInsured" type="number" step="0.01" value="@Model.SumInsured" required /></div>
+                    <div class="field"><label>Add-on premium</label><input name="AddOnPremium" type="number" step="0.01" value="0" /></div>
+                    <div class="field"><label>Currency</label><input name="CurrencyCode" value="@Model.CurrencyCode" maxlength="3" required /></div>
+                </div>
+                <p class="hint">Uses the product's demo rating. The breakdown is stored and labelled illustrative — never an insurer-approved price.</p>
+                <button class="btn btn-outline btn-sm" type="submit">Calculate demo premium</button>
+            </form>
+            <h3 style="margin-top:20px;">Record a manually received carrier quote</h3>
+            <form asp-action="AddManualOption" asp-route-id="@Model.Id" method="post">
+                @Html.AntiForgeryToken()
+                <div class="form-grid">
+                    <div class="field"><label>Carrier</label><select name="CarrierId" asp-items="@(new SelectList(manual.Carriers, "Id", "Name"))" required><option value="">Select…</option></select></div>
+                    <div class="field"><label>Carrier quote reference</label><input name="CarrierQuoteReference" /></div>
+                    <div class="field"><label>Base premium</label><input name="BasePremium" type="number" step="0.01" required /></div>
+                    <div class="field"><label>Add-on premium</label><input name="AddOnPremium" type="number" step="0.01" value="0" /></div>
+                    <div class="field"><label>Policy fee</label><input name="PolicyFee" type="number" step="0.01" value="0" /></div>
+                    <div class="field"><label>Tax rate %</label><input name="TaxRatePercent" type="number" step="0.01" value="0" /></div>
+                    <div class="field"><label>Deductible amount</label><input name="DeductibleAmount" type="number" step="0.01" value="0" /></div>
+                    <div class="field"><label>Coverage limit</label><input name="CoverageLimit" type="number" step="0.01" value="@Model.SumInsured" required /></div>
+                    <div class="field"><label>Valid until</label><input name="ValidUntil" type="date" value="@DateTime.UtcNow.AddDays(14).ToString("yyyy-MM-dd")" required /></div>
+                    <div class="field span-2"><label>Coverage notes</label><textarea name="CoverageNotes"></textarea></div>
+                    <div class="field span-2"><label>Exclusions notes</label><textarea name="ExclusionsNotes"></textarea></div>
+                </div>
+                <p class="hint">Tax and total are recomputed from the components — you never enter a total directly.</p>
+                <button class="btn btn-outline btn-sm" type="submit">Record carrier offer</button>
+            </form>
+        }
+    </section>
+</div>
+
+<h2>Carrier offers (@Model.Options.Count)</h2>
+@if (Model.Options.Count == 0) { <div class="card empty-state"><div class="es-title">No offers yet</div><p>Calculate an illustrative offer or record a carrier's quote, then use Compare to present options side by side.</p></div> }
+else {
+<div class="table-wrap"><table aria-label="Quotation offers"><thead><tr><th>Carrier</th><th>Breakdown</th><th>Total</th><th>Limit / deductible</th><th>Valid</th><th class="no-print">Action</th></tr></thead><tbody>
+@foreach (var o in Model.Options.OrderBy(x => x.TotalPremium))
+{
+    <tr>
+        <td><strong>@o.Carrier?.Name</strong>@if (o.IsSelected) { <span class="badge badge-ok" style="margin-left:6px;">Selected</span> }<div class="muted small">@(o.CarrierQuoteReference ?? "Illustrative demo calculation")</div></td>
+        <td class="small">Base @Fmt.Money(o.BasePremium, o.CurrencyCode)<br />Add-ons @Fmt.Money(o.AddOnPremium, o.CurrencyCode) · Fee @Fmt.Money(o.PolicyFee, o.CurrencyCode)<br />Tax @Fmt.Money(o.TaxAmount, o.CurrencyCode) · Commissionable @Fmt.Money(o.CommissionablePremium, o.CurrencyCode)</td>
+        <td><strong>@Fmt.Money(o.TotalPremium, o.CurrencyCode)</strong></td>
+        <td class="small">Limit @Fmt.Money(o.CoverageLimit, o.CurrencyCode)<br />Deductible @Fmt.Money(o.DeductibleAmount, o.CurrencyCode)</td>
+        <td>@Fmt.Date(o.ValidUntilUtc)</td>
+        <td class="no-print">
+            @if (canAccept)
+            {
+                <form asp-action="Accept" asp-route-id="@Model.Id" method="post" class="inline-form">@Html.AntiForgeryToken()<input type="hidden" name="optionId" value="@o.Id" /><button class="btn btn-sm" type="submit">Customer accepts</button></form>
+            }
+        </td>
+    </tr>
+}
+</tbody></table></div>
+}

@@ -1,0 +1,12 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.Policy>
+<div class="page-head"><div><h1>Policies</h1><p class="lead">Issued cover and its servicing: endorsements, renewals and cancellations — always with history, never by overwriting the past.</p></div></div>
+<form class="filterbar" method="get" role="search">
+    <div class="field grow"><label for="search">Search policy number / customer email</label><input id="search" name="search" value="@Context.Request.Query["search"]" /></div>
+    <div class="field"><label for="status">Status</label><select id="status" name="status" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.PolicyStatus>()"><option value="">All statuses</option></select></div>
+    <button class="btn btn-outline" type="submit">Filter</button>
+</form>
+@if (Model.Items.Count == 0) { <div class="card empty-state"><div class="es-title">No policies match</div><p>Policies are issued from approved proposals.</p></div> }
+else { <div class="table-wrap"><table aria-label="Policies"><thead><tr><th>Policy</th><th>Customer</th><th>Carrier / product</th><th>Premium</th><th>Term</th><th>Status</th><th></th></tr></thead><tbody>
+@foreach (var p in Model.Items) { <tr><td><a asp-action="Details" asp-route-id="@p.Id"><strong>@p.Number</strong></a><div class="muted small">Carrier no. @p.CarrierPolicyNumber</div></td><td>@p.Customer?.DisplayName<div class="muted small">@p.Customer?.Email</div></td><td>@p.Carrier?.Name<div class="muted small">@p.Product?.Name</div></td><td>@Fmt.Money(p.Premium, p.CurrencyCode)</td><td class="small">@Fmt.Date(p.StartDateUtc) → @Fmt.Date(p.EndDateUtc)</td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td><td class="right"><a class="btn btn-outline btn-sm" asp-action="Details" asp-route-id="@p.Id">Open</a></td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", Model) }

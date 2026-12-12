@@ -1,0 +1,13 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.Quotation>
+<div class="page-head"><div><h1>Quotations</h1><p class="lead">Request cover, collect carrier offers, compare them transparently, then move the accepted offer into the proposal workflow. A quotation is not cover.</p></div>
+<div class="actions"><a class="btn" asp-action="Create">New quotation</a></div></div>
+<form class="filterbar" method="get" role="search">
+    <div class="field grow"><label for="search">Search number or customer</label><input id="search" name="search" value="@Context.Request.Query["search"]" /></div>
+    <div class="field"><label for="status">Status</label><select id="status" name="status" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.QuotationStatus>()"><option value="">All statuses</option></select></div>
+    <button class="btn btn-outline" type="submit">Filter</button>
+</form>
+@if (Model.Items.Count == 0) { <div class="card empty-state"><div class="es-title">No quotations match</div><a class="btn" asp-action="Create">Create a quotation</a></div> }
+else { <div class="table-wrap"><table aria-label="Quotations"><thead><tr><th>Number</th><th>Customer</th><th>Product / line</th><th>Sum insured</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>
+@foreach (var q in Model.Items) { <tr><td><a asp-action="Details" asp-route-id="@q.Id"><strong>@q.Number</strong></a></td><td>@q.Customer?.DisplayName<div class="muted small">@q.Customer?.Email</div></td><td>@(q.Product?.Name ?? q.BusinessLine.ToString())</td><td>@Fmt.Money(q.SumInsured, q.CurrencyCode)</td><td>@Fmt.Date(q.ExpiresAtUtc)</td><td><span class="badge @Fmt.StatusClass(q.Status.ToString())">@q.Status</span></td><td class="right nowrap"><a class="btn btn-outline btn-sm" asp-action="Compare" asp-route-id="@q.Id">Compare</a> <a class="btn btn-outline btn-sm" asp-action="Details" asp-route-id="@q.Id">Open</a></td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", Model) }

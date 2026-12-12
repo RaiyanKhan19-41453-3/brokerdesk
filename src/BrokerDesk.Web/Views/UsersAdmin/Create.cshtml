@@ -1,0 +1,17 @@
+@model BrokerDesk.Web.Models.UserCreateViewModel
+<div class="page-head"><div><h1>Create team member</h1><p class="lead">An invitation email is queued (Mailpit locally). Share the temporary password securely and have the user change it.</p></div></div>
+<div class="card"><form asp-action="Create" method="post">
+    @Html.AntiForgeryToken()
+    <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+    <div class="form-grid">
+        <div class="field"><label asp-for="FullName"></label><input asp-for="FullName" required /></div>
+        <div class="field"><label asp-for="Email"></label><input asp-for="Email" type="email" required /><span asp-validation-for="Email" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="Role"></label><select asp-for="Role" asp-items="@(new SelectList(Model.Roles))"></select></div>
+        <div class="field"><label asp-for="Password">Temporary password</label><input asp-for="Password" type="password" required /><span asp-validation-for="Password" class="field-validation-error"></span></div>
+        @if (User.IsInRole("PlatformAdministrator"))
+        {
+            <div class="field"><label asp-for="TenantId">Agency</label><select asp-for="TenantId" asp-items="@(new SelectList(Model.Tenants, "Id", "Name"))"><option value="">Select agency…</option></select></div>
+        }
+    </div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Create user</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p>
+</form></div>

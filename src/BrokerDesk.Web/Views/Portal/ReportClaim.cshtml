@@ -1,0 +1,14 @@
+@model BrokerDesk.Web.Models.ClaimReportViewModel
+<div class="page-head"><div><h1>Report a claim</h1><p class="lead">Tell us what happened (first notification of loss). Your agency will submit it to the insurer, who decides the outcome.</p></div></div>
+<div class="card"><form asp-action="ReportClaim" method="post">
+    @Html.AntiForgeryToken()
+    <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+    <div class="form-grid">
+        <div class="field"><label asp-for="PolicyId">Your policy</label><select asp-for="PolicyId" asp-items="@(new SelectList(Model.Policies, "Id", "Number"))" required><option value="">Select policy…</option></select><span asp-validation-for="PolicyId" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="IncidentDate">When did it happen?</label><input asp-for="IncidentDate" type="date" /></div>
+        <div class="field"><label asp-for="EstimatedAmount">Estimated loss amount</label><input asp-for="EstimatedAmount" type="number" step="0.01" required /></div>
+        <div class="field"><label asp-for="CurrencyCode"></label><input asp-for="CurrencyCode" maxlength="3" required /></div>
+        <div class="field span-2"><label asp-for="Description">What happened?</label><textarea asp-for="Description" required placeholder="Describe the incident: date, place, what was damaged, anyone else involved…"></textarea><span asp-validation-for="Description" class="field-validation-error"></span></div>
+    </div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Submit claim report</button><a class="btn btn-outline" asp-action="Claims">Cancel</a></p>
+</form></div>

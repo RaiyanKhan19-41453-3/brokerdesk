@@ -1,0 +1,14 @@
+@model BrokerDesk.Infrastructure.ApplicationUser
+<div class="page-head"><div><h1>My profile</h1><p class="lead">Your name, contact email and account status.</p></div></div>
+<div class="card" style="max-width:640px;">
+    <form asp-action="Profile" method="post">
+        <div class="form-grid">
+            <div class="field"><label for="fullName">Full name</label><input id="fullName" name="fullName" value="@Model.FullName" /></div>
+            <div class="field"><label>Email (sign-in)</label><input value="@Model.Email" readonly /></div>
+            <div class="field"><label for="phone">Phone</label><input id="phone" name="phone" value="@Model.PhoneNumber" /></div>
+            <div class="field"><label>Status</label><input value="@(Model.IsActive ? "Active" : "Deactivated")" readonly /></div>
+        </div>
+        <p style="margin-top:16px;"><button class="btn" type="submit">Save profile</button></p>
+    </form>
+    <p class="muted small">To change your password, sign out and use “Forgot password”, or ask an administrator to send you a reset link.</p>
+</div>

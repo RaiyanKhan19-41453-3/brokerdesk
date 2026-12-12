@@ -1,0 +1,24 @@
+@model BrokerDesk.Domain.InsuranceCarrier
+@{
+    var products = (List<BrokerDesk.Domain.InsuranceProduct>)ViewData["Products"]!;
+    var agreements = (List<BrokerDesk.Domain.CommissionAgreement>)ViewData["Agreements"]!;
+}
+<div class="page-head"><div><h1>@Model.Name @if (Model.IsDemoData) { <span class="badge badge-info">Demo carrier</span> }</h1><p class="lead">Code @Model.Code · <span class="badge @Fmt.StatusClass(Model.Status.ToString())">@Model.Status</span></p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Edit" asp-route-id="@Model.Id">Edit</a><a class="btn" asp-controller="Commissions" asp-action="Statement" asp-route-carrierId="@Model.Id">Commission statement</a></div></div>
+<div class="grid grid-2">
+    <section class="card"><h2>Contact</h2><dl class="kv">
+        <dt>Email</dt><dd>@(Model.Email ?? "—")</dd><dt>Phone</dt><dd>@(Model.Phone ?? "—")</dd>
+        <dt>Website</dt><dd>@(Model.Website ?? "—")</dd><dt>Lines</dt><dd>@(Model.SupportedBusinessLines ?? "—")</dd>
+        <dt>Address</dt><dd>@(Model.Address ?? "—")</dd></dl>
+        @if (!string.IsNullOrWhiteSpace(Model.Notes)) { <p class="muted">@Model.Notes</p> }
+    </section>
+    <section class="card"><h2>Commission agreements</h2>
+        @if (agreements.Count == 0) { <p class="muted">No agreements configured. <a asp-controller="Commissions" asp-action="Agreements">Add one</a>.</p> }
+        else { foreach (var a in agreements) { <div>@(a.Type == BrokerDesk.Domain.CommissionType.Percentage ? $"{a.Percent}% of commissionable premium" : $"Fixed {Fmt.Money(a.FixedAmount, a.CurrencyCode)}") <span class="muted small">· from @Fmt.Date(a.EffectiveFromUtc)@(a.ProductId.HasValue ? " · product-specific" : " · carrier-wide")</span></div> } }
+    </section>
+</div>
+<h2>Products from this carrier</h2>
+@if (products.Count == 0) { <div class="card empty-state"><div class="es-title">No products</div><a class="btn btn-outline btn-sm" asp-controller="Products" asp-action="Create">Add product</a></div> }
+else { <div class="table-wrap"><table><thead><tr><th>Product</th><th>Line</th><th>Default sum insured</th><th>Status</th></tr></thead><tbody>
+@foreach (var p in products) { <tr><td><a asp-controller="Products" asp-action="Details" asp-route-id="@p.Id">@p.Name</a></td><td>@p.BusinessLine</td><td>@Fmt.Money(p.DefaultSumInsured, "BDT")</td><td><span class="badge @(p.IsActive ? "badge-ok" : "badge-bad")">@(p.IsActive ? "Active" : "Inactive")</span></td></tr> }
+</tbody></table></div> }

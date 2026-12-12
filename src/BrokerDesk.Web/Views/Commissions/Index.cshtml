@@ -1,0 +1,55 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.CommissionEntry>
+@{
+    var summary = (Dictionary<string, BrokerDesk.Application.CommissionService.CommissionSummary>)ViewData["Summary"]!;
+    var carriers = (List<BrokerDesk.Domain.InsuranceCarrier>)ViewData["Carriers"]!;
+    var payments = (List<BrokerDesk.Domain.CommissionPayment>)ViewData["Payments"]!;
+}
+<div class="page-head"><div><h1>Commissions</h1><p class="lead">Your agency's revenue from carriers. Commission is recognised when premium is received (pro-rated for part-payments) and settled when the carrier pays.</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Agreements">Commission agreements</a></div></div>
+<div class="help-box"><strong>Earned vs paid:</strong> <em>Recognised</em> means premium has been received so commission is expected. A carrier payment below allocates FIFO to recognised entries and marks them <em>Paid</em>. Amounts are shown per currency and never converted silently. <a asp-controller="Learning" asp-action="Topic" asp-route-slug="money-and-commissions">Learn more</a></div>
+
+<div class="grid grid-3" style="margin-bottom:16px;">
+    @foreach (var kv in summary)
+    {
+        <div class="kpi"><div class="kpi-label">@kv.Key commission</div>
+            <div class="small" style="margin-top:6px;">Recognised: <strong>@Fmt.Money(kv.Value.Recognized, kv.Key)</strong></div>
+            <div class="small">Paid: <strong>@Fmt.Money(kv.Value.Paid, kv.Key)</strong></div>
+            <div class="small muted">Pending: @Fmt.Money(kv.Value.Pending, kv.Key) · Payable: @Fmt.Money(kv.Value.Payable, kv.Key)</div>
+        </div>
+    }
+    @if (summary.Count == 0) { <div class="kpi"><div class="kpi-label">Commission</div><p class="muted" style="margin:6px 0 0;">No commission recognised yet — record a premium receipt against a policy.</p></div> }
+</div>
+
+<div class="grid grid-2">
+    <section class="card" aria-label="Record carrier payment">
+        <h2>Record carrier commission payment</h2>
+        <form asp-action="RecordCarrierPayment" method="post">
+            @Html.AntiForgeryToken()
+            <div class="form-grid">
+                <div class="field"><label>Carrier</label><select name="carrierId" asp-items="@(new SelectList(carriers, "Id", "Name"))" required><option value="">Select…</option></select></div>
+                <div class="field"><label>Amount</label><input name="amount" type="number" step="0.01" required /></div>
+                <div class="field"><label>Currency</label><input name="currencyCode" value="BDT" maxlength="3" required /></div>
+                <div class="field"><label>Payment date</label><input name="paymentDate" type="date" value="@DateTime.UtcNow.ToString("yyyy-MM-dd")" required /></div>
+                <div class="field"><label>Reference</label><input name="reference" /></div>
+                <div class="field"><label>Notes</label><input name="notes" /></div>
+            </div>
+            <p class="hint">Allocates FIFO to recognised entries for that carrier+currency; fully covered entries become Paid.</p>
+            <button class="btn btn-sm" type="submit">Record &amp; allocate</button>
+        </form>
+    </section>
+    <section class="card" aria-label="Recent carrier payments">
+        <h2>Recent carrier payments</h2>
+        @if (payments.Count == 0) { <p class="muted">None recorded.</p> }
+        else { foreach (var p in payments) { <div>@Fmt.Money(p.Amount, p.CurrencyCode) <span class="muted small">from carrier · @Fmt.Date(p.PaymentDateUtc) · @p.Reference</span></div> } }
+    </section>
+</div>
+
+<form class="filterbar" method="get"><div class="field"><label for="status">Status</label><select id="status" name="status" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.CommissionStatus>()"><option value="">All</option></select></div>
+<div class="field"><label for="carrierId">Carrier</label><select id="carrierId" name="carrierId" asp-items="@(new SelectList(carriers, "Id", "Name"))"><option value="">All carriers</option></select></div>
+<button class="btn btn-outline" type="submit">Filter</button></form>
+
+@if (Model.Items.Count == 0) { <div class="card empty-state"><div class="es-title">No commission entries</div></div> }
+else { <div class="table-wrap"><table aria-label="Commission entries"><thead><tr><th>Policy</th><th>Carrier</th><th>Basis</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>
+@foreach (var e in Model.Items) { <tr><td>@e.Policy?.Number<div class="muted small">@Fmt.Date(e.CreatedAtUtc)</div></td><td>@e.Carrier?.Name</td><td class="small">@(e.Type == BrokerDesk.Domain.CommissionType.Percentage ? $"{e.RatePercent}% of {Fmt.Money(e.CommissionablePremium, e.CurrencyCode)}" : $"Fixed {Fmt.Money(e.FixedAmount, e.CurrencyCode)}")</td><td>@Fmt.Money(e.Amount, e.CurrencyCode)</td><td><span class="badge @Fmt.StatusClass(e.Status.ToString())">@e.Status</span></td><td class="right"><a class="btn btn-outline btn-sm" asp-action="Statement" asp-route-carrierId="@e.CarrierId">Statement</a></td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", Model) }

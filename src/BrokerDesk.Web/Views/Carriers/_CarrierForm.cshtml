@@ -1,0 +1,13 @@
+@model BrokerDesk.Web.Models.CarrierFormViewModel
+<div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+<div class="form-grid">
+    <div class="field span-2"><label asp-for="Name"></label><input asp-for="Name" /><span asp-validation-for="Name" class="field-validation-error"></span></div>
+    <div class="field"><label asp-for="Code"></label><input asp-for="Code" /><span asp-validation-for="Code" class="field-validation-error"></span><div class="hint">Short agency-internal code, e.g. PADMA.</div></div>
+    <div class="field"><label asp-for="Status"></label><select asp-for="Status" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.CarrierStatus>()"></select></div>
+    <div class="field"><label asp-for="Email"></label><input asp-for="Email" /></div>
+    <div class="field"><label asp-for="Phone"></label><input asp-for="Phone" /></div>
+    <div class="field"><label asp-for="Website"></label><input asp-for="Website" /></div>
+    <div class="field"><label asp-for="SupportedBusinessLines">Supported lines</label><input asp-for="SupportedBusinessLines" placeholder="Motor, Property, SME" /></div>
+    <div class="field span-2"><label asp-for="Address"></label><input asp-for="Address" /></div>
+    <div class="field span-2"><label asp-for="Notes"></label><textarea asp-for="Notes"></textarea></div>
+</div>

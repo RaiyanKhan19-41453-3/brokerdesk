@@ -1,0 +1,7 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.FinancialLedgerEntry>
+<div class="page-head"><div><h1>Financial ledger</h1><p class="lead">Append-only ledger: premium receipts, reversals, commission earned and paid. Signed amounts per currency — never silently aggregated across currencies.</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Index">Back to receipts</a></div></div>
+<div class="table-wrap"><table aria-label="Ledger"><thead><tr><th>When</th><th>Type</th><th>Description</th><th>Reference</th><th class="num">Amount</th></tr></thead><tbody>
+@foreach (var l in Model.Items) { <tr><td class="nowrap">@Fmt.Date(l.CreatedAtUtc)</td><td>@l.Type</td><td>@l.Description</td><td class="muted small">@l.ReferenceType</td><td class="num">@Fmt.Money(l.Amount, l.CurrencyCode)</td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", Model)

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@(ViewData["Title"] ?? "BrokerDesk")</title>
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+</head>
+<body class="auth-body">
+    <main class="auth-wrap">
+        <div class="auth-card">
+            <div class="brand brand-auth">
+                <div class="brand-mark" aria-hidden="true">BD</div>
+                <div><div class="brand-name dark">BrokerDesk</div><div class="brand-sub">Insurance agency management</div></div>
+            </div>
+            @RenderBody()
+        </div>
+        <p class="auth-note">Development demo — accounts and data are fictional. See README for demo logins.</p>
+    </main>
+</body>
+</html>

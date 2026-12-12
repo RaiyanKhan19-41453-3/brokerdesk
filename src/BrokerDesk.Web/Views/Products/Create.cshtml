@@ -1,0 +1,3 @@
+@model BrokerDesk.Web.Models.ProductFormViewModel
+<div class="page-head"><div><h1>New product</h1></div></div>
+<div class="card"><form asp-action="Create" method="post">@Html.AntiForgeryToken()@await Html.PartialAsync("_ProductForm", Model)<p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Save product</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p></form></div>

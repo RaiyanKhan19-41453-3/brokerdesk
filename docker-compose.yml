@@ -1,0 +1,70 @@
+name: brokerdesk-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-brokerdesk_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-brokerdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-brokerdesk_dev_password}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+    networks: [backend]
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    working_dir: /work
+    volumes:
+      - ./:/work
+      - documents:/data/documents
+      - dataprotection:/data/dataprotection
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Development}
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-brokerdesk_dev};Username=${POSTGRES_USER:-brokerdesk};Password=${POSTGRES_PASSWORD:-brokerdesk_dev_password};Maximum Pool Size=100"
+      Smtp__Host: mailpit
+      Smtp__Port: 1025
+      Smtp__FromAddress: no-reply@brokerdesk.local
+      DocumentStorage__RootPath: /data/documents
+      DataProtection__KeysPath: /data/dataprotection
+      Seed__DemoData: "${SEED_DEMO_DATA:-true}"
+      Seed__DemoPasswords__PlatformAdmin: "${SEED_PASSWORD_PLATFORM_ADMIN:-Admin123!}"
+      Seed__DemoPasswords__Owner: "${SEED_PASSWORD_OWNER:-Owner123!}"
+      Seed__DemoPasswords__Agent: "${SEED_PASSWORD_AGENT:-Agent123!}"
+      Seed__DemoPasswords__Finance: "${SEED_PASSWORD_FINANCE:-Finance123!}"
+      Seed__DemoPasswords__Claims: "${SEED_PASSWORD_CLAIMS:-Claims123!}"
+      Seed__DemoPasswords__Operations: "${SEED_PASSWORD_OPERATIONS:-Ops123!!}"
+      Seed__DemoPasswords__Customer: "${SEED_PASSWORD_CUSTOMER:-Customer123!}"
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    networks: [backend]
+
+volumes:
+  pgdata:
+  documents:
+  dataprotection:
+
+networks:
+  backend:
+    driver: bridge

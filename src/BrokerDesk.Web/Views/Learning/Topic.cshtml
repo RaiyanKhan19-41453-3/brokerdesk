@@ -1,0 +1,7 @@
+@model BrokerDesk.Web.LearningTopic
+<div class="page-head"><div><h1>@Model.Title</h1><p class="lead">@Model.Teaser</p></div><div class="actions"><a class="btn btn-outline" asp-action="Index">All topics</a></div></div>
+<div class="help-box"><strong>In BrokerDesk:</strong> @Model.ContextualHelp</div>
+@foreach (var s in Model.Sections)
+{
+    <section class="card"><h2 style="margin-top:0;">@s.Heading</h2><p>@s.Body</p></section>
+}

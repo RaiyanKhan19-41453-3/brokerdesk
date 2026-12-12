@@ -1,0 +1,17 @@
+@model BrokerDesk.Web.Models.PaymentFormViewModel
+<div class="page-head"><div><h1>Record premium receipt</h1><p class="lead">Recording a receipt recognises the related commission (pro-rated, idempotent). The receipt is immutable except by voiding with a reason.</p></div></div>
+<div class="card"><form asp-action="Create" method="post">
+    @Html.AntiForgeryToken()
+    <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+    <div class="form-grid">
+        <div class="field"><label asp-for="CustomerId">Customer</label><select asp-for="CustomerId" asp-items="@(new SelectList(Model.Customers, "Id", "DisplayName"))" required><option value="">Select customer…</option></select><span asp-validation-for="CustomerId" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="PolicyId">Policy (optional)</label><select asp-for="PolicyId" asp-items="@(new SelectList(Model.Policies, "Id", "Number"))"><option value="">No specific policy</option></select><div class="hint">If linked, currency must match the policy.</div></div>
+        <div class="field"><label asp-for="Amount"></label><input asp-for="Amount" type="number" step="0.01" required /><span asp-validation-for="Amount" class="field-validation-error"></span></div>
+        <div class="field"><label asp-for="CurrencyCode"></label><input asp-for="CurrencyCode" maxlength="3" required /></div>
+        <div class="field"><label asp-for="Method"></label><select asp-for="Method" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.PaymentMethod>()"></select></div>
+        <div class="field"><label asp-for="PaymentDate"></label><input asp-for="PaymentDate" type="date" /></div>
+        <div class="field"><label asp-for="Reference">Payment reference</label><input asp-for="Reference" placeholder="Bank transaction / cheque no." /></div>
+        <div class="field"><label asp-for="Notes"></label><input asp-for="Notes" /></div>
+    </div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Record receipt</button><a class="btn btn-outline" asp-action="Index">Cancel</a></p>
+</form></div>

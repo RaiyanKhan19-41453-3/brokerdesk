@@ -1,0 +1,20 @@
+@{
+    var customer = (BrokerDesk.Domain.Customer?)ViewData["Customer"];
+    var policies = (List<BrokerDesk.Domain.Policy>)ViewData["Policies"]!;
+    var outstanding = (Dictionary<string, decimal>)ViewData["Outstanding"]!;
+}
+<div class="page-head"><div><h1>Welcome@(customer != null ? $", {customer.FirstName}" : "")</h1><p class="lead">Your insurance with your agency — policies, payments and claims in one place. You only ever see your own records.</p></div>
+<div class="actions"><a class="btn" asp-action="ReportClaim">Report a claim</a></div></div>
+<div class="grid grid-3">
+    <div class="kpi"><div class="kpi-label">My policies</div><div class="kpi-value">@policies.Count</div><div class="kpi-hint">@policies.Count(p => p.Status == BrokerDesk.Domain.PolicyStatus.Active) currently active</div></div>
+    <div class="kpi"><div class="kpi-label">Open claims</div><div class="kpi-value">@ViewData["OpenClaims"]</div><div class="kpi-hint">Tracked by your agency and insurer</div></div>
+    <div class="kpi"><div class="kpi-label">Outstanding premium</div>
+        @if (outstanding.Count == 0) { <div class="kpi-value" style="font-size:19px;">Nothing due</div> } else { foreach (var kv in outstanding) { <div class="kpi-value" style="font-size:19px;">@Fmt.Money(kv.Value, kv.Key)</div> } }
+        <div class="kpi-hint">Contact your agency if you have paid but this has not updated.</div></div>
+</div>
+<h2>My latest policies</h2>
+@if (policies.Count == 0) { <div class="card empty-state"><div class="es-title">No policies yet</div><p>When your agency issues a policy it will appear here.</p></div> }
+else { <div class="table-wrap"><table aria-label="My policies"><thead><tr><th>Policy</th><th>Premium</th><th>Cover until</th><th>Status</th></tr></thead><tbody>
+@foreach (var p in policies.Take(5)) { <tr><td><a asp-action="PolicyDetails" asp-route-id="@p.Id"><strong>@p.Number</strong></a></td><td>@Fmt.Money(p.Premium, p.CurrencyCode)</td><td>@Fmt.Date(p.EndDateUtc)</td><td><span class="badge @Fmt.StatusClass(p.Status.ToString())">@p.Status</span></td></tr> }
+</tbody></table></div>
+<p><a class="btn btn-outline btn-sm" asp-action="Policies">See all my policies</a></p> }

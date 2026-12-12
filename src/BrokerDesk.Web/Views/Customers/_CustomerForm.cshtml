@@ -1,0 +1,20 @@
+@model BrokerDesk.Web.Models.CustomerFormViewModel
+<div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
+<div class="form-grid">
+    <div class="field"><label asp-for="Type"></label><select asp-for="Type" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.CustomerType>()"></select></div>
+    <div class="field"><label asp-for="Status"></label><select asp-for="Status" asp-items="Html.GetEnumSelectList<BrokerDesk.Domain.CustomerStatus>()"></select></div>
+    <div class="field"><label asp-for="FirstName">First name</label><input asp-for="FirstName" /><span asp-validation-for="FirstName" class="field-validation-error"></span></div>
+    <div class="field"><label asp-for="LastName"></label><input asp-for="LastName" /></div>
+    <div class="field"><label asp-for="CompanyName">Company (business customers)</label><input asp-for="CompanyName" /></div>
+    <div class="field"><label asp-for="Email"></label><input asp-for="Email" /><span asp-validation-for="Email" class="field-validation-error"></span></div>
+    <div class="field"><label asp-for="Phone"></label><input asp-for="Phone" /></div>
+    <div class="field"><label asp-for="Mobile"></label><input asp-for="Mobile" /></div>
+    <div class="field"><label asp-for="City"></label><input asp-for="City" /></div>
+    <div class="field"><label asp-for="DateOfBirth"></label><input asp-for="DateOfBirth" type="date" /></div>
+    <div class="field"><label asp-for="Occupation"></label><input asp-for="Occupation" /></div>
+    <div class="field"><label asp-for="NationalId">National ID (demo-safe)</label><input asp-for="NationalId" /></div>
+    <div class="field"><label asp-for="Source">Lead source</label><input asp-for="Source" /></div>
+    <div class="field"><label asp-for="AssignedAgentUserId">Assigned agent</label><select asp-for="AssignedAgentUserId" asp-items="ViewBag.Agents as Microsoft.AspNetCore.Mvc.Rendering.SelectList"><option value="">Unassigned</option></select></div>
+    <div class="field span-2"><label asp-for="Address"></label><input asp-for="Address" /></div>
+    <div class="field span-2"><label asp-for="Notes"></label><textarea asp-for="Notes"></textarea></div>
+</div>

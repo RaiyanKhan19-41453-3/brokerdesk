@@ -1,0 +1,25 @@
+@model BrokerDesk.Domain.Quotation
+@{
+    Layout = "_Layout";
+    var cheapest = Model.Options.OrderBy(o => o.TotalPremium).FirstOrDefault();
+}
+<p class="print-note muted small">BrokerDesk quotation summary — use your browser's Print to save as PDF. Calculated offers are illustrative demo estimates, not insurer-approved prices.</p>
+<div class="page-head no-print"><div><h1>Quotation summary</h1></div><div class="actions"><button class="btn" onclick="window.print()" type="button">Print / save PDF</button><a class="btn btn-outline" asp-action="Details" asp-route-id="@Model.Id">Back</a></div></div>
+<div class="card">
+    <h2 style="margin-top:0;">BrokerDesk quotation @Model.Number</h2>
+    <dl class="kv">
+        <dt>Customer</dt><dd>@Model.Customer?.DisplayName (@Model.Customer?.Email)</dd>
+        <dt>Line / product</dt><dd>@Model.BusinessLine @(Model.Product != null ? $"— {Model.Product.Name}" : "")</dd>
+        <dt>Sum insured</dt><dd>@Fmt.Money(Model.SumInsured, Model.CurrencyCode)</dd>
+        <dt>Risk information</dt><dd>@(Model.RiskSummary ?? "—")</dd>
+        <dt>Status</dt><dd>@Model.Status</dd>
+        <dt>Expires</dt><dd>@Fmt.Date(Model.ExpiresAtUtc)</dd>
+    </dl>
+</div>
+@if (Model.Options.Count == 0) { <p class="muted">No offers recorded yet.</p> }
+else {
+<div class="table-wrap"><table aria-label="Offers summary"><thead><tr><th>Carrier</th><th>Base</th><th>Add-ons</th><th>Fee</th><th>Tax</th><th>Total premium</th><th>Limit</th><th>Deductible</th></tr></thead><tbody>
+@foreach (var o in Model.Options.OrderBy(x => x.TotalPremium)) { <tr><td><strong>@o.Carrier?.Name</strong>@if (o.Id == cheapest?.Id) { <span class="badge badge-info">Lowest total</span> }<div class="muted small">@(o.CarrierQuoteReference ?? "Illustrative demo calculation")</div></td><td>@Fmt.Money(o.BasePremium, o.CurrencyCode)</td><td>@Fmt.Money(o.AddOnPremium, o.CurrencyCode)</td><td>@Fmt.Money(o.PolicyFee, o.CurrencyCode)</td><td>@Fmt.Money(o.TaxAmount, o.CurrencyCode)</td><td><strong>@Fmt.Money(o.TotalPremium, o.CurrencyCode)</strong></td><td>@Fmt.Money(o.CoverageLimit, o.CurrencyCode)</td><td>@Fmt.Money(o.DeductibleAmount, o.CurrencyCode)</td></tr> }
+</tbody></table></div>
+<p class="small muted">Totals = base + add-ons + policy fee + tax. Commissionable premium excludes tax. Cover is only in force after carrier approval and policy issuance.</p>
+}

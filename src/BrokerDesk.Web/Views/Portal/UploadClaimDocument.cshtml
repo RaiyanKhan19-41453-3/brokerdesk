@@ -1,0 +1,10 @@
+@{ var claim = (BrokerDesk.Domain.Claim)ViewData["Claim"]!; }
+<div class="page-head"><div><h1>Upload to claim @claim.Number</h1><p class="lead">Photos, receipts or reports that support your claim. PDF/images up to 10 MB, stored privately.</p></div></div>
+<div class="card" style="max-width:620px;">
+<form asp-action="UploadClaimDocument" method="post" enctype="multipart/form-data">
+    @Html.AntiForgeryToken()
+    <input type="hidden" name="claimId" value="@claim.Id" />
+    <div class="field"><label for="file">Choose file</label><input id="file" name="file" type="file" required /></div>
+    <p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Upload</button><a class="btn btn-outline" asp-action="ClaimDetails" asp-route-id="@claim.Id">Cancel</a></p>
+</form>
+</div>

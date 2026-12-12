@@ -1,0 +1,3 @@
+@model BrokerDesk.Web.Models.ProductFormViewModel
+<div class="page-head"><div><h1>Edit product</h1></div><div class="actions"><a class="btn btn-outline" asp-action="Details" asp-route-id="@Model.Id">Back</a></div></div>
+<div class="card"><form asp-action="Edit" method="post">@Html.AntiForgeryToken()<input asp-for="Id" type="hidden" />@await Html.PartialAsync("_ProductForm", Model)<p style="margin-top:16px;display:flex;gap:8px;"><button class="btn" type="submit">Save changes</button><a class="btn btn-outline" asp-action="Details" asp-route-id="@Model.Id">Cancel</a></p></form></div>

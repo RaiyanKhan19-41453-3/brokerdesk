@@ -1,0 +1,9 @@
+@model List<BrokerDesk.Web.Controllers.ReportsController.ReceivableRow>
+@{ var byCurrency = (Dictionary<string, decimal>)ViewData["ByCurrency"]!; }
+<div class="page-head"><div><h1>Outstanding receivables</h1><p class="lead">Premium (including endorsements) minus recorded receipts, per policy and currency.</p></div><div class="actions"><a class="btn btn-outline" asp-action="Index">All reports</a></div></div>
+<div class="card"><h2 style="margin-top:0;">Totals by currency</h2>
+@if (byCurrency.Count == 0) { <p class="muted">Nothing outstanding.</p> } else { foreach (var kv in byCurrency) { <div>@Fmt.Money(kv.Value, kv.Key)</div> } }</div>
+@if (Model.Count == 0) { <div class="card empty-state"><div class="es-title">All settled</div></div> }
+else { <div class="table-wrap"><table aria-label="Receivables"><thead><tr><th>Policy</th><th>Customer</th><th>Premium</th><th class="num">Outstanding</th><th>Currency</th><th>End date</th></tr></thead><tbody>
+@foreach (var r in Model) { <tr><td>@r.Policy.Number</td><td>@r.Policy.Customer?.DisplayName</td><td>@Fmt.Money(r.Policy.Premium, r.Policy.CurrencyCode)</td><td class="num"><strong>@Fmt.Money(r.Outstanding, r.Policy.CurrencyCode)</strong></td><td>@r.Policy.CurrencyCode</td><td>@Fmt.Date(r.Policy.EndDateUtc)</td></tr> }
+</tbody></table></div> }

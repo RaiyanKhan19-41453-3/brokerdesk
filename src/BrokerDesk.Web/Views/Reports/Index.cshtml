@@ -1,0 +1,10 @@
+@{ ViewData["Title"] = "Reports"; }
+<div class="page-head"><div><h1>Reports</h1><p class="lead">Management reporting from live agency records, filterable by period. Exports are CSV downloads of the same filtered data.</p></div></div>
+<div class="grid grid-3">
+    <a class="card" asp-action="PremiumProduction" style="text-decoration:none;color:inherit;"><h2>Premium production</h2><p class="muted">Gross written premium by policy, carrier and product.</p></a>
+    <a class="card" asp-action="Conversion" style="text-decoration:none;color:inherit;"><h2>Quotation conversion</h2><p class="muted">How many quotations become accepted offers and proposals.</p></a>
+    <a class="card" asp-action="Receivables" style="text-decoration:none;color:inherit;"><h2>Outstanding receivables</h2><p class="muted">Premium not yet received, per policy and currency.</p></a>
+    <a class="card" asp-action="AgentPerformance" style="text-decoration:none;color:inherit;"><h2>Agent performance</h2><p class="muted">Policies, premium and commission attributed per agent.</p></a>
+    <a class="card" asp-action="ClaimsBreakdown" style="text-decoration:none;color:inherit;"><h2>Claims breakdown</h2><p class="muted">Claim counts and amounts by insurer-tracked status.</p></a>
+    <a class="card" asp-action="Commissions" style="text-decoration:none;color:inherit;"><h2>Commissions</h2><p class="muted">Recognised vs paid commission by currency and carrier.</p></a>
+</div>

@@ -1,0 +1,44 @@
+@model BrokerDesk.Domain.Quotation
+<div class="page-head"><div><h1>Compare offers — @Model.Number</h1><p class="lead">For @Model.Customer?.DisplayName · sum insured @Fmt.Money(Model.SumInsured, Model.CurrencyCode). Compare total cost <em>and</em> what you get: deductible, limit and exclusions.</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Details" asp-route-id="@Model.Id">Back to quotation</a><a class="btn btn-outline" asp-action="Print" asp-route-id="@Model.Id">Printable summary</a></div></div>
+
+@if (Model.Options.Count == 0)
+{
+    <div class="card empty-state"><div class="es-title">No offers to compare yet</div><p>Add a calculated demo offer or record a manually received carrier quote on the quotation page.</p><a class="btn" asp-action="Details" asp-route-id="@Model.Id">Add offers</a></div>
+}
+else
+{
+    var cheapestId = Model.Options.OrderBy(o => o.TotalPremium).First().Id;
+    <div class="compare-grid">
+        @foreach (var o in Model.Options.OrderBy(x => x.TotalPremium))
+        {
+            <article class="compare-card @(o.IsSelected ? "selected" : "")" aria-label="Offer from @o.Carrier?.Name">
+                <h3 style="margin-top:0;">@o.Carrier?.Name @(o.Id == cheapestId ? "· Lowest total" : "")</h3>
+                <div class="compare-price">@Fmt.Money(o.TotalPremium, o.CurrencyCode)</div>
+                <div class="muted small">total premium @(o.CarrierQuoteReference != null ? $"· Ref {o.CarrierQuoteReference}" : "· Illustrative demo calculation")</div>
+                <dl class="kv" style="grid-template-columns:120px 1fr;margin-top:10px;">
+                    <dt>Base</dt><dd>@Fmt.Money(o.BasePremium, o.CurrencyCode)</dd>
+                    <dt>Add-ons</dt><dd>@Fmt.Money(o.AddOnPremium, o.CurrencyCode)</dd>
+                    <dt>Policy fee</dt><dd>@Fmt.Money(o.PolicyFee, o.CurrencyCode)</dd>
+                    <dt>Tax (@o.TaxRatePercent%)</dt><dd>@Fmt.Money(o.TaxAmount, o.CurrencyCode)</dd>
+                    <dt>Commissionable</dt><dd>@Fmt.Money(o.CommissionablePremium, o.CurrencyCode)</dd>
+                    <dt>Coverage limit</dt><dd>@Fmt.Money(o.CoverageLimit, o.CurrencyCode)</dd>
+                    <dt>Deductible</dt><dd>@Fmt.Money(o.DeductibleAmount, o.CurrencyCode)</dd>
+                    <dt>Valid until</dt><dd>@Fmt.Date(o.ValidUntilUtc)</dd>
+                </dl>
+                @if (!string.IsNullOrWhiteSpace(o.CoverageNotes)) { <p class="small"><strong>Cover:</strong> @o.CoverageNotes</p> }
+                @if (!string.IsNullOrWhiteSpace(o.ExclusionsNotes)) { <p class="small"><strong>Exclusions:</strong> @o.ExclusionsNotes</p> }
+                @if (Model.Status is BrokerDesk.Domain.QuotationStatus.Presented or BrokerDesk.Domain.QuotationStatus.QuotesReceived)
+                {
+                    <form asp-action="Accept" asp-route-id="@Model.Id" method="post" style="margin-top:10px;">
+                        @Html.AntiForgeryToken()
+                        <input type="hidden" name="optionId" value="@o.Id" />
+                        <button class="btn btn-sm" type="submit">Customer accepts this offer</button>
+                    </form>
+                }
+                @if (o.IsSelected) { <span class="badge badge-ok">Customer selected</span> }
+            </article>
+        }
+    </div>
+    <div class="help-box" style="margin-top:16px;"><strong>How to read this:</strong> total premium = base + add-ons + policy fee + tax. Commissionable premium excludes tax (that is the base carriers pay commission on). A lower premium with a higher deductible or narrower cover may be worse value.</div>
+}

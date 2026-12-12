@@ -1,0 +1,8 @@
+@model BrokerDesk.Web.Models.PagedResult<BrokerDesk.Domain.Notification>
+<div class="page-head"><div><h1>Notification history</h1><p class="lead">“Sent” means the SMTP server accepted the message (Mailpit locally) — never merely attempted. Failures keep their reason.</p></div>
+<div class="actions"><form asp-action="DispatchNow" method="post" class="inline-form">@Html.AntiForgeryToken()<button class="btn" type="submit">Dispatch queued now</button></form></div></div>
+@if (Model.Items.Count == 0) { <div class="card empty-state"><div class="es-title">No notifications yet</div><p>Renewal reminders, receipts and status updates will appear here.</p></div> }
+else { <div class="table-wrap"><table aria-label="Notifications"><thead><tr><th>Subject</th><th>Recipient</th><th>Channel</th><th>Status</th><th>Sent / failed</th></tr></thead><tbody>
+@foreach (var n in Model.Items) { <tr><td><strong>@n.Subject</strong><div class="muted small">@n.Body</div></td><td>@n.RecipientEmail</td><td>@n.Channel</td><td><span class="badge @Fmt.StatusClass(n.Status.ToString())">@n.Status</span></td><td class="small">@(n.SentAtUtc.HasValue ? Fmt.DateTimeLocal(n.SentAtUtc.Value) : (n.FailureReason ?? "Queued"))</td></tr> }
+</tbody></table></div>
+@await Html.PartialAsync("_Pager", Model) }

@@ -1,0 +1,17 @@
+@model BrokerDesk.Domain.InsuranceProduct
+<div class="page-head"><div><h1>@Model.Name</h1><p class="lead">@Model.Carrier?.Name · @Model.BusinessLine · <span class="badge @(Model.IsActive ? "badge-ok" : "badge-bad")">@(Model.IsActive ? "Active" : "Inactive")</span>@if (Model.IsDemoData) { <span class="badge badge-info" style="margin-left:6px;">Demo product</span> }</p></div>
+<div class="actions"><a class="btn btn-outline" asp-action="Edit" asp-route-id="@Model.Id">Edit</a><a class="btn" asp-controller="Quotations" asp-action="Create">Quote this product</a></div></div>
+<div class="card"><h2>Coverage</h2><p>@(Model.Description ?? "—")</p><p><strong>Covered:</strong> @(Model.CoverageSummary ?? "—")</p><p><strong>Exclusions:</strong> @(Model.Exclusions ?? "—")</p><p><strong>Eligibility:</strong> @(Model.EligibilityNotes ?? "—")</p></div>
+<div class="grid grid-2">
+    <section class="card"><h2>Limits</h2><dl class="kv">
+        <dt>Default sum insured</dt><dd>@Fmt.Money(Model.DefaultSumInsured, "BDT")</dd>
+        <dt>Minimum</dt><dd>@Fmt.Money(Model.MinSumInsured, "BDT")</dd>
+        <dt>Maximum</dt><dd>@Fmt.Money(Model.MaxSumInsured, "BDT")</dd>
+        <dt>Deductible</dt><dd>@Model.DeductiblePercent% of sum insured</dd></dl></section>
+    <section class="card"><h2>Illustrative rating &amp; commission</h2><dl class="kv">
+        <dt>Base premium (flat)</dt><dd>@Fmt.Money(Model.BasePremiumFlat, "BDT")</dd>
+        <dt>Rate per 1,000</dt><dd>@Model.RatePerThousandOfSumInsured</dd>
+        <dt>Policy fee</dt><dd>@Fmt.Money(Model.PolicyFee, "BDT")</dd>
+        <dt>Default commission</dt><dd>@Model.DefaultCommissionPercent%</dd></dl>
+        <p class="muted small">Demo rating only. Real premiums follow each carrier's filed rates.</p></section>
+</div>
