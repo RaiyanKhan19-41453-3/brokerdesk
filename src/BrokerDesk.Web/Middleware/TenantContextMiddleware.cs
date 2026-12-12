@@ -34,8 +34,15 @@ public sealed class TenantContextMiddleware(RequestDelegate next)
                 await next(context);
                 return;
             }
-            var isPlatformAdmin = context.User.IsInRole(RoleNames.PlatformAdministrator);
-            var isCustomer = context.User.IsInRole(RoleNames.Customer);
+            // Authority from CURRENT database roles, not stale claims: a demoted platform
+            // administrator's old cookie principal must not retain filter-bypass privileges.
+            var roleNames = await db.UserRoles.AsNoTracking()
+                .Join(db.Roles, ur => ur.RoleId, r => r.Id, (ur, r) => new { ur.UserId, r.Name })
+                .Where(x => x.UserId == userId)
+                .Select(x => x.Name)
+                .ToListAsync(context.RequestAborted);
+            var isPlatformAdmin = roleNames.Contains(RoleNames.PlatformAdministrator);
+            var isCustomer = roleNames.Contains(RoleNames.Customer);
             tenantContext.Set(
                 isPlatformAdmin ? null : user.TenantId,
                 userId,

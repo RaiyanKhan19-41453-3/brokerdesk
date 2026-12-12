@@ -453,6 +453,87 @@ public class FinancialRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task PartialReversals_AgreementChanges_ExactAccounting()
+    {
+        var policy = await FreshPolicyAsync(100000m); // product default 15% -> F=15,000, fresh carrier (no agreement yet)
+        var s = await TenantScopeAsync();
+        var catalog = s.Provider.GetRequiredService<CatalogService>();
+        var payment = await PayAsync(s, policy, 100000m, DateTime.UtcNow, "FIN-PARTREV-1");
+        Assert.Equal(15000m, await EarnedNetAsync(policy.Id));
+        var carrierPayment = await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "FIN-PARTREV-C1", null);
+        var allocation = await s.Db.CommissionPaymentAllocations.AsNoTracking()
+            .FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+        Assert.Equal(15000m, allocation.Amount);
+
+        async Task SetAgreementPercent(decimal percent)
+        {
+            await catalog.CreateAgreementAsync(new CommissionAgreement
+            {
+                TenantId = _ids.TenantA, CarrierId = policy.CarrierId, Type = CommissionType.Percentage,
+                Percent = percent, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
+            });
+            // Re-recognition triggers the rebalance under the new agreement terms.
+            var scopePayment = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+            await s.Commissions.RecognizeForPaymentAsync(scopePayment);
+        }
+
+        // Entitlement 15,000 -> 10,000: partial reversal of exactly 5,000 (original allocation preserved).
+        await SetAgreementPercent(10m);
+        Assert.Equal(10000m, await EarnedNetAsync(policy.Id));
+        Assert.Equal(10000m, await s.Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        Assert.Equal(5000m, await s.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(15000m, (await s.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.Id == allocation.Id)).Amount);
+        Assert.Equal(5000m, await s.Commissions.GetUnappliedAsync(carrierPayment));
+        Assert.Equal(CommissionStatus.Paid, (await s.Db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null)).Status);
+        Assert.True((await s.Db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null)).Amount == 15000m);
+
+        // Attribution is stale only until a rebalance runs; verification reflects committed state.
+        await SetAgreementPercent(6m);
+        Assert.Equal(6000m, await EarnedNetAsync(policy.Id));
+        Assert.Equal(6000m, await s.Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        Assert.Equal(9000m, await s.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(9000m, await s.Commissions.GetUnappliedAsync(carrierPayment));
+
+        // Entitlement rises again: previously reversed cash stays reversed/unapplied until a NEW
+        // carrier payment allocates it — no automatic resurrection.
+        await SetAgreementPercent(12m);
+        Assert.Equal(12000m, await EarnedNetAsync(policy.Id));
+        Assert.Equal(6000m, await s.Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        Assert.Equal(9000m, await s.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(6000m, (await s.Db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null)).Status == CommissionStatus.Paid
+            ? 0m : await s.Commissions.GetEntryOutstandingAsync(await s.Db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null)));
+        Assert.True(await s.Commissions.VerifyAttributionAsync(policy.Id, payment.Id));
+
+        await using var db = await AdminDbAsync();
+        var summary = (await s.Commissions.GetSummaryByCurrencyAsync())["BDT"];
+        Assert.True(summary.ClawbackRecoverable >= 9000m);
+        Assert.Equal(summary.Received - summary.Paid, summary.Unapplied);
+    }
+
+    [Fact]
+    public async Task VerifyAttribution_DetectsStaleAfterAgreementChange()
+    {
+        var policy = await FreshPolicyAsync(100000m);
+        var s = await TenantScopeAsync();
+        var catalog = s.Provider.GetRequiredService<CatalogService>();
+        var payment = await PayAsync(s, policy, 100000m, DateTime.UtcNow, "FIN-VERIFY-1");
+        Assert.True(await s.Commissions.VerifyAttributionAsync(policy.Id, payment.Id));
+
+        await catalog.CreateAgreementAsync(new CommissionAgreement
+        {
+            TenantId = _ids.TenantA, CarrierId = policy.CarrierId, Type = CommissionType.Percentage,
+            Percent = 10m, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
+        });
+        // Attribution is now stale (10,000 expected vs 15,000 recognised) until a rebalance runs.
+        Assert.False(await s.Commissions.VerifyAttributionAsync(policy.Id, payment.Id));
+
+        var scopePayment = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+        await s.Commissions.RecognizeForPaymentAsync(scopePayment);
+        Assert.True(await s.Commissions.VerifyAttributionAsync(policy.Id, payment.Id));
+        Assert.Equal(10000m, await EarnedNetAsync(policy.Id));
+    }
+
+    [Fact]
     public async Task DecimalPrecision_RatesKeptToFourPlacesInModel()
     {
         await using var db = await AdminDbAsync();

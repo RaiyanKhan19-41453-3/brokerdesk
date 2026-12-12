@@ -137,6 +137,9 @@ public class CommissionsController(CommissionService service, CatalogService cat
         ViewData["Allocations"] = await db.CommissionPaymentAllocations.AsNoTracking()
             .Where(a => a.CommissionPayment!.CarrierId == carrierId)
             .OrderByDescending(a => a.CreatedAtUtc).ToListAsync(ct);
+        ViewData["Reversals"] = await db.CommissionAllocationReversals.AsNoTracking()
+            .Where(r => r.Allocation!.CommissionPayment!.CarrierId == carrierId)
+            .OrderByDescending(r => r.CreatedAtUtc).ToListAsync(ct);
         ViewData["Title"] = $"Commission statement — {carrier.Name}";
         return View();
     }

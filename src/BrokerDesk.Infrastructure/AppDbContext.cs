@@ -40,6 +40,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
     public DbSet<CommissionEntry> CommissionEntries => Set<CommissionEntry>();
     public DbSet<CommissionPayment> CommissionPayments => Set<CommissionPayment>();
     public DbSet<CommissionPaymentAllocation> CommissionPaymentAllocations => Set<CommissionPaymentAllocation>();
+    public DbSet<CommissionAllocationReversal> CommissionAllocationReversals => Set<CommissionAllocationReversal>();
     public DbSet<TenantSequence> TenantSequences => Set<TenantSequence>();
     public DbSet<Claim> Claims => Set<Claim>();
     public DbSet<ClaimHistory> ClaimHistories => Set<ClaimHistory>();
@@ -200,6 +201,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasOne(a => a.CommissionEntry).WithMany().HasForeignKey(a => a.CommissionEntryId);
         });
         builder.Entity<TenantSequence>(b => b.HasIndex(s => new { s.TenantId, s.SequenceName }).IsUnique());
+        builder.Entity<CommissionAllocationReversal>(b =>
+        {
+            b.HasIndex(r => r.AllocationId);
+            b.HasIndex(r => r.CommissionEntryId);
+            b.HasOne(r => r.Allocation).WithMany().HasForeignKey(r => r.AllocationId);
+        });
         builder.Entity<CommissionEntry>(b => b.HasIndex(c => c.ReversesEntryId));
         builder.Entity<Notification>(b =>
         {
@@ -234,6 +241,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         ApplyTenantFilter<CommissionEntry>(builder);
         ApplyTenantFilter<CommissionPayment>(builder);
         ApplyTenantFilter<CommissionPaymentAllocation>(builder);
+        ApplyTenantFilter<CommissionAllocationReversal>(builder);
         ApplyTenantFilter<TenantSequence>(builder);
         ApplyTenantFilter<Claim>(builder);
         ApplyTenantFilter<ClaimHistory>(builder);

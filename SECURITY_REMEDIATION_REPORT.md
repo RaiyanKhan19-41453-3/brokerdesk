@@ -214,6 +214,32 @@ Endorsement (was: read-then-transact — now lock-then-read), policy transitions
 - PostgreSQL concurrency/hardening suites stable across repeated runs (the round-3 combined run initially exposed a real `timestamptz` microsecond-truncation bug in the idempotency fingerprint — fixed and re-verified ×3)
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48995938499 on `e16b2e7` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 16. Round-5 addendum — cross-tenant stale platform-admin authority, retry-exhaustion honesty, partial allocation clawbacks
+
+A fifth hostile pass targeted the seams of the round-4 fixes. Findings (all FIXED AND TESTED unless noted):
+
+### 16.1 Stale PlatformAdministrator claims could still authorize cross-tenant actions — FIXED AND TESTED
+Round-4 reloaded the *target* after the tenant lock, but `CanAccessTenantUser` and account-creation tenant selection still trusted `tenantContext.IsPlatformAdmin` (claims-derived). **Fix:** (a) `TenantContextMiddleware` now derives platform-admin/customer flags from **current database roles** (EF filter bypass is therefore DB-authoritative too); (b) user administration authorizes exclusively from the reloaded acting user (`actingRoleDb` + acting `TenantId`): cross-tenant access requires database-verified platform administrator, everything else is same-tenant only; (c) `Create` resolves the destination tenant *after* reloading the actor — non-platform actors supplying a foreign `TenantId` are rejected, platform claims alone can no longer select another tenant. Lock order unchanged (tenant row → acting/target user rows ascending). Tests (actual HTTP paths, stale session crafted by demoting without stamp bump, restored in `finally`): demoted PA cannot toggle/set-role/reset another agency's user (target unchanged, no reset notification queued); locked-out PA denied; inactive PA denied via middleware sign-out; current PA cross-tenant workflows still work; owner foreign-tenant creation rejected with no orphan user.
+
+### 16.2 Retry exhaustion could return a stale principal as success — FIXED AND TESTED
+Round-4's exhaustion path returned any existing principal. **Fix:** after retries exhaust, success requires `VerifyAttributionAsync` — recomputed deterministic attribution for the payment must equal Σ principal+adjustments in committed state; otherwise a clear retryable `BusinessException` is thrown (no records created by the verification). Tests: attribution verification detects staleness after an agreement change and passes after re-recognition (the exhaustion branch itself uses the identical helper; forcing three genuine `xmin` conflicts externally would require fault-injection hooks in production code, which were not added — documented limitation).
+
+### 16.3 Partial allocation clawbacks — FIXED AND TESTED (PostgreSQL)
+Round-4 rebalance reversed *whole* allocations when attribution shrank. **Design:** new append-only `CommissionAllocationReversal` records; net allocated = Σ allocations − Σ reversals everywhere (rebalance, settlement, manual reversal, summary, unapplied, statement view). Excess reversals consume allocations newest-first up to the exact excess; original allocation rows preserved (flagged only at zero net); legacy full reversals normalized into reversal records by migration SQL. Invariants: `0 ≤ NetAllocated ≤ EffectiveEntitlement`, `Received = NetAllocated + Unapplied`, reversal of an allocation cannot exceed its remaining net (entry-lock serialised). Evidence (agreement 15%→10%→6%→12%): 15,000 allocated → reversal 5,000 (net 10,000, unapplied 5,000) → +4,000 (net 6,000, total reversed 9,000) → increase leaves reversed cash reversed (net stays 6,000, outstanding 6,000 — no automatic resurrection). Concurrent double-reversal records exactly one 15,000 reversal; reversal-vs-rebalance race converges with total reversals exactly 15,000; reports/statement now compute net allocations (gross − reversals) consistently.
+
+### 16.4 Recognition-vs-endorsement test made deterministic — FIXED AND TESTED
+The round-4 test re-recognized a second payment before asserting, masking any stale-read error. Rewritten: a test transaction holds the policy lock with an uncommitted endorsement; recognition on a dedicated thread is *proven* blocked via `pg_locks`/`pg_stat_activity` (transactionid wait on our database) before the endorsement commits; assertions run immediately on a fresh context (stored principal's `CommissionablePremium` = endorsed 200,000 — a stale-read implementation stores 100,000 and fails). Inverse ordering (recognition completes first) asserts the pre-endorsement snapshot. Note the proportional-attribution invariance that initially masked this class of bug; the test now distinguishes via stored calculation inputs, not just totals.
+
+### 16.5 Round-5 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 89 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 13 via env) · E2E 5 ✅ — **113 total**, zero warnings verified by build-output inspection
+- PostgreSQL suites repeated consecutively without flakes (after fixing the held-lock test's lock-wait detection: row-lock waits surface as `transactionid` waits in `pg_locks`)
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 5)
+Retry-exhaustion path verified via the shared verification helper rather than forced triple-conflict injection (§16.2); actor-TOCTOU mid-request interleaving remains structurally addressed, not externally provable (§15.5); concurrency proven functionally, not load-tested. No production-readiness/compliance claim.
+
 ### Remaining limitations (round 4)
 Actor-TOCTOU proof limitation (§15.5); agreement catalogue snapshot semantics (§15.1); concurrency proven functionally, not load-tested. No production-readiness/compliance claim.
 

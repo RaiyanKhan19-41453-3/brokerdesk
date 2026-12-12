@@ -111,8 +111,15 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         return null;
     }
 
-    private bool CanAccessTenantUser(ApplicationUser target) =>
-        tenantContext.IsPlatformAdmin || (target.TenantId.HasValue && target.TenantId == tenantContext.TenantId);
+    /// <summary>
+    /// Cross-tenant target rule from CURRENT database state: only a (database-verified)
+    /// platform administrator may act across tenants; everyone else only within the
+    /// acting user's own tenant. Never use tenantContext.IsPlatformAdmin (claims-derived)
+    /// as an authorization decision here.
+    /// </summary>
+    private bool CanAccessTenantUser(ApplicationUser target, ApplicationUser acting, string? actingRoleDb) =>
+        actingRoleDb == RoleNames.PlatformAdministrator
+        || (acting.TenantId.HasValue && target.TenantId.HasValue && target.TenantId == acting.TenantId);
 
     public async Task<IActionResult> Index(CancellationToken ct)
     {
@@ -171,19 +178,40 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         model.Roles = RolePolicy.AssignableRolesFor(ActingRole()).ToList();
         if (!ModelState.IsValid) return View(model);
 
-        var tenantId = tenantContext.IsPlatformAdmin
-            ? (model.TenantId ?? throw new BusinessException("Select an agency for the new user."))
-            : Guard.RequireTenant(tenantContext);
+        // Lock-key tenant from claims context is only a preliminary hint; authoritative
+        // destination-tenant validation happens after the acting user is reloaded below.
+        var candidateTenantId = tenantContext.IsPlatformAdmin ? model.TenantId : tenantContext.TenantId;
+        if (candidateTenantId is null)
+        {
+            ModelState.AddModelError(nameof(model.TenantId), "Select an agency for the new user.");
+            return View(model);
+        }
 
         using var tx = db.BeginTransaction();
-        await db.LockTenantRowAsync(tenantId, ct);
+        await db.LockTenantRowAsync(candidateTenantId.Value, ct);
         await LockUserRowsAsync(ct, tenantContext.UserId);
-        var (acting, actingRole) = await ReloadActingAsync(ct);
+        var (acting, actingRoleDb) = await ReloadActingAsync(ct);
         if (acting is null)
         {
             ModelState.AddModelError(string.Empty, "Your account is inactive, locked, or no longer authorised for user administration.");
             return View(model);
         }
+        Guid tenantId;
+        if (actingRoleDb == RoleNames.PlatformAdministrator)
+        {
+            tenantId = model.TenantId ?? acting.TenantId
+                ?? throw new BusinessException("Select an agency for the new user.");
+        }
+        else
+        {
+            if (model.TenantId.HasValue && acting.TenantId.HasValue && model.TenantId.Value != acting.TenantId.Value)
+            {
+                ModelState.AddModelError(string.Empty, "You can only create accounts within your own agency.");
+                return View(model);
+            }
+            tenantId = acting.TenantId ?? throw new BusinessException("Your account is not associated with an agency.");
+        }
+        var actingRole = actingRoleDb;
         // Server-side matrix enforcement against DATABASE roles — forged values/claims never reach Identity.
         try { RolePolicy.EnsureCanAssign(actingRole, model.Role); }
         catch (BusinessException ex) { ModelState.AddModelError(nameof(model.Role), ex.Message); return View(model); }
@@ -248,7 +276,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
         var user = await users.FindByIdAsync(id.ToString());
-        if (user is null || !CanAccessTenantUser(user) || user.Id == tenantContext.UserId)
+        if (user is null || !CanAccessTenantUser(user, actingToggle, actingRoleDb) || user.Id == tenantContext.UserId)
         {
             TempData["Error"] = "Account not found or not accessible.";
             return RedirectToAction(nameof(Index));
@@ -309,7 +337,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         }
         // Reload target after the locks (TOCTOU-safe): roles may have changed concurrently.
         var user = await users.FindByIdAsync(id.ToString());
-        if (user is null || !CanAccessTenantUser(user))
+        if (user is null || !CanAccessTenantUser(user, actingSetRole, actingRoleDbSet))
         {
             TempData["Error"] = "Account not found or not accessible.";
             return RedirectToAction(nameof(Index));
@@ -374,7 +402,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
         var user = await users.FindByIdAsync(id.ToString());
-        if (user is null || !CanAccessTenantUser(user))
+        if (user is null || !CanAccessTenantUser(user, actingReset, actingRoleDbReset))
         {
             TempData["Error"] = "Account not found or not accessible.";
             return RedirectToAction(nameof(Index));

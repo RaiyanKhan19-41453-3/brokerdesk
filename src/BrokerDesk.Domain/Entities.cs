@@ -309,6 +309,23 @@ public class CommissionPaymentAllocation : TenantEntity
     public CommissionEntry? CommissionEntry { get; set; }
 }
 
+/// <summary>
+/// Append-only partial reversal of a carrier-payment allocation. Net allocated for an
+/// allocation = Amount − Σ reversal amounts. The original allocation row is never modified
+/// (its ReversedAtUtc is set only when its net reaches zero, as a convenience flag).
+/// </summary>
+public class CommissionAllocationReversal : TenantEntity
+{
+    public Guid AllocationId { get; set; }
+    public Guid CommissionEntryId { get; set; }
+    public Guid CommissionPaymentId { get; set; }
+    public decimal Amount { get; set; }
+    public string CurrencyCode { get; set; } = "BDT";
+    public string? Reason { get; set; }
+    public Guid? ReversedByUserId { get; set; }
+    public CommissionPaymentAllocation? Allocation { get; set; }
+}
+
 /// <summary>Per-tenant durable business-number sequence (quotation/proposal/policy/payment/claim numbers). Allocated inside a transaction with an atomic increment.</summary>
 public class TenantSequence : TenantEntity
 {

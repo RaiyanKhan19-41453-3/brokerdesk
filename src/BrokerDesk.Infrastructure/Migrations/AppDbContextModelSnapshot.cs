@@ -229,6 +229,52 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.ToTable("CommissionAgreements");
                 });
 
+            modelBuilder.Entity("BrokerDesk.Domain.CommissionAllocationReversal", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("AllocationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid>("CommissionEntryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("CommissionPaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CurrencyCode")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Reason")
+                        .HasColumnType("text");
+
+                    b.Property<Guid?>("ReversedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AllocationId");
+
+                    b.HasIndex("CommissionEntryId");
+
+                    b.ToTable("CommissionAllocationReversals");
+                });
+
             modelBuilder.Entity("BrokerDesk.Domain.CommissionEntry", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1730,6 +1776,17 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasForeignKey("ClaimId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("BrokerDesk.Domain.CommissionAllocationReversal", b =>
+                {
+                    b.HasOne("BrokerDesk.Domain.CommissionPaymentAllocation", "Allocation")
+                        .WithMany()
+                        .HasForeignKey("AllocationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Allocation");
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.CommissionEntry", b =>

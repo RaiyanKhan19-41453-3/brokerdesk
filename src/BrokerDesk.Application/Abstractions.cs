@@ -66,6 +66,7 @@ public interface IApplicationDbContext
     DbSet<CommissionEntry> CommissionEntries { get; }
     DbSet<CommissionPayment> CommissionPayments { get; }
     DbSet<CommissionPaymentAllocation> CommissionPaymentAllocations { get; }
+    DbSet<CommissionAllocationReversal> CommissionAllocationReversals { get; }
     DbSet<TenantSequence> TenantSequences { get; }
     DbSet<Claim> Claims { get; }
     DbSet<ClaimHistory> ClaimHistories { get; }

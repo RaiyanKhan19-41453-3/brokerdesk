@@ -564,6 +564,129 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
         await AssertUserRolesAsync(_ids.OwnerAUserId, RoleNames.AgencyOwner);
     }
 
+    private async Task DemotePlatformAdminWithoutStampBumpAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var pa = await users.FindByIdAsync(_ids.PlatformAdminUserId.ToString());
+        Assert.NotNull(pa);
+        await users.RemoveFromRoleAsync(pa!, RoleNames.PlatformAdministrator);
+        await users.AddToRoleAsync(pa!, RoleNames.AgencyOwner);
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        pa!.TenantId = _ids.TenantA;
+        await db.SaveChangesAsync();
+    }
+
+    private async Task RestorePlatformAdminAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var pa = await users.FindByIdAsync(_ids.PlatformAdminUserId.ToString());
+        if (pa is null) return;
+        if (await users.IsInRoleAsync(pa, RoleNames.AgencyOwner)) await users.RemoveFromRoleAsync(pa, RoleNames.AgencyOwner);
+        if (!await users.IsInRoleAsync(pa, RoleNames.PlatformAdministrator)) await users.AddToRoleAsync(pa, RoleNames.PlatformAdministrator);
+        pa.TenantId = null;
+        pa.IsActive = true;
+        pa.LockoutEnd = null;
+        await users.UpdateAsync(pa);
+    }
+
+    [Fact]
+    public async Task DemotedPlatformAdministrator_StaleSession_CannotCrossTenant()
+    {
+        var paClient = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(paClient, "/UsersAdmin");
+        try
+        {
+            await DemotePlatformAdminWithoutStampBumpAsync();
+
+            // ToggleActive on tenant B's user with the pre-demotion session.
+            var toggle = await paClient.PostAsync("/UsersAdmin/ToggleActive", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["id"] = _ids.AgentBUserId.ToString(), ["__RequestVerificationToken"] = token
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, toggle.StatusCode);
+            await using (var db = await AdminDbAsync())
+            {
+                Assert.True((await db.Users.AsNoTracking().FirstAsync(u => u.Id == _ids.AgentBUserId)).IsActive);
+                Assert.False(await db.Notifications.AnyAsync(n => n.RecipientEmail == "agent-b@test.local" && n.Subject.Contains("Reset")));
+            }
+
+            // SetRole on tenant B's user.
+            var setRole = await paClient.PostAsync("/UsersAdmin/SetRole", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["id"] = _ids.AgentBUserId.ToString(), ["role"] = RoleNames.FinanceOfficer, ["__RequestVerificationToken"] = token
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, setRole.StatusCode);
+            await AssertUserRolesAsync(_ids.AgentBUserId, RoleNames.Agent);
+
+            // Password-reset email for tenant B's user must not be queued.
+            var reset = await paClient.PostAsync("/UsersAdmin/SendPasswordReset", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["id"] = _ids.AgentBUserId.ToString(), ["__RequestVerificationToken"] = token
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, reset.StatusCode);
+            await using var assertDb = await AdminDbAsync();
+            Assert.False(await assertDb.Notifications.AnyAsync(n => n.RecipientEmail == "agent-b@test.local" && n.Subject.Contains("Reset")));
+        }
+        finally { await RestorePlatformAdminAsync(); }
+    }
+
+    [Fact]
+    public async Task AgencyOwner_CannotCreateAccountInForeignTenant()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "foreign-tenant@test.local", ["FullName"] = "Foreign", ["Role"] = RoleNames.Agent,
+            ["Password"] = "Test123!", ["TenantId"] = _ids.TenantB.ToString()
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("own agency", await response.Content.ReadAsStringAsync());
+        await AssertNoUserAsync("foreign-tenant@test.local");
+    }
+
+    [Fact]
+    public async Task InactiveOrLockedPlatformAdministrator_StaleSession_Denied()
+    {
+        var paClient = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(paClient, "/UsersAdmin");
+        try
+        {
+            // Locked-out platform administrator: existing session must not manage accounts.
+            await using (var db = await AdminDbAsync())
+            {
+                var pa = await db.Users.FirstAsync(u => u.Id == _ids.PlatformAdminUserId);
+                pa.LockoutEnd = DateTimeOffset.UtcNow.AddHours(1);
+                await db.SaveChangesAsync();
+            }
+            var lockedAttempt = await paClient.PostAsync("/UsersAdmin/ToggleActive", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["id"] = _ids.AgentBUserId.ToString(), ["__RequestVerificationToken"] = token
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, lockedAttempt.StatusCode);
+            await using (var db = await AdminDbAsync())
+            {
+                Assert.True((await db.Users.AsNoTracking().FirstAsync(u => u.Id == _ids.AgentBUserId)).IsActive);
+            }
+        }
+        finally { await RestorePlatformAdminAsync(); }
+    }
+
+    [Fact]
+    public async Task FailedAccountCreation_LeavesNoOrphanOrPartialRoles()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "agent-a@test.local", ["FullName"] = "Duplicate", ["Role"] = RoleNames.FinanceOfficer, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await using var db = await AdminDbAsync();
+        Assert.Equal(1, await db.Users.CountAsync(u => u.Email == "agent-a@test.local"));
+        await AssertUserRolesAsync(_ids.AgentAUserId, RoleNames.Agent);
+    }
+
     [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {

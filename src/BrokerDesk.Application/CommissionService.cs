@@ -64,14 +64,17 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
                 if (!ownsTx) throw; // caller owns the transaction: propagate, never swallow
                 db.DetachAll();
                 if (attempt < maxAttempts) continue;
-                // Exhausted: a duplicate result is legitimate ONLY if the expected principal
-                // verifiably exists for this payment+policy+tenant in committed state.
+                // Exhausted: a duplicate result is legitimate ONLY if the principal verifiably
+                // exists AND the persisted attribution invariant already holds for this payment.
+                // An old principal with stale attribution must never be reported as success.
                 var winner = await db.CommissionEntries.AsNoTracking()
                     .FirstOrDefaultAsync(c => c.IdempotencyKey == $"COMM-PAY-{payment.Id:N}"
                         && c.PaymentId == payment.Id && c.PolicyId == payment.PolicyId && c.TenantId == payment.TenantId, ct);
-                if (winner is not null) return winner;
+                if (winner is not null && payment.PolicyId.HasValue
+                    && await VerifyAttributionAsync(payment.PolicyId.Value, payment.Id, ct))
+                    return winner;
                 throw new BusinessException(
-                    $"Commission recognition failed after {maxAttempts} attempts due to concurrent modification ({ex.Message}). No commission was booked; please retry.");
+                    $"Commission recognition failed after {maxAttempts} attempts due to concurrent modification ({ex.Message}). Attribution could not be verified; no success is reported. Please retry.");
             }
         }
     }
@@ -130,14 +133,9 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     /// each payment's net recognised commission equals its attribution. Caller must already hold
     /// the policy row lock inside a transaction. Returns principal entries by payment id.
     /// </summary>
-    private async Task<Dictionary<Guid, CommissionEntry>> RebalancePolicyAsync(Policy policy, string? reversalReason, CancellationToken ct)
+    /// <summary>Deterministic per-receipt attribution targets for a policy's currently valid receipts.</summary>
+    private async Task<(Dictionary<Guid, decimal> Targets, decimal CumulativeTotal)> ComputeAttributionTargetsAsync(Policy policy, decimal fullCommission, CancellationToken ct)
     {
-        var agreement = await catalog.ResolveAgreementAsync(policy.CarrierId, policy.ProductId, DateTime.UtcNow, ct);
-        decimal percent, fixedAmount; CommissionType type;
-        if (agreement is not null) { type = agreement.Type; percent = agreement.Percent; fixedAmount = agreement.FixedAmount; }
-        else { type = CommissionType.Percentage; percent = policy.Product?.DefaultCommissionPercent ?? 0m; fixedAmount = 0m; }
-        var fullCommission = CommissionCalculator.Calculate(type, policy.CommissionablePremium, percent, fixedAmount);
-
         // Valid receipts in deterministic chronological order. The in-memory Status filter also
         // honours a same-transaction void that has not been flushed yet (tracked entity values).
         var receipts = (await db.Payments
@@ -156,7 +154,40 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
             targets[receipt.Id] = boundary - previousBoundary;
             previousBoundary = boundary;
         }
-        var cumulativeTotal = receipts.Sum(r => r.Amount);
+        return (targets, receipts.Sum(r => r.Amount));
+    }
+
+    /// <summary>
+    /// Verify the attribution invariant for one payment against committed state:
+    /// Σ principal+adjustment entries for the payment == current deterministic attribution
+    /// (0 when the receipt is voided/not valid). Used on the retry-exhaustion path so a stale
+    /// principal can never be reported as a successful recognition.
+    /// </summary>
+    public async Task<bool> VerifyAttributionAsync(Guid policyId, Guid paymentId, CancellationToken ct = default)
+    {
+        var policy = await db.Policies.AsNoTracking().Include(p => p.Product).FirstOrDefaultAsync(p => p.Id == policyId, ct);
+        if (policy is null) return false;
+        var agreement = await catalog.ResolveAgreementAsync(policy.CarrierId, policy.ProductId, DateTime.UtcNow, ct);
+        var (type, percent, fixedAmount) = agreement is not null
+            ? (agreement.Type, agreement.Percent, agreement.FixedAmount)
+            : (CommissionType.Percentage, policy.Product?.DefaultCommissionPercent ?? 0m, 0m);
+        var fullCommission = CommissionCalculator.Calculate(type, policy.CommissionablePremium, percent, fixedAmount);
+        var (targets, _) = await ComputeAttributionTargetsAsync(policy, fullCommission, ct);
+        var expected = targets.TryGetValue(paymentId, out var t) ? t : 0m;
+        var net = await db.CommissionEntries.AsNoTracking()
+            .Where(c => c.PaymentId == paymentId && c.PolicyId == policyId).SumAsync(c => c.Amount, ct);
+        return MoneyRules.Round(net) == MoneyRules.Round(expected);
+    }
+
+    private async Task<Dictionary<Guid, CommissionEntry>> RebalancePolicyAsync(Policy policy, string? reversalReason, CancellationToken ct)
+    {
+        var agreement = await catalog.ResolveAgreementAsync(policy.CarrierId, policy.ProductId, DateTime.UtcNow, ct);
+        decimal percent, fixedAmount; CommissionType type;
+        if (agreement is not null) { type = agreement.Type; percent = agreement.Percent; fixedAmount = agreement.FixedAmount; }
+        else { type = CommissionType.Percentage; percent = policy.Product?.DefaultCommissionPercent ?? 0m; fixedAmount = 0m; }
+        var fullCommission = CommissionCalculator.Calculate(type, policy.CommissionablePremium, percent, fixedAmount);
+
+        var (targets, cumulativeTotal) = await ComputeAttributionTargetsAsync(policy, fullCommission, ct);
 
         // Shared entry-locking protocol: lock every existing entry for this policy in
         // deterministic (CreatedAtUtc, Id) order BEFORE reading entries or allocation balances.
@@ -228,23 +259,38 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
             if (principal is null) continue;
             principals[paymentId] = principal;
 
-            // Reverse excess carrier allocations when attribution shrank below cash already applied.
-            var allocatedNet = await db.CommissionPaymentAllocations
-                .Where(a => a.CommissionEntryId == principal.Id && a.ReversedAtUtc == null)
-                .SumAsync(a => a.Amount, ct);
+            // Partially reverse excess carrier allocations (append-only reversal records;
+            // original allocation rows are preserved and only flagged when fully reversed).
+            var allocatedNet = await GetAllocatedNetAsync(principal.Id, ct);
             if (allocatedNet > target)
             {
+                var excess = allocatedNet - target;
                 var allocations = await db.CommissionPaymentAllocations
-                    .Where(a => a.CommissionEntryId == principal.Id && a.ReversedAtUtc == null)
-                    .OrderByDescending(a => a.CreatedAtUtc)
+                    .Where(a => a.CommissionEntryId == principal.Id)
+                    .OrderByDescending(a => a.CreatedAtUtc).ThenByDescending(a => a.Id)
                     .ToListAsync(ct);
                 foreach (var allocation in allocations)
                 {
-                    if (allocatedNet <= target) break;
-                    allocation.ReversedAtUtc = DateTime.UtcNow;
-                    allocation.ReversedByUserId = tenant.UserId;
-                    allocation.ReversalReason = reversalReason ?? "Commission attribution decreased (rebalance)";
-                    allocatedNet -= allocation.Amount;
+                    if (excess <= 0) break;
+                    var remainingForAllocation = await GetAllocationNetAsync(allocation.Id, ct);
+                    if (remainingForAllocation <= 0) continue;
+                    var take = Math.Min(excess, remainingForAllocation);
+                    db.CommissionAllocationReversals.Add(new CommissionAllocationReversal
+                    {
+                        TenantId = policy.TenantId, AllocationId = allocation.Id,
+                        CommissionEntryId = principal.Id, CommissionPaymentId = allocation.CommissionPaymentId,
+                        Amount = MoneyRules.Round(take), CurrencyCode = allocation.CurrencyCode,
+                        Reason = reversalReason ?? "Commission attribution decreased (rebalance)",
+                        ReversedByUserId = tenant.UserId
+                    });
+                    excess -= take;
+                    allocatedNet -= take;
+                    if (remainingForAllocation - take <= 0)
+                    {
+                        allocation.ReversedAtUtc = DateTime.UtcNow;
+                        allocation.ReversedByUserId = tenant.UserId;
+                        allocation.ReversalReason = reversalReason ?? "Commission attribution decreased (rebalance)";
+                    }
                 }
             }
 
@@ -273,11 +319,35 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         return await q.OrderByDescending(c => c.CreatedAtUtc).ToListAsync(ct);
     }
 
-    /// <summary>Net allocated amount for an entry (reversed allocations excluded).</summary>
-    public async Task<decimal> GetAllocatedNetAsync(Guid commissionEntryId, CancellationToken ct = default) =>
-        await db.CommissionPaymentAllocations.AsNoTracking()
-            .Where(a => a.CommissionEntryId == commissionEntryId && a.ReversedAtUtc == null)
-            .SumAsync(a => a.Amount, ct);
+    /// <summary>Net allocated amount for one allocation: original amount minus its reversal records.</summary>
+    public async Task<decimal> GetAllocationNetAsync(Guid allocationId, CancellationToken ct = default)
+    {
+        var allocation = await db.CommissionPaymentAllocations.AsNoTracking()
+            .Where(a => a.Id == allocationId).Select(a => a.Amount).FirstOrDefaultAsync(ct);
+        var reversed = await db.CommissionAllocationReversals.AsNoTracking()
+            .Where(r => r.AllocationId == allocationId).SumAsync(r => r.Amount, ct);
+        return allocation - reversed;
+    }
+
+    /// <summary>Net allocated amount for an entry: Σ allocation amounts − Σ reversal records (legacy fully-reversed rows were migrated into reversal records).</summary>
+    public async Task<decimal> GetAllocatedNetAsync(Guid commissionEntryId, CancellationToken ct = default)
+    {
+        var allocated = await db.CommissionPaymentAllocations.AsNoTracking()
+            .Where(a => a.CommissionEntryId == commissionEntryId).SumAsync(a => a.Amount, ct);
+        var reversed = await db.CommissionAllocationReversals.AsNoTracking()
+            .Where(r => r.CommissionEntryId == commissionEntryId).SumAsync(r => r.Amount, ct);
+        return allocated - reversed;
+    }
+
+    /// <summary>Net allocated amount across one carrier payment (allocations minus reversal records).</summary>
+    public async Task<decimal> GetAllocatedNetForPaymentAsync(Guid commissionPaymentId, CancellationToken ct = default)
+    {
+        var allocated = await db.CommissionPaymentAllocations.AsNoTracking()
+            .Where(a => a.CommissionPaymentId == commissionPaymentId).SumAsync(a => a.Amount, ct);
+        var reversed = await db.CommissionAllocationReversals.AsNoTracking()
+            .Where(r => r.CommissionPaymentId == commissionPaymentId).SumAsync(r => r.Amount, ct);
+        return allocated - reversed;
+    }
 
     /// <summary>Effective amount still owed by the carrier on an entry: entry amount + adjustments − net allocations.</summary>
     public async Task<decimal> GetEntryOutstandingAsync(CommissionEntry entry, CancellationToken ct = default)
@@ -291,9 +361,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     /// <summary>Unapplied cash on a carrier payment: amount received minus net allocations against entries.</summary>
     public async Task<decimal> GetUnappliedAsync(CommissionPayment payment, CancellationToken ct = default)
     {
-        var allocated = await db.CommissionPaymentAllocations.AsNoTracking()
-            .Where(a => a.CommissionPaymentId == payment.Id && a.ReversedAtUtc == null)
-            .SumAsync(a => a.Amount, ct);
+        var allocated = await GetAllocatedNetForPaymentAsync(payment.Id, ct);
         return MoneyRules.Round(payment.Amount - allocated);
     }
 
@@ -384,11 +452,22 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     {
         if (string.IsNullOrWhiteSpace(reason)) throw new BusinessException("A reason is required to reverse an allocation.");
         using var tx = db.BeginTransaction();
+        var peek = await db.CommissionPaymentAllocations.AsNoTracking()
+            .Where(a => a.Id == allocationId).Select(a => new { a.CommissionEntryId }).FirstOrDefaultAsync(ct)
+            ?? throw new BusinessException("Commission allocation was not found.");
+        await db.LockCommissionEntryRowAsync(peek.CommissionEntryId, ct);
         var allocation = await Guard.RequireFound(
             db.CommissionPaymentAllocations.FirstOrDefaultAsync(a => a.Id == allocationId, ct), "Commission allocation");
-        await db.LockCommissionEntryRowAsync(allocation.CommissionEntryId, ct);
         await db.Entry(allocation).ReloadAsync(ct);
-        if (allocation.ReversedAtUtc is not null) throw new BusinessException("This allocation has already been reversed.");
+        var remainingNet = await GetAllocationNetAsync(allocation.Id, ct);
+        if (remainingNet <= 0) throw new BusinessException("This allocation has already been fully reversed.");
+        db.CommissionAllocationReversals.Add(new CommissionAllocationReversal
+        {
+            TenantId = allocation.TenantId, AllocationId = allocation.Id,
+            CommissionEntryId = allocation.CommissionEntryId, CommissionPaymentId = allocation.CommissionPaymentId,
+            Amount = MoneyRules.Round(remainingNet), CurrencyCode = allocation.CurrencyCode,
+            Reason = reason, ReversedByUserId = tenant.UserId
+        });
         allocation.ReversedAtUtc = DateTime.UtcNow;
         allocation.ReversedByUserId = tenant.UserId;
         allocation.ReversalReason = reason;
@@ -415,6 +494,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     {
         var entries = await db.CommissionEntries.AsNoTracking().ToListAsync(ct);
         var allocations = await db.CommissionPaymentAllocations.AsNoTracking().ToListAsync(ct);
+        var reversals = await db.CommissionAllocationReversals.AsNoTracking().ToListAsync(ct);
         var payments = await db.CommissionPayments.AsNoTracking().ToListAsync(ct);
         var result = new Dictionary<string, CommissionSummary>();
 
@@ -431,11 +511,13 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
             if (e.Status == CommissionStatus.Pending) s.Pending += e.Amount;
             if (e.Status == CommissionStatus.Payable) s.Payable += e.Amount;
         }
-        foreach (var a in allocations)
+        foreach (var a in allocations) For(a.CurrencyCode).Paid += a.Amount;
+        foreach (var r in reversals)
         {
-            var s = For(a.CurrencyCode);
-            if (a.ReversedAtUtc is null) s.Paid += a.Amount;
-            else s.ClawbackRecoverable += a.Amount;
+            var s = For(r.CurrencyCode);
+            s.Paid -= r.Amount;               // net allocated
+            s.ClawbackRecoverable += r.Amount; // cash previously applied, now recoverable/unapplied
+            s.GrossReversed += r.Amount;
         }
         foreach (var p in payments) For(p.CurrencyCode).Received += p.Amount;
         foreach (var (currency, s) in result)
@@ -455,5 +537,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         public decimal Received;
         public decimal Unapplied;
         public decimal ClawbackRecoverable;
+        /// <summary>Total reversal-record amounts (= ClawbackRecoverable; kept explicit for report reconciliation).</summary>
+        public decimal GrossReversed;
     }
 }

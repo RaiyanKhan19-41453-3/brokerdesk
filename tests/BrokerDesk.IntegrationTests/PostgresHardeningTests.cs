@@ -440,41 +440,112 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceType == nameof(Payment) && l.ReferenceId == payment.Id && l.Type == LedgerEntryType.PremiumReversal));
     }
 
+    /// <summary>
+    /// Deterministic endorsement-first interleaving: a test transaction holds the policy row
+    /// lock and applies the endorsement uncommitted; recognition (separate scope) is started
+    /// and MUST block on the policy lock (verified via pg_locks); the endorsement then commits,
+    /// releasing recognition to read the NEW policy state. Assertions run immediately after the
+    /// race with NO further recognition — a stale-read implementation would store the old
+    /// commissionable premium (100,000 vs the endorsed 200,000) on the principal entry.
+    /// </summary>
     [Fact]
-    public async Task RecognitionRacingEndorsement_ConvergesToCurrentAttribution()
+    public async Task RecognitionAfterEndorsementCommit_UsesPostEndorsementPolicyState()
     {
         RequirePostgres();
-        var policy = await FreshPolicyAsync(100000m); // F=15,000 initially
+        var policy = await FreshPolicyAsync(100000m);
         var s0 = TenantScope();
         var p1 = await s0.Payments.RecordAsync(new PaymentRecordInput(
             policy.CustomerId, policy.Id, 50000m, "BDT", PaymentMethod.BankTransfer, "PG-RYE-1", DateTime.UtcNow.AddDays(-1), null, Guid.NewGuid().ToString("N")));
 
-        await RunConcurrent(2, async i =>
+        // Test transaction: lock policy row, apply endorsement (uncommitted).
+        var endorseScope = TenantScope();
+        await using var endorseTx = endorseScope.Db.BeginTransaction();
+        await endorseScope.Db.LockPolicyRowAsync(policy.Id);
+        var tracked = await endorseScope.Db.Policies.Include(p => p.Endorsements).FirstAsync(p => p.Id == policy.Id);
+        tracked.Premium += 100000m;
+        tracked.CommissionablePremium += 100000m;
+        tracked.UpdatedAtUtc = DateTime.UtcNow;
+        endorseScope.Db.PolicyEndorsements.Add(new PolicyEndorsement
         {
-            var s = TenantScope();
-            if (i == 0)
-            {
-                var payment = await s.Db.Payments.FirstAsync(p => p.Id == p1.Id);
-                return await s.Commissions.RecognizeForPaymentAsync(payment);
-            }
-            var svc = s.Provider.GetRequiredService<ProposalPolicyService>();
-            await svc.AddEndorsementAsync(policy.Id, "Limit increase", "pg race endorsement", 100000m, "BDT", DateTime.UtcNow);
-            return null;
+            TenantId = policy.TenantId, PolicyId = policy.Id, Type = "Limit increase",
+            Description = "pg deterministic endorsement", AdditionalPremium = 100000m, CurrencyCode = "BDT",
+            EffectiveDateUtc = DateTime.UtcNow, CreatedByUserId = Ids.AgentAUserId
         });
+        await endorseScope.Db.SaveChangesAsync();
 
-        // Complete the premium under the endorsed terms; recognition of p2 rebalances everything
-        // to the CURRENT premium/commissionable terms (F = 30,000 on 200,000).
-        var s2 = TenantScope();
-        var p2 = await s2.Payments.RecordAsync(new PaymentRecordInput(
-            policy.CustomerId, policy.Id, 150000m, "BDT", PaymentMethod.BankTransfer, "PG-RYE-2", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
-        await s2.Commissions.RecognizeForPaymentAsync(p2);
+        // Recognition on a dedicated thread (no sync-context capture): must block on the policy lock.
+        using var recognitionDone = new ManualResetEventSlim(false);
+        CommissionEntry? principal = null;
+        Exception? recognitionError = null;
+        var recognitionThread = new Thread(() =>
+        {
+            try
+            {
+                var s = TenantScope();
+                var payment = s.Db.Payments.FirstAsync(p => p.Id == p1.Id).GetAwaiter().GetResult();
+                principal = s.Commissions.RecognizeForPaymentAsync(payment).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) { recognitionError = ex; }
+            finally { recognitionDone.Set(); }
+        });
+        recognitionThread.Start();
+
+        // Deterministic coordination: wait until PostgreSQL reports OUR database's tuple-lock waiter.
+        var assertDb = await AdminDbAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var waiting = 0;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (recognitionDone.IsSet) break;
+            waiting = await assertDb.Database.SqlQuery<int>(
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName}")
+                .FirstAsync();
+            if (waiting >= 1) break;
+            await Task.Delay(50);
+        }
+        var activity = string.Empty;
+        if (waiting < 1)
+        {
+            var rows = await assertDb.Database.SqlQuery<string>(
+                $"SELECT COALESCE(state,'') || '|' || COALESCE(wait_event_type,'') || '|' || COALESCE(wait_event,'') || '|' || left(query, 60) AS \"Value\" FROM pg_stat_activity WHERE datname = {_databaseName} AND pid <> pg_backend_pid()")
+                .ToListAsync();
+            activity = string.Join(" ;; ", rows);
+        }
+        Assert.True(waiting >= 1,
+            $"Recognition did not block on the policy lock held by the endorsement transaction (waiting={waiting}, done={recognitionDone.IsSet}, error={recognitionError?.Message}, activity=[{activity}]).");
+
+        await endorseTx.CommitAsync(); // endorsement commits first; recognition now reads new state
+        Assert.True(recognitionDone.Wait(TimeSpan.FromSeconds(30)), "Recognition did not complete after endorsement commit.");
+        Assert.Null(recognitionError);
+
+        var fresh = await AdminDbAsync();
+        var storedPrincipal = await fresh.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == p1.Id && c.ReversesEntryId == null);
+        Assert.Equal(200000m, storedPrincipal.CommissionablePremium); // <- fails on stale pre-lock reads (100,000)
+        Assert.Equal(200000m, (await fresh.Policies.AsNoTracking().FirstAsync(p => p.Id == policy.Id)).Premium);
+        Assert.Equal(7500m, storedPrincipal.Amount); // 30,000 x 50k/200k under endorsed terms (product default 15% of 200k)
+        Assert.Equal(7500m, await fresh.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.NotNull(principal);
+        Assert.Equal(storedPrincipal.Id, principal!.Id);
+    }
+
+    /// <summary>Inverse ordering (recognition fully completes before endorsement starts): attribution snapshot uses pre-endorsement terms.</summary>
+    [Fact]
+    public async Task RecognitionBeforeEndorsement_UsesPreEndorsementSnapshot()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var p1 = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 50000m, "BDT", PaymentMethod.BankTransfer, "PG-RYE-INV-1", DateTime.UtcNow.AddDays(-1), null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(p1);
+
+        var svc = s0.Provider.GetRequiredService<ProposalPolicyService>();
+        await svc.AddEndorsementAsync(policy.Id, "Limit increase", "pg inverse endorsement", 100000m, "BDT", DateTime.UtcNow);
 
         var db = await AdminDbAsync();
-        Assert.Equal(30000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
-        decimal NetFor(Guid pid) => db.CommissionEntries.AsNoTracking().Where(c => c.PaymentId == pid).ToList().Sum(c => c.Amount);
-        Assert.Equal(7500m, NetFor(p1.Id));   // 30,000 × 50k/200k
-        Assert.Equal(22500m, NetFor(p2.Id));  // remainder to cap
-        Assert.Equal(200000m, (await db.Policies.AsNoTracking().FirstAsync(p => p.Id == policy.Id)).Premium);
+        var principal = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == p1.Id && c.ReversesEntryId == null);
+        Assert.Equal(100000m, principal.CommissionablePremium); // snapshot at recognition time
+        Assert.Equal(7500m, principal.Amount);
     }
 
     [Fact]
@@ -507,5 +578,80 @@ public class PostgresHardeningTests : IDisposable
             .SumAsync(l => l.Amount);
         Assert.Equal(0m, ledgerNet);
         Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceId == p1.Id && l.Type == LedgerEntryType.PremiumReversal));
+    }
+
+    [Fact]
+    public async Task ConcurrentDoubleReversal_OnlyOneFullReversalRecorded()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-DREV-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment);
+        var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-DREV-C1", null);
+        var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+
+        var outcomes = await RunConcurrent(2, async _ =>
+        {
+            var s = TenantScope();
+            try { await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg double reversal race"); return true; }
+            catch (BusinessException) { return false; }
+            catch (DbUpdateConcurrencyException) { return false; }
+        });
+        Assert.Single(outcomes, o => o);
+
+        var db = await AdminDbAsync();
+        var reversals = await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).ToListAsync();
+        Assert.Equal(15000m, reversals.Sum(r => r.Amount)); // exactly one full reversal, never twice
+        Assert.Equal(15000m, (await db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.Id == allocation.Id)).Amount); // original preserved
+        Assert.Equal(0m, await TenantScope().Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        Assert.Equal(15000m, await TenantScope().Commissions.GetUnappliedAsync(carrierPayment));
+    }
+
+    [Fact]
+    public async Task PartialReversalRacingRebalance_VoidConvergesExactlyOnce()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-PRR-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment);
+        var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-PRR-C1", null);
+        var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+
+        // Manual full reversal races the void-triggered rebalance (which also reverses the allocation).
+        // Entry lock serialises them; total reversal records must sum to exactly the allocation once.
+        await RunConcurrent(2, async i =>
+        {
+            var s = TenantScope();
+            try
+            {
+                if (i == 0) await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg manual reversal race");
+                else await s.Payments.VoidAsync(payment.Id, "pg void race");
+                return true;
+            }
+            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
+            {
+                return false;
+            }
+        });
+
+        // Converge: void must eventually apply (retry once if it lost the race legitimately).
+        var db1 = await AdminDbAsync();
+        if ((await db1.Payments.AsNoTracking().FirstAsync(p => p.Id == payment.Id)).Status == PaymentStatus.Recorded)
+        {
+            var sRetry = TenantScope();
+            await sRetry.Payments.VoidAsync(payment.Id, "pg void race retry");
+        }
+
+        var db = await AdminDbAsync();
+        var reversals = await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).ToListAsync();
+        Assert.Equal(15000m, reversals.Sum(r => r.Amount));
+        Assert.Equal(0m, await TenantScope().Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        Assert.Equal(0m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.Equal(15000m, await TenantScope().Commissions.GetUnappliedAsync(carrierPayment));
+        Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceId == payment.Id && l.Type == LedgerEntryType.PremiumReversal));
     }
 }
