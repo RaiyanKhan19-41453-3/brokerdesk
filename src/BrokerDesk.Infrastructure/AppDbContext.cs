@@ -193,19 +193,32 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(c => new { c.TenantId, c.Status });
             b.HasMany(c => c.History).WithOne().HasForeignKey(h => h.ClaimId);
         });
+        builder.Entity<CommissionPayment>(b => b.HasIndex(p => new { p.Id, p.TenantId }).IsUnique());
+        builder.Entity<CommissionEntry>(b => b.HasIndex(c => new { c.Id, c.TenantId }).IsUnique());
         builder.Entity<CommissionPaymentAllocation>(b =>
         {
             b.HasIndex(a => a.CommissionPaymentId);
             b.HasIndex(a => a.CommissionEntryId);
-            b.HasOne(a => a.CommissionPayment).WithMany(p => p.Allocations).HasForeignKey(a => a.CommissionPaymentId);
-            b.HasOne(a => a.CommissionEntry).WithMany().HasForeignKey(a => a.CommissionEntryId);
+            b.HasIndex(a => new { a.Id, a.CommissionEntryId, a.CommissionPaymentId, a.TenantId }).IsUnique();
+            b.ToTable(t => t.HasCheckConstraint("CK_Allocations_Amount_Positive", "\"Amount\" > 0"));
+            b.HasOne(a => a.CommissionPayment).WithMany(p => p.Allocations)
+                .HasForeignKey(a => new { a.CommissionPaymentId, a.TenantId })
+                .HasPrincipalKey(p => new { p.Id, p.TenantId });
+            b.HasOne(a => a.CommissionEntry).WithMany()
+                .HasForeignKey(a => new { a.CommissionEntryId, a.TenantId })
+                .HasPrincipalKey(c => new { c.Id, c.TenantId });
         });
         builder.Entity<TenantSequence>(b => b.HasIndex(s => new { s.TenantId, s.SequenceName }).IsUnique());
         builder.Entity<CommissionAllocationReversal>(b =>
         {
             b.HasIndex(r => r.AllocationId);
             b.HasIndex(r => r.CommissionEntryId);
-            b.HasOne(r => r.Allocation).WithMany().HasForeignKey(r => r.AllocationId);
+            // The reversal's denormalised entry/payment/tenant identifiers must agree with the
+            // referenced allocation — enforced by the database, not just application logic.
+            b.ToTable(t => t.HasCheckConstraint("CK_Reversals_Amount_Positive", "\"Amount\" > 0"));
+            b.HasOne(r => r.Allocation).WithMany()
+                .HasForeignKey(r => new { r.AllocationId, r.CommissionEntryId, r.CommissionPaymentId, r.TenantId })
+                .HasPrincipalKey(a => new { a.Id, a.CommissionEntryId, a.CommissionPaymentId, a.TenantId });
         });
         builder.Entity<CommissionEntry>(b => b.HasIndex(c => c.ReversesEntryId));
         builder.Entity<Notification>(b =>

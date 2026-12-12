@@ -581,6 +581,193 @@ public class PostgresHardeningTests : IDisposable
     }
 
     [Fact]
+    public async Task AllocationReversalConstraints_ReversedByDatabase()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-CONSTRAINT-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment);
+        var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-CONSTRAINT-C1", null);
+        var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+
+        async Task AssertRejectedAsync(string label, CommissionAllocationReversal bad)
+        {
+            var scope = TenantScope();
+            scope.Db.CommissionAllocationReversals.Add(bad);
+            var rejected = false;
+            try { await scope.Db.SaveChangesAsync(); }
+            // Database FK/check violations surface as DbUpdateException; the cross-tenant case is
+            // additionally stopped earlier by write-side tenant validation. Either layer rejecting
+            // is correct — but the row must not persist (asserted by the caller).
+            catch (Exception ex) when (ex is DbUpdateException or InvalidOperationException) { rejected = true; }
+            Assert.True(rejected, $"{label}: reversal was not rejected");
+            scope.Db.ChangeTracker.Clear();
+        }
+
+        CommissionAllocationReversal Bad(Guid allocationId, Guid entryId, Guid paymentId, Guid tenantId, decimal amount) => new()
+        {
+            TenantId = tenantId, AllocationId = allocationId, CommissionEntryId = entryId,
+            CommissionPaymentId = paymentId, Amount = amount, CurrencyCode = "BDT", Reason = "constraint probe"
+        };
+
+        await AssertRejectedAsync("nonexistent allocation", Bad(Guid.NewGuid(), allocation.CommissionEntryId, allocation.CommissionPaymentId, Ids.TenantA, 100m));
+        await AssertRejectedAsync("entry mismatch", Bad(allocation.Id, Guid.NewGuid(), allocation.CommissionPaymentId, Ids.TenantA, 100m));
+        await AssertRejectedAsync("payment mismatch", Bad(allocation.Id, allocation.CommissionEntryId, Guid.NewGuid(), Ids.TenantA, 100m));
+        await AssertRejectedAsync("cross-tenant", Bad(allocation.Id, allocation.CommissionEntryId, allocation.CommissionPaymentId, Ids.TenantB, 100m));
+        await AssertRejectedAsync("zero amount", Bad(allocation.Id, allocation.CommissionEntryId, allocation.CommissionPaymentId, Ids.TenantA, 0m));
+        await AssertRejectedAsync("negative amount", Bad(allocation.Id, allocation.CommissionEntryId, allocation.CommissionPaymentId, Ids.TenantA, -500m));
+
+        var db = await AdminDbAsync();
+        Assert.Equal(0, await db.CommissionAllocationReversals.CountAsync(r => r.AllocationId == allocation.Id));
+        // And a valid reversal is accepted by the same schema.
+        var okScope = TenantScope();
+        okScope.Db.CommissionAllocationReversals.Add(Bad(allocation.Id, allocation.CommissionEntryId, allocation.CommissionPaymentId, Ids.TenantA, 100m));
+        await okScope.Db.SaveChangesAsync();
+        Assert.Equal(100m, await okScope.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+    }
+
+    [Fact]
+    public async Task PartialClawbackRacingCarrierAllocation_ExactTotalsEitherOrder()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-PCRA-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment);
+        var firstCarrier = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-PCRA-C1", null);
+        var catalog = s0.Provider.GetRequiredService<CatalogService>();
+        await catalog.CreateAgreementAsync(new CommissionAgreement
+        {
+            TenantId = Ids.TenantA, CarrierId = policy.CarrierId, Type = CommissionType.Percentage,
+            Percent = 10m, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
+        });
+
+        await RunConcurrent(2, async i =>
+        {
+            var s = TenantScope();
+            if (i == 0)
+            {
+                var pmt = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+                await s.Commissions.RecognizeForPaymentAsync(pmt);
+                return "rebalanced";
+            }
+            await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 5000m, "BDT", DateTime.UtcNow, "PG-PCRA-C2", null);
+            return "allocated";
+        });
+
+        var db = await AdminDbAsync();
+        var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
+        var scope = TenantScope();
+        Assert.Equal(10000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.Equal(10000m, await scope.Commissions.GetAllocatedNetAsync(entry.Id));
+        Assert.Equal(5000m, await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.CommissionEntryId == entry.Id).SumAsync(r => r.Amount));
+        Assert.Equal(20000m, await db.CommissionPayments.AsNoTracking().Where(p => p.CarrierId == policy.CarrierId).SumAsync(p => p.Amount));
+        Assert.Equal(10000m, await scope.Commissions.GetUnappliedAsync(firstCarrier) + await scope.Commissions.GetUnappliedAsync(
+            await db.CommissionPayments.AsNoTracking().FirstAsync(p => p.CarrierId == policy.CarrierId && p.Id != firstCarrier.Id)));
+        _ = firstCarrier;
+    }
+
+    [Fact]
+    public async Task PartialReversalRacingRebalance_TotalReversalExact()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-PRRB-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment);
+        var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-PRRB-C1", null);
+        var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+        var catalog = s0.Provider.GetRequiredService<CatalogService>();
+        await catalog.CreateAgreementAsync(new CommissionAgreement
+        {
+            TenantId = Ids.TenantA, CarrierId = policy.CarrierId, Type = CommissionType.Percentage,
+            Percent = 10m, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
+        });
+
+        await RunConcurrent(2, async i =>
+        {
+            var s = TenantScope();
+            try
+            {
+                if (i == 0)
+                {
+                    var pmt = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+                    await s.Commissions.RecognizeForPaymentAsync(pmt);
+                    return true;
+                }
+                await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg partial race manual reversal");
+                return true;
+            }
+            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
+            {
+                return false;
+            }
+        });
+
+        // Converge with a final recognition if the manual reversal won the race entirely.
+        var sFinal = TenantScope();
+        var finalPayment = await sFinal.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+        await sFinal.Commissions.RecognizeForPaymentAsync(finalPayment);
+
+        var db = await AdminDbAsync();
+        var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
+        var totalReversed = await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount);
+        var netAllocated = await TenantScope().Commissions.GetAllocatedNetAsync(entry.Id);
+        Assert.Equal(10000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.True(totalReversed >= 5000m && totalReversed <= 15000m, $"total reversed {totalReversed} out of bounds");
+        Assert.Equal(15000m - totalReversed, netAllocated);
+        Assert.True(netAllocated <= 10000m || netAllocated == 0m);
+        Assert.Equal(totalReversed, await TenantScope().Commissions.GetUnappliedAsync(carrierPayment));
+    }
+
+    [Fact]
+    public async Task PartialThenFullAndIncrease_SequentialExactAccountingOnPostgres()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s = TenantScope();
+        var catalog = s.Provider.GetRequiredService<CatalogService>();
+        var payment = await s.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-PTF-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s.Commissions.RecognizeForPaymentAsync(payment);
+        var carrierPayment = await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-PTF-C1", null);
+        var allocation = await s.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+
+        async Task SetPercent(decimal percent)
+        {
+            await catalog.CreateAgreementAsync(new CommissionAgreement
+            {
+                TenantId = Ids.TenantA, CarrierId = policy.CarrierId, Type = CommissionType.Percentage,
+                Percent = percent, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
+            });
+            var pmt = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+            await s.Commissions.RecognizeForPaymentAsync(pmt);
+        }
+
+        await SetPercent(10m);
+        Assert.Equal(5000m, await s.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(10000m, await s.Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+
+        // Manual reversal of the remaining net (full-remainder), then try again: second must fail.
+        await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg partial-then-full manual");
+        Assert.Equal(15000m, await s.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(0m, await s.Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        var ex = await Assert.ThrowsAsync<BusinessException>(() => s.Commissions.ReverseAllocationAsync(allocation.Id, "again"));
+        Assert.Contains("fully reversed", ex.Message);
+
+        // Entitlement increase does not resurrect reversed cash.
+        await SetPercent(12m);
+        Assert.Equal(12000m, await s.Db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.Equal(0m, await s.Commissions.GetAllocatedNetAsync(allocation.CommissionEntryId));
+        Assert.Equal(15000m, await s.Db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(15000m, await s.Commissions.GetUnappliedAsync(carrierPayment));
+    }
+
+    [Fact]
     public async Task ConcurrentDoubleReversal_OnlyOneFullReversalRecorded()
     {
         RequirePostgres();

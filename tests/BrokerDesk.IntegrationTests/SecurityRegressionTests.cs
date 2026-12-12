@@ -688,6 +688,119 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task PlatformAdmin_ValidDatabaseRole_Allowed()
+    {
+        var pa = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        var response = await pa.GetAsync("/Tenants");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task DemotedPlatformAdministrator_StaleSession_DeniedTenants()
+    {
+        var paClient = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(paClient, "/Tenants/Create");
+        try
+        {
+            await DemotePlatformAdminWithoutStampBumpAsync();
+
+            var list = await paClient.GetAsync("/Tenants");
+            Assert.Equal(HttpStatusCode.Redirect, list.StatusCode);
+            Assert.Contains("/Account/AccessDenied", list.Headers.Location!.ToString());
+
+            var create = await paClient.PostAsync("/Tenants/Create", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["Name"] = "Forged Agency", ["Slug"] = "forged-agency-" + Guid.NewGuid().ToString("N")[..6],
+                ["CurrencyCode"] = "BDT", ["TimeZoneId"] = "Asia/Dhaka", ["DefaultTaxRatePercent"] = "0",
+                ["RenewalReminderDays"] = "30,15,7,0", ["__RequestVerificationToken"] = token
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, create.StatusCode);
+            Assert.Contains("/Account/AccessDenied", create.Headers.Location!.ToString());
+            await using var db = await AdminDbAsync();
+            Assert.False(await db.Tenants.AnyAsync(t => t.Name == "Forged Agency"));
+
+            var toggleToken = token;
+            var toggle = await paClient.PostAsync($"/Tenants/ToggleActive/{_ids.TenantB}", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["__RequestVerificationToken"] = toggleToken
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, toggle.StatusCode);
+            Assert.Contains("/Account/AccessDenied", toggle.Headers.Location!.ToString());
+            Assert.True((await db.Tenants.AsNoTracking().FirstAsync(t => t.Id == _ids.TenantB)).IsActive);
+        }
+        finally { await RestorePlatformAdminAsync(); }
+    }
+
+    [Fact]
+    public async Task DeactivatedOrLockedPlatformAdministrator_StaleSession_Denied()
+    {
+        var paClient = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        try
+        {
+            await using (var db = await AdminDbAsync())
+            {
+                var pa = await db.Users.FirstAsync(u => u.Id == _ids.PlatformAdminUserId);
+                pa.LockoutEnd = DateTimeOffset.UtcNow.AddHours(2);
+                await db.SaveChangesAsync();
+            }
+            var lockedList = await paClient.GetAsync("/Tenants");
+            Assert.Equal(HttpStatusCode.Redirect, lockedList.StatusCode);
+            Assert.Contains("/Account/AccessDenied", lockedList.Headers.Location!.ToString());
+
+            await using (var db = await AdminDbAsync())
+            {
+                var pa = await db.Users.FirstAsync(u => u.Id == _ids.PlatformAdminUserId);
+                pa.LockoutEnd = null;
+                pa.IsActive = false;
+                await db.SaveChangesAsync();
+            }
+            var inactiveList = await paClient.GetAsync("/Tenants");
+            Assert.Equal(HttpStatusCode.Redirect, inactiveList.StatusCode);
+            // Denied either way: the DB-authoritative handler fails the still-present principal
+            // on this request (AccessDenied), and the middleware's sign-out clears the cookie so
+            // subsequent requests challenge to Login.
+            var inactiveLocation = inactiveList.Headers.Location!.ToString();
+            Assert.True(inactiveLocation.Contains("/Account/Login") || inactiveLocation.Contains("/Account/AccessDenied"),
+                $"Expected denial redirect, got {inactiveLocation}");
+        }
+        finally { await RestorePlatformAdminAsync(); }
+    }
+
+    [Fact]
+    public async Task AgencyUsers_CannotAccessTenantManagement()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var list = await owner.GetAsync("/Tenants");
+        Assert.Equal(HttpStatusCode.Redirect, list.StatusCode);
+        Assert.Contains("/Account/AccessDenied", list.Headers.Location!.ToString());
+
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(owner, "/Account/Profile");
+        var create = await owner.PostAsync("/Tenants/Create", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["Name"] = "Owner Forged Agency", ["Slug"] = "owner-forged-" + Guid.NewGuid().ToString("N")[..6],
+            ["CurrencyCode"] = "BDT", ["TimeZoneId"] = "Asia/Dhaka", ["DefaultTaxRatePercent"] = "0",
+            ["RenewalReminderDays"] = "30,15,7,0", ["__RequestVerificationToken"] = token
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, create.StatusCode);
+        Assert.Contains("/Account/AccessDenied", create.Headers.Location!.ToString());
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.False(await db.Tenants.AnyAsync(t => t.Name == "Owner Forged Agency"));
+        }
+
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+        var adminToken = await HttpTestHelpers.AntiforgeryTokenAsync(admin, "/UsersAdmin");
+        var toggle = await admin.PostAsync($"/Tenants/ToggleActive/{_ids.TenantA}", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["__RequestVerificationToken"] = adminToken
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, toggle.StatusCode);
+        Assert.Contains("/Account/AccessDenied", toggle.Headers.Location!.ToString());
+        await using var assertDb = await AdminDbAsync();
+        Assert.True((await assertDb.Tenants.AsNoTracking().FirstAsync(t => t.Id == _ids.TenantA)).IsActive);
+    }
+
+    [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {
         using var factory = new BrokerDeskTestFactory();

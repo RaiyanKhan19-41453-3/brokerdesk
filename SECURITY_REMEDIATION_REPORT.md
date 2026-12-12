@@ -237,6 +237,33 @@ The round-4 test re-recognized a second payment before asserting, masking any st
 - PostgreSQL suites repeated consecutively without flakes (after fixing the held-lock test's lock-wait detection: row-lock waits surface as `transactionid` waits in `pg_locks`)
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49001152533 on `7918a5c` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 17. Round-6 addendum — DB-authoritative platform authorization, partial-reversal reporting & relational integrity
+
+### 17.1 Stale platform-admin claims in tenant management — FIXED AND TESTED
+`TenantsController` was gated by a claims-based `RequireRole` policy while user administration had moved to DB-reloaded actors. **Fix:** centralized `CurrentPlatformAdministratorRequirement` + handler (scoped, read-only): every `PlatformAdminOnly` evaluation reloads the user (active + not locked out) and their **current database roles**; claims are used only to locate the user id. `TenantContextMiddleware` likewise derives platform-admin/customer flags from database roles, so the EF filter bypass is DB-authoritative too. Account-creation tenant selection in `UsersAdminController.Create` now happens **after** actor reload (foreign tenant IDs from non-platform actors are rejected; claims are only a lock-key hint). Tests over real HTTP with deliberately stale sessions (demotion/lockout/deactivation applied directly in DB without stamp bumps): demoted PA denied on list/create/toggle with no tenant created or toggled; locked-out PA denied (AccessDenied via handler); deactivated PA denied (handler AccessDenied on first request, cookie cleared by middleware thereafter); agency owner/admin tenant-management attempts denied; valid PA still lists/creates/agencies end-to-end (provisioning test).
+
+### 17.2 Partial-allocation reporting — FIXED AND TESTED
+The commission statement previously keyed allocation state off `ReversedAtUtc` (null for partial reversals), displaying gross as applied. Statement now shows **gross / reversed / net** per allocation with explicit states (Applied / Partially reversed / Fully reversed), net per entry and net+unapplied per carrier payment. Consumer audit (`CommissionPaymentAllocations`, `ReversedAtUtc`, `GetAllocatedNetAsync`, `GetUnappliedAsync`, `CommissionAllocationReversals`): all calculations already net-based (summary Paid = Σallocations − Σreversals; dashboard/reports consume the summary); no remaining gross-as-net consumers found.
+
+### 17.3 Database-level reversal integrity — FIXED AND TESTED (PostgreSQL)
+Composite foreign keys now enforce that a reversal's `(AllocationId, CommissionEntryId, CommissionPaymentId, TenantId)` matches the referenced allocation (and allocation→payment/entry tenant consistency), plus `Amount > 0` check constraints on allocations and reversals (migration `AllocationIntegrityConstraints`, applies cleanly to the existing database with allocation history). PG tests prove the database itself rejects: nonexistent allocation, entry mismatch, payment mismatch, cross-tenant references (also stopped earlier by write-side validation), and zero/negative amounts — while a valid reversal persists.
+
+### 17.4 Partial-clawback concurrency — FIXED AND TESTED (PostgreSQL)
+New barrier-released tests on independent contexts: partial clawback racing carrier allocation (exact totals either order: earned 10,000, net allocated 10,000, reversals 5,000, unapplied 10,000 of 20,000 received); partial clawback racing another rebalance (total reversals exactly 15,000 across both writers, never double-counted); concurrent double manual reversal (exactly one full reversal recorded); partial→full manual reversal then repeat attempt rejected; entitlement increase does not resurrect reversed cash. The existing carrier over-allocation test now asserts exact totals (2 recorded, 24,000 received, 15,000 net, 9,000 unapplied).
+
+### 17.5 Recognition-vs-endorsement test — FIXED AND TESTED
+Rewritten with a held policy-lock transaction: recognition on a dedicated thread is *proven* blocked (pg_locks/pg_stat_activity coordination on our database — row-lock waits surface as `transactionid` waits) before the endorsement commits; assertions run immediately on a fresh context (stored principal carries the endorsed 200,000 commissionable premium; a stale-read implementation stores 100,000 and fails). Inverse ordering asserts the pre-endorsement snapshot. No secondary recognition masks the result.
+
+### Round-6 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 97 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 17) · E2E 5 ✅ — **121 total**, zero warnings verified from build output; PostgreSQL suites repeated consecutively without flakes
+- Migrations verified on fresh DB (suites) and on the existing development DB with allocation history
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 6)
+Actor-TOCTOU mid-request interleaving remains structurally addressed (reload-after-lock) with sequential stale-session proof (§15.5) rather than externally forced interleaving; recognition exhaustion verification uses the shared attribution helper rather than forced triple-conflict injection (§16.2). No production-readiness/compliance claim.
+
 ### Remaining limitations (round 5)
 Retry-exhaustion path verified via the shared verification helper rather than forced triple-conflict injection (§16.2); actor-TOCTOU mid-request interleaving remains structurally addressed, not externally provable (§15.5); concurrency proven functionally, not load-tested. No production-readiness/compliance claim.
 

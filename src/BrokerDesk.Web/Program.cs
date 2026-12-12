@@ -64,10 +64,14 @@ builder.Services.ConfigureApplicationCookie(options =>
     options.Cookie.SameSite = SameSiteMode.Lax;
 });
 
+builder.Services.AddScoped<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, BrokerDesk.Web.Authorization.CurrentPlatformAdministratorHandler>();
+
 // ---- Authorization policies ----
 builder.Services.AddAuthorization(options =>
 {
-    options.AddPolicy("PlatformAdminOnly", p => p.RequireRole(RoleNames.PlatformAdministrator));
+    // Database-authoritative: evaluated against current Identity roles on every request,
+    // never from (potentially stale) cookie claims. See Authorization/PlatformAdminAuthorization.cs.
+    options.AddPolicy("PlatformAdminOnly", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentPlatformAdministratorRequirement()));
     options.AddPolicy("AgencyOwnerOrAdmin", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator));
     options.AddPolicy("StaffOnly", p => p.RequireRole(RoleNames.Staff));
     options.AddPolicy("FinanceAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer));

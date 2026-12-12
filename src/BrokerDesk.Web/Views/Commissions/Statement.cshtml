@@ -20,7 +20,13 @@ else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Da
 else { foreach (var p in payments) { var applied = allocations.Where(a => a.CommissionPaymentId == p.Id).Sum(a => a.Amount) - reversals.Where(r => r.CommissionPaymentId == p.Id).Sum(r => r.Amount); <div>@Fmt.Money(p.Amount, p.CurrencyCode) · @Fmt.Date(p.PaymentDateUtc) · @p.Reference <span class="muted small">(net allocated @Fmt.Money(applied, p.CurrencyCode) · unapplied @Fmt.Money(p.Amount - applied, p.CurrencyCode))</span></div> } }
 <h3>Allocations</h3>
 @if (allocations.Count == 0) { <p class="muted">No allocations recorded.</p> }
-else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Date</th><th>Payment ref</th><th>Entry policy</th><th>Amount</th><th>Status</th></tr></thead><tbody>
-@foreach (var a in allocations) { var pay = payments.FirstOrDefault(p => p.Id == a.CommissionPaymentId); var ent = entries.FirstOrDefault(e => e.Id == a.CommissionEntryId); <tr><td>@Fmt.Date(a.CreatedAtUtc)</td><td>@(pay?.Reference ?? a.CommissionPaymentId.ToString())</td><td>@(ent?.Policy?.Number ?? a.CommissionEntryId.ToString())</td><td>@Fmt.Money(a.Amount, a.CurrencyCode)</td><td>@(a.ReversedAtUtc.HasValue ? $"Reversed {Fmt.Date(a.ReversedAtUtc.Value)}" : "Applied")</td></tr> }
+else { <div class="table-wrap" style="box-shadow:none;"><table><thead><tr><th>Date</th><th>Payment ref</th><th>Entry policy</th><th>Gross allocated</th><th>Reversed</th><th>Net allocated</th><th>State</th></tr></thead><tbody>
+@foreach (var a in allocations) {
+    var pay = payments.FirstOrDefault(p => p.Id == a.CommissionPaymentId);
+    var ent = entries.FirstOrDefault(e => e.Id == a.CommissionEntryId);
+    var reversedAmt = reversals.Where(r => r.AllocationId == a.Id).Sum(r => r.Amount);
+    var netAmt = a.Amount - reversedAmt;
+    var state = netAmt <= 0m ? "Fully reversed" : reversedAmt > 0m ? "Partially reversed" : "Applied";
+    <tr><td>@Fmt.Date(a.CreatedAtUtc)</td><td>@(pay?.Reference ?? a.CommissionPaymentId.ToString())</td><td>@(ent?.Policy?.Number ?? a.CommissionEntryId.ToString())</td><td>@Fmt.Money(a.Amount, a.CurrencyCode)</td><td>@Fmt.Money(reversedAmt, a.CurrencyCode)</td><td>@Fmt.Money(netAmt, a.CurrencyCode)</td><td><span class="badge @(state == "Applied" ? "badge-ok" : state == "Partially reversed" ? "badge-warn" : "badge-bad")">@state</span></td></tr> }
 </tbody></table></div> }
 </div>

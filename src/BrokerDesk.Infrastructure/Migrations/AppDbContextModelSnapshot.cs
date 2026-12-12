@@ -272,7 +272,12 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasIndex("CommissionEntryId");
 
-                    b.ToTable("CommissionAllocationReversals");
+                    b.HasIndex("AllocationId", "CommissionEntryId", "CommissionPaymentId", "TenantId");
+
+                    b.ToTable("CommissionAllocationReversals", t =>
+                        {
+                            t.HasCheckConstraint("CK_Reversals_Amount_Positive", "\"Amount\" > 0");
+                        });
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.CommissionEntry", b =>
@@ -354,6 +359,9 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasIndex("ReversesEntryId");
 
+                    b.HasIndex("Id", "TenantId")
+                        .IsUnique();
+
                     b.HasIndex("TenantId", "Status", "CarrierId");
 
                     b.ToTable("CommissionEntries");
@@ -397,6 +405,9 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("Id", "TenantId")
+                        .IsUnique();
 
                     b.ToTable("CommissionPayments");
                 });
@@ -444,7 +455,17 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasIndex("CommissionPaymentId");
 
-                    b.ToTable("CommissionPaymentAllocations");
+                    b.HasIndex("CommissionEntryId", "TenantId");
+
+                    b.HasIndex("CommissionPaymentId", "TenantId");
+
+                    b.HasIndex("Id", "CommissionEntryId", "CommissionPaymentId", "TenantId")
+                        .IsUnique();
+
+                    b.ToTable("CommissionPaymentAllocations", t =>
+                        {
+                            t.HasCheckConstraint("CK_Allocations_Amount_Positive", "\"Amount\" > 0");
+                        });
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.Customer", b =>
@@ -1782,7 +1803,8 @@ namespace BrokerDesk.Infrastructure.Migrations
                 {
                     b.HasOne("BrokerDesk.Domain.CommissionPaymentAllocation", "Allocation")
                         .WithMany()
-                        .HasForeignKey("AllocationId")
+                        .HasForeignKey("AllocationId", "CommissionEntryId", "CommissionPaymentId", "TenantId")
+                        .HasPrincipalKey("Id", "CommissionEntryId", "CommissionPaymentId", "TenantId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
@@ -1811,13 +1833,15 @@ namespace BrokerDesk.Infrastructure.Migrations
                 {
                     b.HasOne("BrokerDesk.Domain.CommissionEntry", "CommissionEntry")
                         .WithMany()
-                        .HasForeignKey("CommissionEntryId")
+                        .HasForeignKey("CommissionEntryId", "TenantId")
+                        .HasPrincipalKey("Id", "TenantId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
                     b.HasOne("BrokerDesk.Domain.CommissionPayment", "CommissionPayment")
                         .WithMany("Allocations")
-                        .HasForeignKey("CommissionPaymentId")
+                        .HasForeignKey("CommissionPaymentId", "TenantId")
+                        .HasPrincipalKey("Id", "TenantId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
