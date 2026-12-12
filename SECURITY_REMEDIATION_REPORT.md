@@ -285,6 +285,30 @@ Snapshot audit found three genuinely redundant single-column indexes whose leadi
 - Fresh-DB migrations (suites) and existing-DB upgrade with allocation history (dev stack) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49008630722 on `81a514d` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 19. Round-8 addendum — complete authorization coverage, actor revalidation on financial writes, exact-outcome concurrency tests
+
+### 19.1 Every policy is now database-authoritative — FIXED AND TESTED
+Round 7 converted `PlatformAdminOnly`; five further policies still granted `PlatformAdministrator` (and agency roles) via cookie claims. All eight policies now use the single `CurrentDbRolesRequirement` + handler: claims identify the user id only; active/lockout state and intersecting roles are loaded from Identity storage per request (request-scoped cache keyed by user id in `HttpContext.Items`; fail-closed on any inability to establish current state). Middleware ordering (authentication → tenant context → authorization) already placed the handler after DB-derived tenant flags, so authorization and tenant filtering now agree by construction. Handler cache lifetime is one request — it cannot leak across users or requests, and sensitive user-administration operations additionally reload the actor after row locks (round 4/5), while financial POSTs (payment create/void, carrier payment) revalidate current DB authority via `FinanceActorGuard` immediately before mutating money. HTTP matrix tests now cover every policy with valid users, unauthorized roles, DB-demoted stale sessions (demotion without stamp bump), locked accounts, and denied POSTs verified to leave no database mutations. One drift found and corrected: `SalesAccess` was defined but wired to no endpoint while Quotations used broad `StaffOnly`; Quotations now uses `SalesAccess` (its intended sales workflow), which the matrix tests prove (finance/claims officers denied, agents allowed).
+
+Endpoint/policy map after round 8 (all handler-enforced): Tenants=PlatformAdminOnly; UsersAdmin+Aduit=AgencyOwnerOrAdmin; Customers/Carriers/Products/Proposals/Policies/Renewals/Documents/Notifications/Learning=StaffOnly; Payments/Commissions=FinanceAccess; Claims=ClaimsAccess; Quotations=SalesAccess; Portal=CustomerOnly; Reports=ReportsAccess. Stale-claim behaviours remaining by design: NAV display checks (`User.IsInRole` in Razor) are cosmetic only and never authorize; GET display lists in user administration use claims for option rendering while every POST revalidates from the database.
+
+### 19.2 Convergence-masking removed from concurrency tests — FIXED AND TESTED (PostgreSQL)
+Audit found four tests that caught broad exceptions and/or repaired state before asserting: concurrent voids (loser now captured and asserted to be the deterministic `BusinessException` "Only a recorded payment"), allocation-reversal race (now both operations must succeed under the entry lock, with branch-exact tuples), allocation-vs-rebalance (catch-and-retry removed; both operations must succeed and converge to exact totals), and partial-reversal-vs-rebalance (outcomes asserted, exact totals, no post-race recognition). Recognition-vs-endorsement remains the held-lock deterministic interleaving from round 7. All assertions read persisted state from fresh contexts.
+
+### 19.3 Financial audit (no new calculation changes)
+Re-audited consumers after partial reversals: gross is preserved only where labelled gross (statement audit columns); settled/outstanding/unapplied/earned/dashboard/report figures all derive from net allocations and adjustment-inclusive earned totals; no gross-as-net consumers remain. Database constraints from round 6 (composite FKs, check constraints) re-verified by the constraint suite on PostgreSQL.
+
+### Round-8 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 103 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 17) · E2E 5 ✅ — **127 unique tests**, zero warnings verified from build output; PostgreSQL suites repeated consecutively (25/25) without flakes
+- Executions vs unique cases: the 127 count is unique test cases in one full-suite execution; PostgreSQL suites were additionally re-run standalone (25 executions) for stability and are not double-counted as unique tests
+- Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 8)
+Mid-request actor-demotion race between handler evaluation and service commit is narrowed (financial POST revalidation, user-admin reload-after-lock) but remains a same-request snapshot semantic at the edges; exactly-once email still not claimed (at-least-once). No production-readiness/compliance claim.
+
 ### Remaining limitations (round 7)
 Actor-TOCTOU mid-request interleaving remains structurally addressed (reload-after-lock) with sequential stale-session proof (§15.5/§18.1) rather than externally forced interleaving; retry-exhaustion verification via shared helper (§16.2) unchanged. No production-readiness/compliance claim.
 

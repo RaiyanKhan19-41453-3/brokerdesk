@@ -908,6 +908,124 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.Contains("/Account/AccessDenied", response.Headers.Location!.ToString());
     }
 
+    private async Task<Guid> CreateDbUserAsync(string email, string role, Guid? tenantId, Guid? customerId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = new ApplicationUser { UserName = email, Email = email, EmailConfirmed = true, FullName = email, TenantId = tenantId, CustomerId = customerId, IsActive = true };
+        var result = await users.CreateAsync(user, "Test123!");
+        Assert.True(result.Succeeded, string.Join(";", result.Errors.Select(e => e.Description)));
+        await users.AddToRoleAsync(user, role);
+        return user.Id;
+    }
+
+    private async Task SwapRoleWithoutStampBumpAsync(Guid userId, string fromRole, string toRole)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await users.FindByIdAsync(userId.ToString());
+        Assert.NotNull(user);
+        await users.RemoveFromRoleAsync(user!, fromRole);
+        await users.AddToRoleAsync(user!, toRole);
+        // Deliberately no UpdateSecurityStampAsync: simulates a role change whose cookie
+        // still carries the old claims (round-8 stale-claim scenario).
+    }
+
+    [Fact]
+    public async Task PolicyMatrix_ValidAndUnauthorizedUsers()
+    {
+        var agent = await HttpTestHelpers.LoginAsync(_factory, "agent-a@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await agent.GetAsync("/Quotations")).StatusCode);   // SalesAccess
+        Assert.Equal(HttpStatusCode.OK, (await agent.GetAsync("/Claims")).StatusCode);       // ClaimsAccess includes Agent
+        Assert.Equal(HttpStatusCode.OK, (await agent.GetAsync("/Customers")).StatusCode);   // StaffOnly
+
+        var finance = await HttpTestHelpers.LoginAsync(_factory, "finance-a@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await finance.GetAsync("/Payments")).StatusCode);   // FinanceAccess
+        Assert.Equal(HttpStatusCode.OK, (await finance.GetAsync("/Reports")).StatusCode);   // ReportsAccess
+        var financeSales = await finance.GetAsync("/Quotations");                            // not SalesAccess
+        Assert.Equal(HttpStatusCode.Redirect, financeSales.StatusCode);
+        Assert.Contains("/Account/AccessDenied", financeSales.Headers.Location!.ToString());
+        var financeClaims = await finance.GetAsync("/Claims");                              // not ClaimsAccess
+        Assert.Equal(HttpStatusCode.Redirect, financeClaims.StatusCode);
+        Assert.Contains("/Account/AccessDenied", financeClaims.Headers.Location!.ToString());
+
+        var claims = await HttpTestHelpers.LoginAsync(_factory, "claims-a@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await claims.GetAsync("/Claims")).StatusCode);
+        var claimsPayments = await claims.GetAsync("/Payments");                            // not FinanceAccess
+        Assert.Equal(HttpStatusCode.Redirect, claimsPayments.StatusCode);
+        Assert.Contains("/Account/AccessDenied", claimsPayments.Headers.Location!.ToString());
+        var claimsReports = await claims.GetAsync("/Reports");                              // not ReportsAccess
+        Assert.Equal(HttpStatusCode.Redirect, claimsReports.StatusCode);
+        Assert.Contains("/Account/AccessDenied", claimsReports.Headers.Location!.ToString());
+
+        var agentReports = await agent.GetAsync("/Reports");                                // not ReportsAccess
+        Assert.Equal(HttpStatusCode.Redirect, agentReports.StatusCode);
+        Assert.Contains("/Account/AccessDenied", agentReports.Headers.Location!.ToString());
+
+        var customer = await HttpTestHelpers.LoginAsync(_factory, "customer-a@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await customer.GetAsync("/Portal")).StatusCode);   // CustomerOnly
+    }
+
+    [Fact]
+    public async Task DemotedFinanceOfficer_StaleSession_FinancialPostDeniedNoMutation()
+    {
+        var userId = await CreateDbUserAsync("finance2@test.local", RoleNames.FinanceOfficer, _ids.TenantA, null);
+        var client = await HttpTestHelpers.LoginAsync(_factory, "finance2@test.local", "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Payments/Create");
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/Payments")).StatusCode);
+
+        await SwapRoleWithoutStampBumpAsync(userId, RoleNames.FinanceOfficer, RoleNames.Agent);
+
+        var attempt = await client.PostAsync("/Payments/Create", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["CustomerId"] = _ids.CustomerAId.ToString(), ["PolicyId"] = _ids.PolicyAId.ToString(),
+            ["Amount"] = "1000", ["CurrencyCode"] = "BDT", ["Method"] = "BankTransfer",
+            ["Reference"] = "STALE-FIN-1", ["PaymentDate"] = DateTime.UtcNow.ToString("yyyy-MM-dd"),
+            ["IdempotencyKey"] = "stale-fin-1", ["__RequestVerificationToken"] = token
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, attempt.StatusCode);
+        Assert.Contains("/Account/AccessDenied", attempt.Headers.Location!.ToString());
+        await using var db = await AdminDbAsync();
+        Assert.Equal(0, await db.Payments.CountAsync(p => p.Reference == "STALE-FIN-1"));
+        Assert.Equal(0, await db.LedgerEntries.CountAsync(l => (l.Description ?? "").Contains("STALE-FIN-1")));
+    }
+
+    [Fact]
+    public async Task DemotedCustomer_StaleSession_PortalDenied()
+    {
+        var userId = await CreateDbUserAsync("portal-demote@test.local", RoleNames.Customer, _ids.TenantA, _ids.CustomerA2Id);
+        var client = await HttpTestHelpers.LoginAsync(_factory, "portal-demote@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/Portal")).StatusCode);
+        try
+        {
+            await SwapRoleWithoutStampBumpAsync(userId, RoleNames.Customer, RoleNames.Agent);
+            var portal = await client.GetAsync("/Portal");
+            Assert.Equal(HttpStatusCode.Redirect, portal.StatusCode);
+            Assert.Contains("/Account/AccessDenied", portal.Headers.Location!.ToString());
+        }
+        finally
+        {
+            await SwapRoleWithoutStampBumpAsync(userId, RoleNames.Agent, RoleNames.Customer);
+        }
+    }
+
+    [Fact]
+    public async Task LockedAgent_SalesAccessDenied()
+    {
+        var userId = await CreateDbUserAsync("locked-agent@test.local", RoleNames.Agent, _ids.TenantA, null);
+        var client = await HttpTestHelpers.LoginAsync(_factory, "locked-agent@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/Quotations")).StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            var user = await db.Users.FirstAsync(u => u.Id == userId);
+            user.LockoutEnd = DateTimeOffset.UtcNow.AddHours(1);
+            await db.SaveChangesAsync();
+        }
+        var denied = await client.GetAsync("/Quotations");
+        Assert.Equal(HttpStatusCode.Redirect, denied.StatusCode);
+        Assert.Contains("/Account/AccessDenied", denied.Headers.Location!.ToString());
+    }
+
     [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {

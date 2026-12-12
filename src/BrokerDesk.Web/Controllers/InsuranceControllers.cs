@@ -8,7 +8,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Web.Controllers;
 
-[Authorize(Policy = "StaffOnly")]
+[Authorize(Policy = "SalesAccess")]
 public class QuotationsController(QuotationService service, CatalogService catalog, ProposalPolicyService proposals, AppDbContext db) : Controller
 {
     public async Task<IActionResult> Index(string? search, QuotationStatus? status, int page = 1, CancellationToken ct = default)

@@ -230,11 +230,12 @@ public class PostgresHardeningTests : IDisposable
         var outcomes = await RunConcurrent(2, async _ =>
         {
             var s = TenantScope();
-            try { await s.Payments.VoidAsync(payment.Id, "pg concurrent void"); return true; }
-            catch (BusinessException) { return false; }
-            catch (DbUpdateConcurrencyException) { return false; }
+            try { await s.Payments.VoidAsync(payment.Id, "pg concurrent void"); return (true, (string?)null); }
+            catch (BusinessException ex) { return (false, ex.Message); }
         });
-        Assert.Single(outcomes, o => o);
+        Assert.Single(outcomes, o => o.Item1);
+        var loser = Assert.Single(outcomes, o => !o.Item1);
+        Assert.Contains("Only a recorded payment can be voided", loser.Item2!);
 
         var db = await AdminDbAsync();
         Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceId == payment.Id && l.Type == LedgerEntryType.PremiumReversal));
@@ -285,20 +286,17 @@ public class PostgresHardeningTests : IDisposable
         var firstCarrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-ARR-C1", null);
         var allocationId = (await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == firstCarrierPayment.Id)).Id;
 
-        await RunConcurrent(2, async i =>
+        // Both operations must SUCCEED: the entry lock serialises them, after which the loser
+        // legitimately sees the new state (reversal frees the entry for re-allocation, or the
+        // allocation finds the entry already Paid and records the cash as unapplied).
+        var raceOutcomes = await RunConcurrent(2, async i =>
         {
             var s = TenantScope();
-            try
-            {
-                if (i == 0) await s.Commissions.ReverseAllocationAsync(allocationId, "pg race reversal");
-                else await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-ARR-C2", null);
-                return true;
-            }
-            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
-            {
-                return false; // explicit safe rejection is acceptable; invariants below must still hold
-            }
+            if (i == 0) { await s.Commissions.ReverseAllocationAsync(allocationId, "pg race reversal"); return true; }
+            await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-ARR-C2", null);
+            return true;
         });
+        Assert.All(raceOutcomes, o => Assert.True(o));
 
         var db = await AdminDbAsync();
         var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
@@ -406,27 +404,17 @@ public class PostgresHardeningTests : IDisposable
         var firstCarrier = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 7500m, "BDT", DateTime.UtcNow, "PG-AVR-C1", null);
         Assert.NotNull(firstCarrier);
 
+        // Both original operations must succeed: void takes policy->payment->entry locks,
+        // carrier settlement takes carrier->entry locks; neither waits on the other's first
+        // lock while holding the second, so no deadlock or xmin-loss is expected either order.
         var outcomes = await RunConcurrent(2, async i =>
         {
             var s = TenantScope();
-            try
-            {
-                if (i == 0) await s.Payments.VoidAsync(payment.Id, "pg alloc-vs-rebalance void");
-                else await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 7500m, "BDT", DateTime.UtcNow, "PG-AVR-C2", null);
-                return true;
-            }
-            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
-            {
-                return false;
-            }
+            if (i == 0) await s.Payments.VoidAsync(payment.Id, "pg alloc-vs-rebalance void");
+            else await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 7500m, "BDT", DateTime.UtcNow, "PG-AVR-C2", null);
+            return true;
         });
-
-        // If the void lost an xmin race it must be retryable to the same converged state.
-        if (!outcomes[0])
-        {
-            var sRetry = TenantScope();
-            await sRetry.Payments.VoidAsync(payment.Id, "pg alloc-vs-rebalance void retry");
-        }
+        Assert.All(outcomes, o => Assert.True(o));
 
         var db = await AdminDbAsync();
         // Exact final state regardless of interleaving:
@@ -436,6 +424,8 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(1, await db.CommissionPaymentAllocations.CountAsync(a => a.CommissionEntry!.PolicyId == policy.Id && a.ReversedAtUtc != null));
         var received = await db.CommissionPayments.AsNoTracking().Where(p => p.CarrierId == policy.CarrierId).SumAsync(p => p.Amount);
         Assert.Equal(15000m, received); // both carrier payments recorded (allocation never refuses cash)
+        Assert.Equal(7500m, await db.CommissionAllocationReversals.AsNoTracking()
+            .Where(r => r.Allocation!.CommissionEntry!.PolicyId == policy.Id).SumAsync(r => r.Amount));
         Assert.Equal(1, await db.CommissionEntries.CountAsync(c => c.PolicyId == policy.Id && c.ReversesEntryId != null && c.Amount == -7500m));
         Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceType == nameof(Payment) && l.ReferenceId == payment.Id && l.Type == LedgerEntryType.PremiumReversal));
     }

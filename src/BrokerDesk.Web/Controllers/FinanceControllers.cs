@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using BrokerDesk.Application;
 using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
@@ -7,6 +8,32 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Web.Controllers;
+
+/// <summary>
+/// Service-level actor revalidation for high-risk financial POSTs (round 8): the authorization
+/// handler evaluated database roles at request start; financial writes re-check current DB
+/// authority immediately before mutating money, closing the demotion-during-request window
+/// for the operations that move money. Read-only GETs rely on the policy handler.
+/// </summary>
+public static class FinanceActorGuard
+{
+    public static readonly string[] FinanceRoles =
+        [RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer];
+
+    public static async Task<bool> IsCurrentlyAuthorizedAsync(AppDbContext db, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct)
+    {
+        var userIdValue = user.FindFirstValue(System.Security.Claims.ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(userIdValue, out var userId)) return false;
+        var account = await db.Users.AsNoTracking().Where(u => u.Id == userId)
+            .Select(u => new { u.IsActive, u.LockoutEnd }).FirstOrDefaultAsync(ct);
+        if (account is null || !account.IsActive || (account.LockoutEnd is not null && account.LockoutEnd > DateTimeOffset.UtcNow))
+            return false;
+        var roles = await db.UserRoles.AsNoTracking()
+            .Join(db.Roles, ur => ur.RoleId, r => r.Id, (ur, r) => new { ur.UserId, r.Name })
+            .Where(x => x.UserId == userId).Select(x => x.Name!).ToListAsync(ct);
+        return roles.Intersect(FinanceRoles).Any();
+    }
+}
 
 [Authorize(Policy = "FinanceAccess")]
 public class PaymentsController(PaymentService service, CommissionService commissions, AppDbContext db) : Controller
@@ -42,6 +69,7 @@ public class PaymentsController(PaymentService service, CommissionService commis
         model.Customers = await db.Customers.AsNoTracking().OrderBy(c => c.FirstName).ToListAsync(ct);
         model.Policies = await db.Policies.AsNoTracking().OrderByDescending(p => p.CreatedAtUtc).ToListAsync(ct);
         if (!ModelState.IsValid || model.CustomerId == Guid.Empty) return View(model);
+        if (!await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, User, ct)) return Forbid();
         try
         {
             var payment = await service.RecordAsync(new PaymentRecordInput(
@@ -67,6 +95,7 @@ public class PaymentsController(PaymentService service, CommissionService commis
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> Void(Guid id, string reason, CancellationToken ct = default)
     {
+        if (!await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, User, ct)) return Forbid();
         try { await service.VoidAsync(id, reason, ct); TempData["Success"] = "Payment voided with a reversing ledger entry. The original record is retained."; }
         catch (BusinessException ex) { TempData["Error"] = ex.Message; }
         return RedirectToAction(nameof(Index));
@@ -95,6 +124,7 @@ public class CommissionsController(CommissionService service, CatalogService cat
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> RecordCarrierPayment(Guid carrierId, decimal amount, string currencyCode, DateTime paymentDate, string? reference, string? notes, CancellationToken ct = default)
     {
+        if (!await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, User, ct)) return Forbid();
         try
         {
             await service.RecordCarrierPaymentAsync(carrierId, amount, currencyCode, paymentDate, reference, notes, ct);
@@ -245,7 +275,7 @@ public class ClaimsController(ClaimService service, AppDbContext db, Notificatio
                 await notifications.QueueEmailIdempotentAsync(claim.TenantId, customer.Email,
                     $"Claim {claim.Number} update: {status}",
                     $"Your claim {claim.Number} has been updated to '{status}'. Insurer reference: {claim.InsurerReference ?? "pending"}. Approved amount: {(claim.ApprovedAmount.HasValue ? Fmt.Money(claim.ApprovedAmount.Value, claim.CurrencyCode) : "not yet decided by insurer")}. Paid amount: {Fmt.Money(claim.PaidAmount, claim.CurrencyCode)}.",
-                    $"CLAIM-{claim.Id:N}-{status}-{DateTime.UtcNow:yyyyMMddHHmmss}", nameof(Claim), claim.Id, ct);
+                    $"CLAIM-{claim.Id:N}-{status}-{DateTime.UtcNow:yyyyMMddHHmmss}", nameof(BrokerDesk.Domain.Claim), claim.Id, ct);
             }
             TempData["Success"] = $"Claim moved to {status}. This records the insurer's decision; the agency does not decide claims.";
         }
