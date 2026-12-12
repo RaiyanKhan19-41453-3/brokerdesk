@@ -64,21 +64,24 @@ builder.Services.ConfigureApplicationCookie(options =>
     options.Cookie.SameSite = SameSiteMode.Lax;
 });
 
-builder.Services.AddScoped<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, BrokerDesk.Web.Authorization.CurrentPlatformAdministratorHandler>();
+builder.Services.AddScoped<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, BrokerDesk.Web.Authorization.CurrentDbRolesHandler>();
 
 // ---- Authorization policies ----
 builder.Services.AddAuthorization(options =>
 {
     // Database-authoritative: evaluated against current Identity roles on every request,
     // never from (potentially stale) cookie claims. See Authorization/PlatformAdminAuthorization.cs.
-    options.AddPolicy("PlatformAdminOnly", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentPlatformAdministratorRequirement()));
-    options.AddPolicy("AgencyOwnerOrAdmin", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator));
-    options.AddPolicy("StaffOnly", p => p.RequireRole(RoleNames.Staff));
-    options.AddPolicy("FinanceAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer));
-    options.AddPolicy("ClaimsAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.ClaimsOfficer, RoleNames.Agent));
-    options.AddPolicy("SalesAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.Agent, RoleNames.OperationsOfficer));
-    options.AddPolicy("CustomerOnly", p => p.RequireRole(RoleNames.Customer));
-    options.AddPolicy("ReportsAccess", p => p.RequireRole(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer));
+    // EVERY policy is database-authoritative: roles are reloaded from Identity storage and
+    // intersected with these lists (see CurrentDbRolesAuthorization.cs). Role lists themselves
+    // are unchanged from the claims-based definitions.
+    options.AddPolicy("PlatformAdminOnly", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.PlatformAdministrator)));
+    options.AddPolicy("AgencyOwnerOrAdmin", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator)));
+    options.AddPolicy("StaffOnly", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.Staff)));
+    options.AddPolicy("FinanceAccess", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer)));
+    options.AddPolicy("ClaimsAccess", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.ClaimsOfficer, RoleNames.Agent)));
+    options.AddPolicy("SalesAccess", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.Agent, RoleNames.OperationsOfficer)));
+    options.AddPolicy("CustomerOnly", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.Customer)));
+    options.AddPolicy("ReportsAccess", p => p.AddRequirements(new BrokerDesk.Web.Authorization.CurrentDbRolesRequirement(RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.FinanceOfficer)));
 });
 
 // ---- Rate limiting for authentication-sensitive endpoints ----

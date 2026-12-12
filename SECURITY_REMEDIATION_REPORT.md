@@ -261,6 +261,33 @@ Rewritten with a held policy-lock transaction: recognition on a dedicated thread
 - Migrations verified on fresh DB (suites) and on the existing development DB with allocation history
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49003294180 on `a0ef44b` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 18. Round-7 addendum — complete DB-authoritative authorization, partial-reversal reporting & relational integrity
+
+### 18.1 Stale PlatformAdministrator claims in every policy — FIXED AND TESTED
+Round 6 made `PlatformAdminOnly` database-authoritative, but `AgencyOwnerOrAdmin`, `FinanceAccess`, `ClaimsAccess`, `SalesAccess`, `ReportsAccess` (and `StaffOnly`/`CustomerOnly` for uniformity) still granted via cookie role claims — a demoted platform administrator's stale session retained platform access to every one of those routes (with EF filter bypass from the claims-derived middleware flag as a compounding factor; middleware now derives flags from DB roles since round 5). **Fix:** one centralized `CurrentDbRolesRequirement` + `CurrentDbRolesHandler` now backs **every** policy: claims identify the stable user id only; active/lockout state and intersecting roles are loaded from Identity storage per request (request-scoped cache in `HttpContext.Items`), failing closed when current state can't be established. Role lists per policy are unchanged (notably `StaffOnly` still excludes platform administrators, as before). Tests exercise real HTTP with a session whose cookie predates a stamp-less DB demotion, across every affected policy family: `/Tenants` list/create/toggle denied (AccessDenied, nothing created/toggled); user-administration cross-tenant writes denied with roles unchanged; foreign payment creation rejected with no receipt; foreign claim detail not found; reports allowed only as the current AgencyOwner role with strictly tenant-scoped data (no foreign policy numbers). Locked-out PA denied by the handler; deactivated PA denied (handler AccessDenied on first request, middleware sign-out thereafter); agency owner/admin tenant-management attempts denied; valid PA/agency workflows intact.
+
+### 18.2 Partial-reversal reporting — FIXED AND TESTED
+The statement keyed allocation state off `ReversedAtUtc`, displaying partially-reversed allocations as fully applied. It now shows gross / reversed / net per allocation with explicit Applied / Partially reversed / Fully reversed states (net = amount − Σ reversal records), and net+unapplied per carrier payment. Consumer audit (`CommissionPaymentAllocations`, `ReversedAtUtc`, `GetAllocatedNetAsync`, `GetUnappliedAsync`, `CommissionAllocationReversals` across services, views, dashboard, reports): all calculations already net-based after round 5; the statement was the only gross-as-applied consumer.
+
+### 18.3 Database-level reversal integrity — FIXED AND TESTED (PostgreSQL)
+Composite FKs now enforce that a reversal's `(AllocationId, CommissionEntryId, CommissionPaymentId, TenantId)` matches the referenced allocation, allocation→payment/entry tenant consistency via composite FKs on `(Id, TenantId)` principal keys, and `Amount > 0` check constraints on allocations and reversals (migration `AllocationIntegrityConstraints`; verified applying to the existing development database with allocation history, and to fresh databases via the suites). PostgreSQL tests prove the database rejects nonexistent allocations, entry/payment mismatches, cross-tenant references (also stopped earlier by write-side validation), and zero/negative amounts.
+
+### 18.4 Redundant indexes — FIXED AND TESTED
+Snapshot audit found three genuinely redundant single-column indexes whose leading column is already the leftmost prefix of a composite FK index: `IX_CommissionPaymentAllocations_CommissionEntryId`, `IX_CommissionPaymentAllocations_CommissionPaymentId`, `IX_CommissionAllocationReversals_AllocationId`. Removed via corrective migration `RemoveRedundantAllocationIndexes` (3 drops only; Down recreates them). Kept with reasons documented: `(Id, TenantId)` uniques (required composite-FK principal keys — PK on Id alone cannot serve a composite FK), `(Id, CommissionEntryId, CommissionPaymentId, TenantId)` unique (reversal FK principal key), reversal-by-`CommissionEntryId` (not covered by any composite with that leading column; serves entry-scoped net queries), and all pre-existing query indexes. Verified applied on the existing database (remaining index list inspected via `pg_indexes`) and on fresh databases (suites).
+
+### 18.5 Partial-clawback concurrency tests strengthened — FIXED AND TESTED (PostgreSQL)
+`PartialReversalRacingRebalance_TotalReversalExact` rewritten: agreement pre-lowered to 10%, then rebalance-recognition races manual allocation reversal with **no post-race repair and no exception tolerance** — both operations must succeed (entry lock serialises), and both serial orders converge to identical exact totals (reversals Σ = 15,000 across 1–2 records, net allocated 0, earned 10,000, unapplied 15,000, entry Recognized, original allocation preserved, ledger net 10,000). Companion scenarios (allocation-vs-rebalance either order, double reversal exactly-once, partial→full→increase sequences) assert gross/reversed/net/received/unapplied/outstanding/ledger tuples from a fresh context.
+
+### Round-7 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 99 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 17) · E2E 5 ✅ — **123 total**, zero warnings verified from build output; PostgreSQL suites repeated consecutively without flakes
+- Fresh-DB migrations (suites) and existing-DB upgrade with allocation history (dev stack) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 7)
+Actor-TOCTOU mid-request interleaving remains structurally addressed (reload-after-lock) with sequential stale-session proof (§15.5/§18.1) rather than externally forced interleaving; retry-exhaustion verification via shared helper (§16.2) unchanged. No production-readiness/compliance claim.
+
 ### Remaining limitations (round 6)
 Actor-TOCTOU mid-request interleaving remains structurally addressed (reload-after-lock) with sequential stale-session proof (§15.5) rather than externally forced interleaving; recognition exhaustion verification uses the shared attribution helper rather than forced triple-conflict injection (§16.2). No production-readiness/compliance claim.
 

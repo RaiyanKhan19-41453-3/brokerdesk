@@ -268,8 +268,6 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("AllocationId");
-
                     b.HasIndex("CommissionEntryId");
 
                     b.HasIndex("AllocationId", "CommissionEntryId", "CommissionPaymentId", "TenantId");
@@ -450,10 +448,6 @@ namespace BrokerDesk.Infrastructure.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("Id");
-
-                    b.HasIndex("CommissionEntryId");
-
-                    b.HasIndex("CommissionPaymentId");
 
                     b.HasIndex("CommissionEntryId", "TenantId");
 

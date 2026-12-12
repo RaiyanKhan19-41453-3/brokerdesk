@@ -801,6 +801,114 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task DemotedPlatformAdministrator_StaleSession_DeniedAcrossAllPolicies()
+    {
+        // Session authenticated as PlatformAdministrator; tokens captured pre-demotion.
+        var paClient = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        var tenantsToken = await HttpTestHelpers.AntiforgeryTokenAsync(paClient, "/Tenants/Create");
+        var usersToken = await HttpTestHelpers.AntiforgeryTokenAsync(paClient, "/UsersAdmin");
+        var paymentsToken = await HttpTestHelpers.AntiforgeryTokenAsync(paClient, "/Payments/Create");
+
+        // A tenant-B claim for cross-tenant read probes.
+        Guid foreignClaimId;
+        await using (var db = await AdminDbAsync())
+        {
+            var claim = new Claim
+            {
+                TenantId = _ids.TenantB, Number = "CL-TB-STALE", PolicyId = _ids.PolicyBId, CustomerId = _ids.CustomerBId,
+                IncidentDateUtc = DateTime.UtcNow.AddDays(-1), Description = "foreign probe", EstimatedAmount = 1000m,
+                CurrencyCode = "BDT", Status = ClaimStatus.Reported
+            };
+            db.Claims.Add(claim);
+            await db.SaveChangesAsync();
+            foreignClaimId = claim.Id;
+        }
+
+        try
+        {
+            await DemotePlatformAdminWithoutStampBumpAsync();
+
+            // PlatformAdminOnly: list + create + toggle all denied (database handler), nothing changes.
+            var slug = "stale-pa-" + Guid.NewGuid().ToString("N")[..6];
+            var list = await paClient.GetAsync("/Tenants");
+            Assert.Equal(HttpStatusCode.Redirect, list.StatusCode);
+            Assert.Contains("/Account/AccessDenied", list.Headers.Location!.ToString());
+
+            var create = await paClient.PostAsync("/Tenants/Create", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["Name"] = "Stale PA Agency", ["Slug"] = slug, ["CurrencyCode"] = "BDT", ["TimeZoneId"] = "Asia/Dhaka",
+                ["DefaultTaxRatePercent"] = "0", ["RenewalReminderDays"] = "30,15,7,0", ["__RequestVerificationToken"] = tenantsToken
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, create.StatusCode);
+            Assert.Contains("/Account/AccessDenied", create.Headers.Location!.ToString());
+            await using (var db = await AdminDbAsync())
+            {
+                Assert.False(await db.Tenants.AnyAsync(t => t.Slug == slug));
+            }
+
+            var toggle = await paClient.PostAsync($"/Tenants/ToggleActive/{_ids.TenantB}", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["__RequestVerificationToken"] = tenantsToken
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, toggle.StatusCode);
+            Assert.Contains("/Account/AccessDenied", toggle.Headers.Location!.ToString());
+            await using (var db2 = await AdminDbAsync())
+            {
+                Assert.True((await db2.Tenants.AsNoTracking().FirstAsync(t => t.Id == _ids.TenantB)).IsActive);
+            }
+
+            // AgencyOwnerOrAdmin: legitimate own-tenant access retained, cross-tenant write denied.
+            var usersPage = await paClient.GetAsync("/UsersAdmin");
+            Assert.Equal(HttpStatusCode.OK, usersPage.StatusCode);
+            var usersBody = await usersPage.Content.ReadAsStringAsync();
+            Assert.Contains("agent-a@test.local", usersBody);
+            Assert.DoesNotContain("agent-b@test.local", usersBody);
+
+            var setRole = await paClient.PostAsync("/UsersAdmin/SetRole", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["id"] = _ids.AgentBUserId.ToString(), ["role"] = RoleNames.FinanceOfficer, ["__RequestVerificationToken"] = usersToken
+            }));
+            Assert.Equal(HttpStatusCode.Redirect, setRole.StatusCode);
+            await AssertUserRolesAsync(_ids.AgentBUserId, RoleNames.Agent);
+
+            // FinanceAccess: retained as AgencyOwner for own tenant; foreign customer rejected, no payment.
+            var payment = await paClient.PostAsync("/Payments/Create", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["CustomerId"] = _ids.CustomerBId.ToString(), ["PolicyId"] = _ids.PolicyBId.ToString(),
+                ["Amount"] = "1000", ["CurrencyCode"] = "BDT", ["Method"] = "BankTransfer",
+                ["PaymentDate"] = DateTime.UtcNow.ToString("yyyy-MM-dd"), ["IdempotencyKey"] = "stale-pa-pay-1",
+                ["__RequestVerificationToken"] = paymentsToken
+            }));
+            Assert.Equal(HttpStatusCode.OK, payment.StatusCode);
+            await using (var db3 = await AdminDbAsync())
+            {
+                Assert.False(await db3.Payments.AnyAsync(p => p.Reference == null && p.TenantId == _ids.TenantB && p.Amount == 1000m && p.IdempotencyKey == "stale-pa-pay-1"));
+                Assert.Equal(0, await db3.Payments.CountAsync(p => p.TenantId == _ids.TenantB));
+            }
+
+            // ClaimsAccess: foreign claim detail is not accessible.
+            var claimPage = await paClient.GetAsync($"/Claims/Details/{foreignClaimId}");
+            Assert.Equal(HttpStatusCode.Redirect, claimPage.StatusCode);
+            Assert.Contains("/Claims", claimPage.Headers.Location!.ToString());
+
+            // ReportsAccess: retained as AgencyOwner but strictly tenant-scoped data.
+            var reports = await paClient.GetAsync("/Reports/PremiumProduction");
+            Assert.Equal(HttpStatusCode.OK, reports.StatusCode);
+            Assert.DoesNotContain("PO-TB-001", await reports.Content.ReadAsStringAsync());
+        }
+        finally { await RestorePlatformAdminAsync(); }
+    }
+
+    [Fact]
+    public async Task AgencyAdministrator_CannotAccessTenants()
+    {
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+        var response = await admin.GetAsync("/Tenants");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Contains("/Account/AccessDenied", response.Headers.Location!.ToString());
+    }
+
+    [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {
         using var factory = new BrokerDeskTestFactory();

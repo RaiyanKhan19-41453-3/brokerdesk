@@ -197,8 +197,6 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         builder.Entity<CommissionEntry>(b => b.HasIndex(c => new { c.Id, c.TenantId }).IsUnique());
         builder.Entity<CommissionPaymentAllocation>(b =>
         {
-            b.HasIndex(a => a.CommissionPaymentId);
-            b.HasIndex(a => a.CommissionEntryId);
             b.HasIndex(a => new { a.Id, a.CommissionEntryId, a.CommissionPaymentId, a.TenantId }).IsUnique();
             b.ToTable(t => t.HasCheckConstraint("CK_Allocations_Amount_Positive", "\"Amount\" > 0"));
             b.HasOne(a => a.CommissionPayment).WithMany(p => p.Allocations)
@@ -211,7 +209,6 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         builder.Entity<TenantSequence>(b => b.HasIndex(s => new { s.TenantId, s.SequenceName }).IsUnique());
         builder.Entity<CommissionAllocationReversal>(b =>
         {
-            b.HasIndex(r => r.AllocationId);
             b.HasIndex(r => r.CommissionEntryId);
             // The reversal's denormalised entry/payment/tenant identifiers must agree with the
             // referenced allocation — enforced by the database, not just application logic.

@@ -670,6 +670,14 @@ public class PostgresHardeningTests : IDisposable
         _ = firstCarrier;
     }
 
+    /// <summary>
+    /// Partial entitlement reduction (agreement 15% -> 10%) races a manual allocation reversal.
+    /// Both serial orders converge to the SAME exact totals (reversals = 15,000 in sum across
+    /// 1-2 records, net allocated = 0, earned = 10,000), so assertions are exact with NO
+    /// post-race repair recognition: rebalance-first writes a 5,000 partial reversal then the
+    /// manual reversal takes the remaining 10,000; manual-first reverses 15,000 and the
+    /// rebalance then finds no excess. Both operations must succeed (entry lock serialises).
+    /// </summary>
     [Fact]
     public async Task PartialReversalRacingRebalance_TotalReversalExact()
     {
@@ -688,40 +696,36 @@ public class PostgresHardeningTests : IDisposable
             Percent = 10m, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
         });
 
-        await RunConcurrent(2, async i =>
+        var outcomes = await RunConcurrent(2, async i =>
         {
             var s = TenantScope();
-            try
+            if (i == 0)
             {
-                if (i == 0)
-                {
-                    var pmt = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
-                    await s.Commissions.RecognizeForPaymentAsync(pmt);
-                    return true;
-                }
-                await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg partial race manual reversal");
-                return true;
+                var pmt = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+                await s.Commissions.RecognizeForPaymentAsync(pmt);
+                return "rebalanced";
             }
-            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
-            {
-                return false;
-            }
+            await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg partial race manual reversal");
+            return "reversed";
         });
+        Assert.Equal(new[] { "rebalanced", "reversed" }.OrderBy(x => x), outcomes.OrderBy(x => x));
 
-        // Converge with a final recognition if the manual reversal won the race entirely.
-        var sFinal = TenantScope();
-        var finalPayment = await sFinal.Db.Payments.FirstAsync(p => p.Id == payment.Id);
-        await sFinal.Commissions.RecognizeForPaymentAsync(finalPayment);
-
+        // Primary assertions on persisted state via a FRESH context — no repair recognition first.
         var db = await AdminDbAsync();
         var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
         var totalReversed = await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount);
         var netAllocated = await TenantScope().Commissions.GetAllocatedNetAsync(entry.Id);
+        Assert.Equal(15000m, totalReversed);
+        Assert.Equal(0m, netAllocated);
         Assert.Equal(10000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
-        Assert.True(totalReversed >= 5000m && totalReversed <= 15000m, $"total reversed {totalReversed} out of bounds");
-        Assert.Equal(15000m - totalReversed, netAllocated);
-        Assert.True(netAllocated <= 10000m || netAllocated == 0m);
-        Assert.Equal(totalReversed, await TenantScope().Commissions.GetUnappliedAsync(carrierPayment));
+        Assert.Equal(15000m, await TenantScope().Commissions.GetUnappliedAsync(carrierPayment));
+        Assert.Equal(CommissionStatus.Recognized, entry.Status);
+        Assert.Equal(15000m, allocation.Amount); // original allocation row preserved verbatim
+        var entryIds = await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).Select(c => c.Id).ToListAsync();
+        var ledgerNet = await db.LedgerEntries.AsNoTracking()
+            .Where(l => entryIds.Contains(l.ReferenceId) && (l.Type == LedgerEntryType.CommissionEarned || l.Type == LedgerEntryType.CommissionReversal))
+            .SumAsync(l => l.Amount);
+        Assert.Equal(10000m, ledgerNet);
     }
 
     [Fact]
