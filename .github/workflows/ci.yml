@@ -48,8 +48,13 @@ jobs:
       - name: Production image smoke test (provision first admin, check health + login page)
         run: |
           NET="$(docker network ls --filter name=brokerdesk-dev --format '{{.Name}}')"
+          # Fresh database: the dev DB already contains a seeded platform administrator,
+          # and one-time bootstrap must (correctly) refuse against it.
+          docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -c "DROP DATABASE IF EXISTS brokerdesk_prodsmoke_ci;"
+          docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -c "CREATE DATABASE brokerdesk_prodsmoke_ci;"
+          CONN="Host=postgres;Port=5432;Database=brokerdesk_prodsmoke_ci;Username=brokerdesk;Password=brokerdesk_dev_password"
           docker run -d --name brokerdesk-prod-smoke --network "$NET" -p 8086:8080 \
-            -e "ConnectionStrings__DefaultConnection=Host=postgres;Port=5432;Database=brokerdesk_dev;Username=brokerdesk;Password=brokerdesk_dev_password" \
+            -e "ConnectionStrings__DefaultConnection=$CONN" \
             -e "Smtp__Host=mailpit" \
             -e "Seed__DemoData=false" \
             brokerdesk:ci
@@ -61,13 +66,14 @@ jobs:
           # One-time bootstrap inside the production image (fails if repeated).
           # NOTE: --entrypoint overrides the image ENTRYPOINT (the web app) so the CLI actually runs.
           docker run --rm --network "$NET" --entrypoint dotnet \
-            -e "ConnectionStrings__DefaultConnection=Host=postgres;Port=5432;Database=brokerdesk_dev;Username=brokerdesk;Password=brokerdesk_dev_password" \
+            -e "ConnectionStrings__DefaultConnection=$CONN" \
             -e "PROVISION_ADMIN_EMAIL=ci-admin@example.com" \
             -e "PROVISION_ADMIN_PASSWORD=CiAdmin123!" \
             -e "PROVISION_ADMIN_NAME=CI Admin" \
             brokerdesk:ci /app/provisioning/BrokerDesk.Provisioning.dll
           curl -fs http://localhost:8086/Account/Login | grep -qi "sign in"
           docker rm -f brokerdesk-prod-smoke >/dev/null
+          docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -c "DROP DATABASE IF EXISTS brokerdesk_prodsmoke_ci;"
 
       - name: Preserve logs on failure
         if: failure()
