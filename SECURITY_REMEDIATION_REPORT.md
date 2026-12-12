@@ -151,3 +151,36 @@ Audit view now strongly-typed model; Conversion view uses pattern-matching inste
 - **CI green** achieved on `c0dd359` (run 48983248038); the documentation-only follow-up commit re-runs the same workflow and is verified green before completion is claimed.
 
 No finding above is marked complete without a passing regression test or a verified runtime check. No regulatory-compliance or production-readiness claim is made.
+
+---
+
+## 14. Round-3 addendum — PostgreSQL concurrency tokens, allocation/void locking, authorization TOCTOU
+
+A third hostile pass audited the round-2 concurrency mechanisms themselves. Findings and fixes:
+
+### 14.1 RowVersion tokens were inert on PostgreSQL — FIXED AND TESTED (real PostgreSQL)
+**Root cause (verified):** `byte[]? RowVersion` + `IsRowVersion()` produced nullable static `bytea` columns on PostgreSQL (no SQL-Server-style autogeneration); EF included the never-changing value in predicates, so stale updates silently succeeded — round-2's "touch entry to trigger RowVersion" allocation guard was therefore decorative for non-locked paths. **Fix:** shadow `uint` property named `xmin` with `IsRowVersion()` mapped **only when the provider is Npgsql** (PostgreSQL system column; SQLite model omits it). Migration `PostgresXminRowVersion` drops the three `bytea` columns; the scaffolded `AddColumn "xmin"` operations were hand-removed because PostgreSQL forbids physical `xmin` columns (`column name "xmin" conflicts with a system column name` — verified live). Fresh and existing databases both migrate (verified: existing dev DB upgraded, columns gone). **Lock helpers** use `ExecuteSqlRawAsync("SELECT Id … FOR UPDATE")` rather than `FromSqlRaw`, whose derived-table composition generates invalid `alias.xmin` references (found by failing tests, fixed). **Proof:** `Xmin_StaleUpdateIsDetected_AndTokenChangesOnSave` — two independent contexts, token changes after save, stale save throws `DbUpdateConcurrencyException`, schema has no RowVersion column.
+
+### 14.2 Carrier allocation locking — FIXED AND TESTED (PostgreSQL)
+Round-2 allocation relied on the inert token. **Fix:** inside the transaction, lock the **carrier row** first (serialises allocations per carrier; different carriers never block), then lock eligible commission-entry rows in deterministic `(CreatedAtUtc, Id)` order, then read balances and allocate. Invariants asserted on persisted totals: `Σ net allocations ≤ effective entitlement` per entry and `≤ cash received` per payment (surplus unapplied). Tests: concurrent 12,000+12,000 against 15,000 owed (never 24,000 allocated), exact-fit 7,500+7,500 (Paid, zero unapplied), allocation-reversal racing a new allocation (net is a consistent 0 or 15,000, never partial-double).
+
+### 14.3 Payment voiding race — FIXED AND TESTED (PostgreSQL)
+Round-2 void checked status before its transaction. **Fix:** transaction first; peek only for lock keys inside the tx; lock order **policy row → payment row** (consistent with recording/recognition which lock policy first; allocation locks carrier→entries, no cycle: allocation never waits on policy, rebalance never waits on carrier); reload + revalidate `Recorded` inside the tx; single premium reversal + single commission rebalance. Tests: concurrent double-void ⇒ exactly one succeeds, one reversal ledger row, commission net 0; concurrent void + new receipt ⇒ totals consistent in either order (recorded sum 30,000, commission 4,500).
+
+### 14.4 Authorization TOCTOU — FIXED AND TESTED (sequential revalidation + concurrent owner pair)
+Round-2 checked target roles before the tenant lock. **Fix:** peek (existence/tenant only) → begin tx → `LockTenantRowAsync` → reload target + roles → revalidate tenant/hierarchy/state/last-owner → act → commit, applied to `ToggleActive`, `SetRole`, and `SendPasswordReset`. Test: administrator whose session predates a promotion attempts deactivation after the promotion commits — refused, target still active owner. **Honest limitation:** a true mid-request interleaving (promotion committing *between* an admin request's load and lock) cannot be forced externally without instrumentation hooks in production code; the reload-after-lock structure removes the stale-read window by construction, and the concurrent owner-deactivation pair (round 2) proves the lock serialises last-owner state.
+
+### 14.5 Rebalance × settlement interaction — FIXED AND TESTED
+Lock ordering across workflows: record/recognize/void take policy (→ payment) first; allocation takes carrier → entries; reversal takes entry. No cycle exists (allocation never waits on policy; rebalance never waits on carrier). Concurrent recognize+void and allocation+rebalance races converge to the attribution invariant with ledger reconciliation asserted in tests.
+
+### 14.6 Warnings & PG test gating — FIXED AND TESTED
+`xUnit2031` warnings in the concurrency suite fixed via filtering overloads; full build verified **0 warnings** (this time by grepping actual build output). PostgreSQL suites now **fail loudly** when `BROKERDESK_TEST_POSTGRES_BASE` is unset (previously vacuous pass); `scripts/run-tests.sh` and CI's full-suite step always supply it, so CI cannot go green without executing them.
+
+### Round-3 evidence
+- PostgreSQL hardening suite (new, 7 tests): ✅ passed locally, repeatedly (3 consecutive combined smoke+concurrency runs stable after fixes)
+- Full suite locally: **99 passed** (19 unit + 75 integration incl. PostgreSQL suites + 5 E2E)
+- Production image: built; provisioning + Data Protection persistence checks green in CI
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48993896328 on `ae3d8fb` (all steps incl. PostgreSQL smoke/concurrency and production smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
+
+### Remaining limitations (round 3)
+TOCTOU proof limitation in §14.4 (structural fix + sequential/concurrent evidence, no mid-request instrumentation); allocation/void concurrency is proven functionally on PostgreSQL, not load-tested; SQLite suites remain non-evidence for locking (by design). No production-readiness or compliance claim is made.
