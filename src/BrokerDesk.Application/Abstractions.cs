@@ -75,6 +75,14 @@ public interface IApplicationDbContext
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
     Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction BeginTransaction();
     Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? CurrentTransaction { get; }
+    /// <summary>True when the configured provider is PostgreSQL (row-lock SQL is available).</summary>
+    bool IsPostgreSql { get; }
+    /// <summary>Within the current transaction, take a PostgreSQL row lock on the policy (no-op on other providers where the transaction itself serialises writers). Must be called inside a transaction.</summary>
+    Task LockPolicyRowAsync(Guid policyId, CancellationToken ct = default);
+    /// <summary>Within the current transaction, take a PostgreSQL row lock on the tenant row (serialises tenant-scoped privileged operations such as last-owner checks). Must be called inside a transaction.</summary>
+    Task LockTenantRowAsync(Guid tenantId, CancellationToken ct = default);
+    /// <summary>Detach all tracked entities (used to reset state after a rolled-back transaction).</summary>
+    void DetachAll();
 }
 
 /// <summary>Tenant-aware read model over Identity users. The Application layer never queries Identity tables directly;

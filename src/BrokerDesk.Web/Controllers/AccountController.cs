@@ -33,7 +33,12 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
         var result = await signIn.PasswordSignInAsync(user, model.Password, model.RememberMe, lockoutOnFailure: true);
         if (!result.Succeeded)
         {
-            ModelState.AddModelError(string.Empty, result.IsLockedOut ? "This account is locked out. Try again later." : "Invalid email or password.");
+            // IsNotAllowed covers unconfirmed-email accounts (RequireConfirmedAccount) — safe to
+            // surface specifically only after credentials verify against this account.
+            var message = result.IsLockedOut ? "This account is locked out. Try again later."
+                : result.IsNotAllowed ? "Please confirm your email address (check your inbox for the confirmation link) before signing in."
+                : "Invalid email or password.";
+            ModelState.AddModelError(string.Empty, message);
             return View(model);
         }
         db.AuditLogs.Add(new AuditLog { TenantId = user.TenantId, ActorUserId = user.Id, ActorName = user.Email, Action = "Auth.Login", EntityType = "ApplicationUser", EntityId = user.Id.ToString() });

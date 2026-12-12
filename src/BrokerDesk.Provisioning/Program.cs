@@ -3,6 +3,7 @@ using BrokerDesk.Infrastructure;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 // One-time production bootstrap CLI. Ships inside the production image; run via:
@@ -30,8 +31,9 @@ if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password))
     return 3;
 }
 
-var services = new ServiceCollection();
-services.AddLogging(builder => builder.AddConsole().SetMinimumLevel(LogLevel.Warning));
+var hostBuilder = Host.CreateApplicationBuilder(args);
+hostBuilder.Logging.AddConsole().SetMinimumLevel(LogLevel.Warning);
+var services = hostBuilder.Services;
 services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
 services.AddScoped<ITenantContext>(_ =>
 {
@@ -51,8 +53,8 @@ services.AddIdentity<ApplicationUser, IdentityRole<Guid>>(options =>
 .AddEntityFrameworkStores<AppDbContext>()
 .AddDefaultTokenProviders();
 
-await using var provider = services.BuildServiceProvider();
-await using var scope = provider.CreateAsyncScope();
+using var host = hostBuilder.Build();
+await using var scope = host.Services.CreateAsyncScope();
 var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
 var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();

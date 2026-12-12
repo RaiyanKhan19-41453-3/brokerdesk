@@ -375,6 +375,84 @@ public class FinancialRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task PaymentIdempotency_SequentialRetryAndPayloadMismatch()
+    {
+        var policy = await FreshPolicyAsync(50000m);
+        var s = await TenantScopeAsync();
+        var date = DateTime.UtcNow;
+        var input = new PaymentRecordInput(policy.CustomerId, policy.Id, 20000m, "BDT", PaymentMethod.BankTransfer, "FIN-IDEM-SEQ", date, null, "idem-key-seq-1");
+
+        var first = await s.Payments.RecordAsync(input);
+        var replay = await s.Payments.RecordAsync(input);
+        Assert.Equal(first.Id, replay.Id);
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.Equal(1, await db.Payments.CountAsync(p => p.IdempotencyKey == "idem-key-seq-1"));
+        }
+
+        // Same key, different amount -> rejected clearly, original untouched.
+        var ex = await Assert.ThrowsAsync<BusinessException>(() => s.Payments.RecordAsync(
+            input with { Amount = 21000m }));
+        Assert.Contains("different payment", ex.Message);
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.Equal(1, await db.Payments.CountAsync(p => p.IdempotencyKey == "idem-key-seq-1"));
+            Assert.Equal(20000m, (await db.Payments.AsNoTracking().FirstAsync(p => p.IdempotencyKey == "idem-key-seq-1")).Amount);
+            Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceId == first.Id && l.Type == LedgerEntryType.PremiumReceipt));
+        }
+    }
+
+    [Fact]
+    public async Task PaymentIdempotency_CrossTenantKeyIsolation()
+    {
+        var policy = await FreshPolicyAsync(50000m);
+        var s = await TenantScopeAsync();
+        var first = await s.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 10000m, "BDT", PaymentMethod.BankTransfer, "FIN-XTN-A", DateTime.UtcNow, null, "shared-key-xtenant"));
+        Assert.NotNull(first);
+
+        // Tenant B reusing the same key string creates its OWN payment (tenant-scoped uniqueness).
+        using var scopeB = _factory.Services.CreateScope();
+        var tenantB = scopeB.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenantB.Set(_ids.TenantB, null, "fin-xtenant");
+        var paymentsB = scopeB.ServiceProvider.GetRequiredService<PaymentService>();
+        var second = await paymentsB.RecordAsync(new PaymentRecordInput(
+            _ids.CustomerBId, null, 10000m, "BDT", PaymentMethod.BankTransfer, "FIN-XTN-B", DateTime.UtcNow, null, "shared-key-xtenant"));
+        Assert.NotEqual(first.Id, second.Id);
+        Assert.Equal(_ids.TenantB, second.TenantId);
+    }
+
+    [Fact]
+    public async Task ReorderedReceiptsAndVoid_RebalancesAttributionExactly()
+    {
+        var policy = await FreshPolicyAsync(100000m); // F = 15,000
+        var s = await TenantScopeAsync();
+
+        // Later-dated receipt (70k) recorded AND recognised first.
+        var late = await PayAsync(s, policy, 70000m, DateTime.UtcNow.AddDays(10), "FIN-REORD-LATE");
+        Assert.Equal(10500m, await EarnedNetAsync(policy.Id));
+
+        // Earlier-dated receipt (30k) recorded afterwards: attribution splits 4,500 / 10,500, total 15,000.
+        var early = await PayAsync(s, policy, 30000m, DateTime.UtcNow.AddDays(1), "FIN-REORD-EARLY");
+        Assert.Equal(15000m, await EarnedNetAsync(policy.Id));
+
+        // Void the earlier receipt: remaining valid receipt attribution stays 10,500; total drops to 10,500.
+        await s.Payments.VoidAsync(early.Id, "fin reorder void");
+        Assert.Equal(10500m, await EarnedNetAsync(policy.Id));
+
+        await using var db = await AdminDbAsync();
+        decimal NetFor(Guid paymentId) => db.CommissionEntries.AsNoTracking().Where(c => c.PaymentId == paymentId).ToList().Sum(c => c.Amount);
+        Assert.Equal(10500m, NetFor(late.Id));
+        Assert.Equal(0m, NetFor(early.Id));
+        // Ledger commission lines for this policy reconcile to the same net.
+        var entryIds = await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).Select(c => c.Id).ToListAsync();
+        var ledgerNet = await db.LedgerEntries.AsNoTracking()
+            .Where(l => entryIds.Contains(l.ReferenceId) && (l.Type == LedgerEntryType.CommissionEarned || l.Type == LedgerEntryType.CommissionReversal))
+            .SumAsync(l => l.Amount);
+        Assert.Equal(10500m, ledgerNet);
+    }
+
+    [Fact]
     public async Task DecimalPrecision_RatesKeptToFourPlacesInModel()
     {
         await using var db = await AdminDbAsync();

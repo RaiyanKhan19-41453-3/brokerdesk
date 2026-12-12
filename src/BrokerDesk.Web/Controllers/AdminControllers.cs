@@ -192,18 +192,28 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
         var currentRoles = await users.GetRolesAsync(user);
-        if (currentRoles.Contains(RoleNames.PlatformAdministrator) && ActingRole() != RoleNames.PlatformAdministrator)
+        try { RolePolicy.EnsureCanToggleTarget(ActingRole(), currentRoles); }
+        catch (BusinessException ex) { TempData["Error"] = ex.Message; return RedirectToAction(nameof(Index)); }
+
+        var activating = !user.IsActive;
+        // A customer whose email is unconfirmed must never become sign-in eligible via activation.
+        if (activating && currentRoles.Contains(RoleNames.Customer) && !user.EmailConfirmed)
         {
-            TempData["Error"] = "Platform administrator accounts can only be managed by a platform administrator.";
+            TempData["Error"] = "This customer has not confirmed their email address yet; activation is refused until they do.";
             return RedirectToAction(nameof(Index));
         }
-        if (!user.IsActive && currentRoles.Contains(RoleNames.AgencyOwner)
+
+        // Serialise owner-affecting changes per tenant: lock the tenant row, then re-check
+        // last-owner state and apply the change in one transaction.
+        using var tx = db.BeginTransaction();
+        if (user.TenantId.HasValue) await db.LockTenantRowAsync(user.TenantId.Value, ct);
+        if (!activating && currentRoles.Contains(RoleNames.AgencyOwner)
             && await CountActiveOwnersAsync(user.TenantId, ct) <= 1)
         {
             TempData["Error"] = "The last active agency owner cannot be deactivated.";
-            return RedirectToAction(nameof(Index));
+            return RedirectToAction(nameof(Index)); // tx disposed without commit = rollback
         }
-        user.IsActive = !user.IsActive;
+        user.IsActive = activating;
         if (!user.IsActive) user.LockoutEnd = DateTimeOffset.UtcNow.AddYears(10);
         else user.LockoutEnd = null;
         var update = await users.UpdateAsync(user);
@@ -214,6 +224,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         }
         await users.UpdateSecurityStampAsync(user);
         await WriteAuditAsync(user.IsActive ? "User.Activate" : "User.Deactivate", user.Id.ToString(), user.Email ?? string.Empty, user.TenantId, ct);
+        await tx.CommitAsync(ct);
         TempData["Success"] = user.IsActive
             ? "Account activated."
             : "Account deactivated. Existing sessions are invalidated on the next request (security stamp).";
@@ -240,6 +251,8 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             TempData["Error"] = ex.Message;
             return RedirectToAction(nameof(Index));
         }
+        using var tx = db.BeginTransaction();
+        if (user.TenantId.HasValue) await db.LockTenantRowAsync(user.TenantId.Value, ct);
         if (currentRoles.Contains(RoleNames.AgencyOwner) && role != RoleNames.AgencyOwner && user.IsActive
             && await CountActiveOwnersAsync(user.TenantId, ct) <= 1)
         {
@@ -260,6 +273,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         }
         await users.UpdateSecurityStampAsync(user);
         await WriteAuditAsync("User.SetRole", user.Id.ToString(), $"{user.Email}: {string.Join(",", currentRoles)} -> {role}", user.TenantId, ct);
+        await tx.CommitAsync(ct);
         TempData["Success"] = "Role updated. The user's existing sessions no longer carry the old privileges.";
         return RedirectToAction(nameof(Index));
     }
@@ -274,11 +288,8 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
         var currentRoles = await users.GetRolesAsync(user);
-        if (currentRoles.Contains(RoleNames.PlatformAdministrator) && ActingRole() != RoleNames.PlatformAdministrator)
-        {
-            TempData["Error"] = "Platform administrator accounts can only be managed by a platform administrator.";
-            return RedirectToAction(nameof(Index));
-        }
+        try { RolePolicy.EnsureCanToggleTarget(ActingRole(), currentRoles); }
+        catch (BusinessException ex) { TempData["Error"] = ex.Message; return RedirectToAction(nameof(Index)); }
         var token = await users.GeneratePasswordResetTokenAsync(user);
         var link = Url.Action("ResetPassword", "Account", new { email = user.Email, token }, Request.Scheme);
         var tenantId = user.TenantId ?? Guid.Empty;
@@ -328,7 +339,6 @@ public class AuditController(AppDbContext db, ITenantContext tenantContext) : Co
         page = Math.Clamp(page, 1, Math.Max(1, (int)Math.Ceiling(total / (double)pageSize)));
         var items = await query.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
         ViewData["Title"] = "Audit trail";
-        ViewData["Model"] = new PagedResult<AuditLog> { Items = items, Page = page, PageSize = pageSize, TotalCount = total };
-        return View();
+        return View(new PagedResult<AuditLog> { Items = items, Page = page, PageSize = pageSize, TotalCount = total });
     }
 }

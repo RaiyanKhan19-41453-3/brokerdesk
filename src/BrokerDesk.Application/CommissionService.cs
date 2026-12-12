@@ -1,24 +1,36 @@
+using System.Globalization;
 using BrokerDesk.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Application;
 
 /// <summary>
-/// Commission accounting with durable allocations.
+/// Commission accounting — deterministic per-receipt attribution model.
 ///
-/// Recognition: entitlement is computed from cumulative recorded premium for the policy
-/// in deterministic chronological order (PaymentDateUtc, CreatedAtUtc, Id) — never from
-/// GUID ordering. Only the incremental difference vs already-recognised (net of reversal
-/// adjustments) is recognised, capped at the contractual full commission. Idempotent per
-/// payment via a unique key; concurrent duplicates resolve to the existing entry.
+/// INVARIANT (the financial contract this class maintains):
+///   Let F = full contractual commission for the policy (agreement applied to
+///   commissionable premium). Let valid receipts for the policy be ordered
+///   chronologically by (PaymentDateUtc, CreatedAtUtc, Id) with cumulative sums C_i.
+///   Receipt i is ATTRIBUTED  A_i = B_i − B_(i−1),  where B_i = Round2(F × min(1, C_i / Premium))
+///   (B_0 = 0). ΣA_i = Round2(F × min(1, Σvalid / Premium)) ≤ F — attribution can never
+///   exceed the contractual entitlement, and every valid receipt's attributed amount is a pure
+///   function of the valid-receipt set (not of processing order).
 ///
-/// Carrier payments: cash is allocated partially across entries via
-/// <see cref="CommissionPaymentAllocation"/> rows. An entry becomes Paid only when fully
-/// allocated. Unapplied cash = payment amount − net allocations (derived, always consistent).
+/// Recognition/voids maintain: for every premium payment p (valid or voided),
+///   Σ commission entries for p (principal + adjustments) == A_p   (A_p = 0 when voided),
+/// by posting append-only adjustment entries whenever the valid set changes (new backdated
+/// receipt, void, recognition). Originals are never rewritten. Carrier allocations against a
+/// payment's principal entry are reversed down to A_p when attribution shrinks (clawback cash
+/// becomes unapplied/recoverable); they are never silently rewritten either (reversal rows).
 ///
-/// Voids/clawback: voiding a premium payment reverses its allocations (cash becomes
-/// unapplied/recoverable) and posts a negative adjustment commission entry linked via
-/// ReversesEntryId plus a reversing ledger entry. Originals are never rewritten.
+/// Concurrency: every rebalance runs inside a transaction that first locks the policy row
+/// (SELECT … FOR UPDATE on PostgreSQL), serialising competing recognition/void operations for
+/// the same policy. Different policies lock different rows. Unique idempotency keys
+/// (COMM-PAY-{paymentId}, COMM-ADJ-…) are the final safeguard.
+///
+/// Carrier payments: cash is allocated partially across principal entries via
+/// <see cref="CommissionPaymentAllocation"/> rows; an entry is Paid only when allocated ≥ its
+/// effective amount (principal + adjustments). Unapplied cash = received − net allocations.
 /// </summary>
 public sealed class CommissionService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog)
 {
@@ -28,141 +40,172 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         var policy = await db.Policies.Include(p => p.Product).FirstOrDefaultAsync(p => p.Id == payment.PolicyId, ct);
         if (policy is null) return null;
 
-        var key = $"COMM-PAY-{payment.Id:N}";
-        var existing = await db.CommissionEntries.FirstOrDefaultAsync(c => c.IdempotencyKey == key, ct);
-        if (existing is not null) return existing;
-
-        var agreement = await catalog.ResolveAgreementAsync(policy.CarrierId, policy.ProductId, DateTime.UtcNow, ct);
-        decimal percent, fixedAmount; CommissionType type;
-        if (agreement is not null)
-        {
-            type = agreement.Type; percent = agreement.Percent; fixedAmount = agreement.FixedAmount;
-        }
-        else
-        {
-            type = CommissionType.Percentage;
-            percent = policy.Product?.DefaultCommissionPercent ?? 0m;
-            fixedAmount = 0m;
-        }
-
-        var fullCommission = CommissionCalculator.Calculate(type, policy.CommissionablePremium, percent, fixedAmount);
-
-        // Deterministic, order-independent entitlement: cumulative ELIGIBLE premium is the
-        // total of all currently-recorded receipts for the policy (the payment being recognised
-        // must be among them). Entitlement is computed from that total and only the incremental
-        // difference vs already-recognised (net of reversals) is booked now. This converges to
-        // exactly the contractual entitlement regardless of the order payments were recorded in
-        // (including backdated receipts) — unlike the previous GUID-ordering defect, and unlike
-        // a strict "up to this payment" cutoff, which permanently under-recognises when a
-        // later-dated payment is recorded before an earlier-dated one.
-        var cumulativePaid = await db.Payments.AsNoTracking()
-            .Where(p => p.PolicyId == policy.Id && p.Status == PaymentStatus.Recorded)
-            .SumAsync(p => p.Amount, ct);
-        if (cumulativePaid <= 0) return null;
-
-        var targetRecognised = policy.Premium > 0
-            ? MoneyRules.Round(fullCommission * Math.Min(1m, cumulativePaid / policy.Premium))
-            : fullCommission;
-        var alreadyNet = await db.CommissionEntries.AsNoTracking()
-            .Where(c => c.PolicyId == policy.Id)
-            .SumAsync(c => c.Amount, ct);
-        var amount = MoneyRules.Round(targetRecognised - alreadyNet);
-        if (amount <= 0) return null;
-
-        var entry = new CommissionEntry
-        {
-            TenantId = payment.TenantId, PolicyId = policy.Id, PaymentId = payment.Id, CarrierId = policy.CarrierId,
-            AgentUserId = policy.AgentUserId, Type = type, RatePercent = percent, FixedAmount = fixedAmount,
-            CommissionablePremium = policy.CommissionablePremium, Amount = amount, CurrencyCode = policy.CurrencyCode,
-            Status = CommissionStatus.Recognized, IdempotencyKey = key, RecognizedAtUtc = DateTime.UtcNow
-        };
-
         var ownsTx = db.CurrentTransaction is null;
         using var tx = ownsTx ? db.BeginTransaction() : null;
         try
         {
-            db.CommissionEntries.Add(entry);
-            db.LedgerEntries.Add(new FinancialLedgerEntry
+            await db.LockPolicyRowAsync(policy.Id, ct);
+            var principals = await RebalancePolicyAsync(policy, null, ct);
+            if (ownsTx)
             {
-                TenantId = payment.TenantId, Type = LedgerEntryType.CommissionEarned, Amount = amount,
-                CurrencyCode = policy.CurrencyCode, ReferenceType = nameof(CommissionEntry), ReferenceId = entry.Id,
-                Description = $"Commission recognised for payment {payment.ReceiptNumber} ({percent}% of commissionable premium {policy.CommissionablePremium:N2} {policy.CurrencyCode})"
-            });
-            await db.SaveChangesAsync(ct);
-            if (ownsTx) await tx!.CommitAsync(ct);
+                await db.SaveChangesAsync(ct);
+                await tx!.CommitAsync(ct);
+            }
+            var principal = principals.TryGetValue(payment.Id, out var p) ? p : null;
+            if (ownsTx && principal is not null)
+                await AuditWriter.WriteAsync(db, tenant, "Commission.Recognize", nameof(CommissionEntry), principal.Id.ToString(), $"{principal.Amount} {principal.CurrencyCode}", ct);
+            return principal;
         }
-        catch (DbUpdateException)
+        catch (DbUpdateConcurrencyException)
         {
-            // Concurrent recognition won the unique-key race; return the winner (idempotent).
             if (ownsTx) await tx!.DisposeAsync();
-            db.CommissionEntries.Entry(entry).State = EntityState.Detached;
-            var winner = await db.CommissionEntries.AsNoTracking().FirstOrDefaultAsync(c => c.IdempotencyKey == key, ct);
-            if (winner is not null) return winner;
-            throw;
+            db.DetachAll();
+            // Concurrent recognition won; return its principal for this payment (idempotent).
+            return await db.CommissionEntries.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.IdempotencyKey == $"COMM-PAY-{payment.Id:N}", ct);
         }
-        await AuditWriter.WriteAsync(db, tenant, "Commission.Recognize", nameof(CommissionEntry), entry.Id.ToString(), $"{amount} {entry.CurrencyCode}", ct);
-        return entry;
     }
 
     /// <summary>
-    /// Reverse commission recognised for a voided payment. Reverses any carrier-payment
-    /// allocations against the entries (that cash becomes unapplied/recoverable), posts a
-    /// negative adjustment entry per original (unique key prevents double reversal) and a
-    /// reversing ledger entry. Joins the caller's transaction when one is active.
+    /// Rebalance after a void: the voided receipt drops out of the valid set (attribution → 0,
+    /// allocations reversed, clawback adjustment posted) and remaining receipts absorb their
+    /// recomputed attribution. Joins the caller's transaction (PaymentService.VoidAsync).
     /// </summary>
     public async Task ReverseForVoidedPaymentAsync(Payment payment, string reason, CancellationToken ct = default)
     {
-        var originals = await db.CommissionEntries
-            .Where(c => c.PaymentId == payment.Id && c.ReversesEntryId == null)
-            .ToListAsync(ct);
+        if (payment.PolicyId is null) return;
+        var policy = await db.Policies.Include(p => p.Product).FirstOrDefaultAsync(p => p.Id == payment.PolicyId, ct);
+        if (policy is null) return;
+        await db.LockPolicyRowAsync(policy.Id, ct);
+        await RebalancePolicyAsync(policy, reason, ct);
+        // Caller owns SaveChanges/commit when a transaction is already active; otherwise save here.
+        if (db.CurrentTransaction is null) await db.SaveChangesAsync(ct);
+    }
 
-        var ownsTx = db.CurrentTransaction is null;
-        using var tx = ownsTx ? db.BeginTransaction() : null;
+    /// <summary>
+    /// Recompute per-receipt attribution for a policy and post adjustment/principal entries so
+    /// each payment's net recognised commission equals its attribution. Caller must already hold
+    /// the policy row lock inside a transaction. Returns principal entries by payment id.
+    /// </summary>
+    private async Task<Dictionary<Guid, CommissionEntry>> RebalancePolicyAsync(Policy policy, string? reversalReason, CancellationToken ct)
+    {
+        var agreement = await catalog.ResolveAgreementAsync(policy.CarrierId, policy.ProductId, DateTime.UtcNow, ct);
+        decimal percent, fixedAmount; CommissionType type;
+        if (agreement is not null) { type = agreement.Type; percent = agreement.Percent; fixedAmount = agreement.FixedAmount; }
+        else { type = CommissionType.Percentage; percent = policy.Product?.DefaultCommissionPercent ?? 0m; fixedAmount = 0m; }
+        var fullCommission = CommissionCalculator.Calculate(type, policy.CommissionablePremium, percent, fixedAmount);
 
-        foreach (var entry in originals)
+        // Valid receipts in deterministic chronological order. The in-memory Status filter also
+        // honours a same-transaction void that has not been flushed yet (tracked entity values).
+        var receipts = (await db.Payments
+            .Where(p => p.PolicyId == policy.Id && p.Status == PaymentStatus.Recorded)
+            .OrderBy(p => p.PaymentDateUtc).ThenBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
+            .ToListAsync(ct)).Where(p => p.Status == PaymentStatus.Recorded).ToList();
+
+        var targets = new Dictionary<Guid, decimal>();
+        decimal cumulative = 0m, previousBoundary = 0m;
+        foreach (var receipt in receipts)
         {
-            var reversalKey = $"COMM-REV-{entry.Id:N}";
-            if (await db.CommissionEntries.AnyAsync(c => c.IdempotencyKey == reversalKey, ct)) continue;
+            cumulative += receipt.Amount;
+            var boundary = policy.Premium > 0
+                ? MoneyRules.Round(fullCommission * Math.Min(1m, cumulative / policy.Premium))
+                : fullCommission;
+            targets[receipt.Id] = boundary - previousBoundary;
+            previousBoundary = boundary;
+        }
+        var cumulativeTotal = receipts.Sum(r => r.Amount);
 
-            var allocations = await db.CommissionPaymentAllocations
-                .Where(a => a.CommissionEntryId == entry.Id && a.ReversedAtUtc == null)
-                .ToListAsync(ct);
-            foreach (var allocation in allocations)
+        var allEntries = await db.CommissionEntries
+            .Where(c => c.PolicyId == policy.Id)
+            .OrderBy(c => c.CreatedAtUtc)
+            .ToListAsync(ct);
+        var paymentIds = new HashSet<Guid>(targets.Keys);
+        foreach (var e in allEntries) if (e.PaymentId.HasValue) paymentIds.Add(e.PaymentId.Value);
+
+        var principals = new Dictionary<Guid, CommissionEntry>();
+        foreach (var paymentId in paymentIds)
+        {
+            var target = targets.TryGetValue(paymentId, out var t) ? t : 0m;
+            var entriesForPayment = allEntries.Where(e => e.PaymentId == paymentId).ToList();
+            var principal = entriesForPayment.FirstOrDefault(e => e.ReversesEntryId == null);
+            var net = entriesForPayment.Sum(e => e.Amount);
+            var delta = MoneyRules.Round(target - net);
+
+            if (delta != 0m)
             {
-                allocation.ReversedAtUtc = DateTime.UtcNow;
-                allocation.ReversedByUserId = tenant.UserId;
-                allocation.ReversalReason = $"Premium payment {payment.ReceiptNumber} voided: {reason}";
+                if (principal is null)
+                {
+                    principal = new CommissionEntry
+                    {
+                        TenantId = policy.TenantId, PolicyId = policy.Id, PaymentId = paymentId, CarrierId = policy.CarrierId,
+                        AgentUserId = policy.AgentUserId, Type = type, RatePercent = percent, FixedAmount = fixedAmount,
+                        CommissionablePremium = policy.CommissionablePremium, Amount = delta, CurrencyCode = policy.CurrencyCode,
+                        Status = CommissionStatus.Recognized, IdempotencyKey = $"COMM-PAY-{paymentId:N}", RecognizedAtUtc = DateTime.UtcNow
+                    };
+                    db.CommissionEntries.Add(principal);
+                    AddLedger(policy, LedgerEntryType.CommissionEarned, delta, principal.Id,
+                        $"Commission attributed to receipt {paymentId} for policy {policy.Number}");
+                }
+                else
+                {
+                    var adjustmentKey = $"COMM-ADJ-{paymentId:N}-{target.ToString("0.00", CultureInfo.InvariantCulture)}-{cumulativeTotal.ToString("0.00", CultureInfo.InvariantCulture)}";
+                    if (!await db.CommissionEntries.AnyAsync(c => c.IdempotencyKey == adjustmentKey, ct))
+                    {
+                        var adjustment = new CommissionEntry
+                        {
+                            TenantId = policy.TenantId, PolicyId = policy.Id, PaymentId = paymentId, CarrierId = policy.CarrierId,
+                            AgentUserId = policy.AgentUserId, Type = type, RatePercent = percent, FixedAmount = fixedAmount,
+                            CommissionablePremium = policy.CommissionablePremium, Amount = delta, CurrencyCode = policy.CurrencyCode,
+                            Status = delta > 0 ? CommissionStatus.Recognized : CommissionStatus.Reversed,
+                            IdempotencyKey = adjustmentKey, RecognizedAtUtc = DateTime.UtcNow, ReversesEntryId = principal.Id
+                        };
+                        db.CommissionEntries.Add(adjustment);
+                        AddLedger(policy,
+                            delta > 0 ? LedgerEntryType.CommissionEarned : LedgerEntryType.CommissionReversal,
+                            delta, adjustment.Id,
+                            delta > 0
+                                ? $"Commission rebalance increase for receipt {paymentId} (policy {policy.Number})"
+                                : $"Commission rebalance decrease for receipt {paymentId}: {reversalReason ?? "attribution recomputed"}");
+                    }
+                }
+            }
+            if (principal is null) continue;
+            principals[paymentId] = principal;
+
+            // Reverse excess carrier allocations when attribution shrank below cash already applied.
+            var allocatedNet = await db.CommissionPaymentAllocations
+                .Where(a => a.CommissionEntryId == principal.Id && a.ReversedAtUtc == null)
+                .SumAsync(a => a.Amount, ct);
+            if (allocatedNet > target)
+            {
+                var allocations = await db.CommissionPaymentAllocations
+                    .Where(a => a.CommissionEntryId == principal.Id && a.ReversedAtUtc == null)
+                    .OrderByDescending(a => a.CreatedAtUtc)
+                    .ToListAsync(ct);
+                foreach (var allocation in allocations)
+                {
+                    if (allocatedNet <= target) break;
+                    allocation.ReversedAtUtc = DateTime.UtcNow;
+                    allocation.ReversedByUserId = tenant.UserId;
+                    allocation.ReversalReason = reversalReason ?? "Commission attribution decreased (rebalance)";
+                    allocatedNet -= allocation.Amount;
+                }
             }
 
-            var adjustment = new CommissionEntry
-            {
-                TenantId = entry.TenantId, PolicyId = entry.PolicyId, PaymentId = payment.Id, CarrierId = entry.CarrierId,
-                AgentUserId = entry.AgentUserId, Type = entry.Type, RatePercent = entry.RatePercent, FixedAmount = entry.FixedAmount,
-                CommissionablePremium = entry.CommissionablePremium, Amount = -entry.Amount, CurrencyCode = entry.CurrencyCode,
-                Status = CommissionStatus.Reversed, IdempotencyKey = reversalKey, RecognizedAtUtc = DateTime.UtcNow,
-                ReversesEntryId = entry.Id
-            };
-            db.CommissionEntries.Add(adjustment);
+            // Principal status follows settlement against its effective (target) amount.
+            principal.Status = target > 0 && allocatedNet >= target ? CommissionStatus.Paid : CommissionStatus.Recognized;
+            principal.PaidAtUtc = principal.Status == CommissionStatus.Paid ? (principal.PaidAtUtc ?? DateTime.UtcNow) : null;
+            principal.UpdatedAtUtc = DateTime.UtcNow;
+        }
+        return principals;
+
+        void AddLedger(Policy p, LedgerEntryType ledgerType, decimal amount, Guid referenceId, string description)
+        {
             db.LedgerEntries.Add(new FinancialLedgerEntry
             {
-                TenantId = entry.TenantId, Type = LedgerEntryType.CommissionReversal, Amount = -entry.Amount,
-                CurrencyCode = entry.CurrencyCode, ReferenceType = nameof(CommissionEntry), ReferenceId = adjustment.Id,
-                Description = $"Commission reversal for voided payment {payment.ReceiptNumber} ({reason}); original entry {entry.Id} preserved"
+                TenantId = p.TenantId, Type = ledgerType, Amount = amount, CurrencyCode = p.CurrencyCode,
+                ReferenceType = nameof(CommissionEntry), ReferenceId = referenceId, Description = description
             });
-
-            // Entry is no longer settled: its cash allocations were reversed above.
-            if (entry.Status == CommissionStatus.Paid)
-            {
-                entry.Status = CommissionStatus.Recognized;
-                entry.PaidAtUtc = null;
-                entry.UpdatedAtUtc = DateTime.UtcNow;
-            }
-        }
-
-        if (ownsTx)
-        {
-            await db.SaveChangesAsync(ct);
-            await tx!.CommitAsync(ct);
         }
     }
 
@@ -238,8 +281,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         foreach (var entry in open)
         {
             if (remaining <= 0) break;
-            // Touch the entry row so its RowVersion detects concurrent allocation attempts.
-            entry.UpdatedAtUtc = DateTime.UtcNow;
+            entry.UpdatedAtUtc = DateTime.UtcNow; // touch for RowVersion concurrency detection
             var outstanding = await GetEntryOutstandingAsync(entry, ct);
             if (outstanding <= 0) continue;
             var allocationAmount = Math.Min(remaining, outstanding);
@@ -297,11 +339,10 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     }
 
     /// <summary>
-    /// Per-currency summary derived from entries + allocations:
-    /// EarnedNet = originals (not directly reversed) + adjustment entries;
-    /// Paid = net allocations still applied; Recognized = EarnedNet − Paid (outstanding earned, floored at 0);
-    /// ClawbackRecoverable = reversed allocation amounts (cash to return/recover);
-    /// Unapplied = carrier cash received − Paid allocations applied… reported per currency as received − net allocated.
+    /// Per-currency summary: EarnedNet = Σ all entries except legacy directly-reversed principals
+    /// (principal + adjustment entries net to each payment's attribution);
+    /// Paid = net allocations still applied; Recognized = EarnedNet − Paid (floored at 0);
+    /// ClawbackRecoverable = reversed allocation amounts; Unapplied = received − Paid.
     /// </summary>
     public async Task<Dictionary<string, CommissionSummary>> GetSummaryByCurrencyAsync(CancellationToken ct = default)
     {
@@ -319,8 +360,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         foreach (var e in entries)
         {
             var s = For(e.CurrencyCode);
-            if (e.ReversesEntryId is null && e.Status != CommissionStatus.Reversed) s.EarnedNet += e.Amount;
-            else if (e.ReversesEntryId is not null) s.EarnedNet += e.Amount; // negative adjustment
+            if (!(e.Status == CommissionStatus.Reversed && e.ReversesEntryId == null)) s.EarnedNet += e.Amount;
             if (e.Status == CommissionStatus.Pending) s.Pending += e.Amount;
             if (e.Status == CommissionStatus.Payable) s.Payable += e.Amount;
         }
@@ -330,10 +370,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
             if (a.ReversedAtUtc is null) s.Paid += a.Amount;
             else s.ClawbackRecoverable += a.Amount;
         }
-        foreach (var p in payments)
-        {
-            For(p.CurrencyCode).Received += p.Amount;
-        }
+        foreach (var p in payments) For(p.CurrencyCode).Received += p.Amount;
         foreach (var (currency, s) in result)
         {
             s.Unapplied = s.Received - s.Paid;
@@ -345,17 +382,11 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     public sealed class CommissionSummary
     {
         public decimal Pending, Payable;
-        /// <summary>Originals + adjustments (net earned).</summary>
         public decimal EarnedNet;
-        /// <summary>Net allocations still applied (cash settled against entries).</summary>
         public decimal Paid;
-        /// <summary>Earned but not yet settled (EarnedNet − Paid, floored at 0).</summary>
         public decimal Recognized;
-        /// <summary>Cash received from carriers.</summary>
         public decimal Received;
-        /// <summary>Received − Paid: cash not yet allocated to entries.</summary>
         public decimal Unapplied;
-        /// <summary>Reversed allocation amounts: cash previously applied to reversed business, recoverable/returnable.</summary>
         public decimal ClawbackRecoverable;
     }
 }

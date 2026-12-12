@@ -116,6 +116,33 @@ GitHub Actions: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk
 - **Tests:** `SecurityRegressionTests.cs`, `FinancialRegressionTests.cs`, `OpsRegressionTests.cs`, `PostgresSmokeTests.cs` (new); tightened exact assertions in `IntegrationTests.cs`; seed extended in test infrastructure (both suites).
 - **Docs:** this report, `docs/production-provisioning.md` (new), ADR-004 amendment, `docs/security-overview.md`, `docs/known-limitations.md`, `IMPLEMENTATION_STATUS.md`.
 
+## 13. Round-2 addendum — final hostile audit (financial concurrency, account security, email verification)
+
+A second adversarial pass audited the remediation itself. New defects found in the round-1 code were fixed as follows (all FIXED AND TESTED unless noted):
+
+### 13.1 Payment overpayment race — FIXED AND TESTED (PostgreSQL)
+Round-1 `RecordAsync` read outstanding *before* opening its transaction, so two simultaneous payments could both pass and over-collect. **Fix:** transaction begins first; the policy row is locked (`SELECT … FOR UPDATE` via `LockPolicyRowAsync`, PostgreSQL) before the balance is read; outstanding check, receipt-number allocation (now joins the caller's transaction), payment and ledger inserts all commit atomically; losers either wait and then fail the overpayment check against the winner's committed receipt, or hit the unique indexes and resolve via idempotency lookup. Bounded retry (3×) for `DbUpdateConcurrencyException` re-runs the whole locked operation idempotently. **Proof (real PostgreSQL, barrier-released parallel transactions on separate contexts):** exact-fit pair both succeed (total = premium, ledger intact); 60%+60% pair ⇒ exactly one succeeds, loser gets the overpayment `BusinessException`, exactly one receipt + one ledger entry, outstanding never negative; different-policy pair both succeed (no false contention).
+
+### 13.2 Payment idempotency was fake — FIXED AND TESTED
+The form generated a fresh GUID per POST. **Fix:** key is generated on GET (`PaymentFormViewModel.IdempotencyKey`, hidden field), preserved across retries, enforced by the tenant-scoped unique index as final guard with in-transaction re-check; same key + identical financial payload (customer/policy/amount/currency/method/date) returns the original receipt; same key + different payload is rejected loudly. Cross-tenant reuse creates a distinct tenant-scoped receipt (tested). Concurrent duplicate submissions on PostgreSQL converge to exactly one receipt + one ledger entry (tested).
+
+### 13.3 Commission recognition race + attribution — FIXED AND TESTED (PostgreSQL)
+Round-1 calculated entitlement before its transaction (duplicate-increment race across different payments) and attached increments to whichever payment triggered calculation (voids could reverse the wrong receipt's commission). **New deterministic model** (documented on `CommissionService`): valid receipts ordered by (PaymentDate, CreatedAt, Id); boundary attribution `A_i = B_i − B_{i-1}` with `B_i = Round2(F × min(1, C_i/Premium))`; invariant `Σ entries(payment) == A_payment` maintained by append-only principal/adjustment entries whenever the valid set changes; excess carrier allocations reversed down to attribution (clawback). All rebalances run under the policy row lock in one transaction. **Proof:** concurrent recognition of two payments books the entitlement exactly once (entries + ledger both = F); concurrent recognize-vs-void converges to the remaining-valid entitlement (7,500 = 50% × F) with per-payment nets 0 / 7,500; reordered recording + void of the earlier receipt keeps totals exact (SQLite suite + PostgreSQL suite).
+
+### 13.4 Agency-owner protection was inverted — FIXED AND TESTED
+`ToggleActive` checked last-owner on the *activation* path (`!IsActive` before toggling), allowing deactivation of the last owner and blocking legitimate reactivations; agency administrators could also modify agency owners. **Fix:** check runs on the deactivation path (`activating == false`), inside a transaction holding the tenant row lock (`LockTenantRowAsync`) so concurrent deactivations serialise (PostgreSQL proof: exactly one of two mutual deactivations lands). `RolePolicy` gained `EnsureCanToggleTarget` (owner targets: platform/owner actors only) applied to toggle + admin password-reset; role changes already used `EnsureCanModifyTarget` (now also owner-vs-admin). Tests: admin cannot deactivate/demote owner; platform admin cannot deactivate/demote the *last* owner; ordinary staff reactivation works.
+
+### 13.5 Email confirmation not enforced — FIXED AND TESTED
+`RequireConfirmedAccount` was `false` and owners could activate unconfirmed customers. **Fix:** `RequireConfirmedAccount = true` (staff/provisioned accounts are created confirmed via operator channels, so onboarding is coherent); activation of a customer with unconfirmed email is refused server-side in `ToggleActive`; login surfaces the confirmation-specific message only after credential verification. Tests: unconfirmed cannot sign in; owner activation refused pre-confirmation; confirmation alone doesn't activate; forced-active unconfirmed still cannot sign in; confirmed+activated can.
+
+### 13.6 Warnings & Data Protection smoke config — FIXED AND TESTED
+Audit view now strongly-typed model; Conversion view uses pattern-matching instead of unboxing casts; provisioning CLI uses `Host.CreateApplicationBuilder` (no `BuildServiceProvider`). Verified locally: full build reports **0 CS warnings** (round-1's "zero warnings" claim was indeed false for Razor/ASP0000 — now actually true). CI production smoke mounts a named volume at `/data/dataprotection` and asserts key files persist there; production compose already mounts the persistent volume.
+
+### Round-2 test evidence
+- PostgreSQL concurrency suite (new, gated on `BROKERDESK_TEST_POSTGRES_BASE`, run in CI): **7/7 passed locally** — exact-fit, overpay race, different-policy parallelism, concurrent idempotency, concurrent recognition, concurrent recognize+void, concurrent owner deactivation.
+- SQLite suites: unit 19 + integration/security/financial/ops 61 + E2E 5 all passing (concurrency correctness is claimed from PostgreSQL runs only, per brief §7).
+- CI run for this round: see §10 link update in the follow-up documentation commit.
+
 ## 12. Remaining risks / open items (honest)
 
 - **At-least-once email** delivery window (documented §5) — PARTIALLY MITIGATED by design; exactly-once is impossible with SMTP and is not claimed.

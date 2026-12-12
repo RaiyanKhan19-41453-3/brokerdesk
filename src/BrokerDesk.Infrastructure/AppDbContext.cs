@@ -49,6 +49,21 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
 
     public Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction BeginTransaction() => Database.BeginTransaction();
     public Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? CurrentTransaction => Database.CurrentTransaction;
+    public bool IsPostgreSql => Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
+    public void DetachAll() => ChangeTracker.Clear();
+
+    public async Task LockPolicyRowAsync(Guid policyId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        // SELECT ... FOR UPDATE: competing transactions block on this row until the holder commits/rolls back.
+        await Policies.FromSqlRaw("SELECT * FROM \"Policies\" WHERE \"Id\" = {0} FOR UPDATE", policyId).ToListAsync(ct);
+    }
+
+    public async Task LockTenantRowAsync(Guid tenantId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Tenants.FromSqlRaw("SELECT * FROM \"Tenants\" WHERE \"Id\" = {0} FOR UPDATE", tenantId).ToListAsync(ct);
+    }
 
     protected override void OnModelCreating(ModelBuilder builder)
     {

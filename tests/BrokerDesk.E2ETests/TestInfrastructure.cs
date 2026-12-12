@@ -99,6 +99,8 @@ public sealed class SeededIds
     public Guid CustomerA2UserId { get; set; }
     public Guid ClaimAId { get; set; }
     public Guid ClaimA2Id { get; set; }
+    public Guid OwnerAUserId { get; set; }
+    public Guid PlatformAdminUserId { get; set; }
     public Guid CustomerAId { get; set; }
     public Guid CustomerA2Id { get; set; }
     public Guid CustomerBId { get; set; }
@@ -112,7 +114,7 @@ public sealed class SeededIds
 
 public static class TestSeed
 {
-    public static async Task<SeededIds> SeedAsync(IServiceProvider services)
+    public static async Task<SeededIds> SeedAsync(IServiceProvider services, bool includePlatformAdmin = true)
     {
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -132,7 +134,7 @@ public static class TestSeed
         db.Tenants.AddRange(tenantA, tenantB);
         await db.SaveChangesAsync();
 
-        async Task<ApplicationUser> MkUser(string email, string name, Guid tenantId, Guid? customerId, string role)
+        async Task<ApplicationUser> MkUser(string email, string name, Guid? tenantId, Guid? customerId, string role)
         {
             var user = new ApplicationUser { UserName = email, Email = email, EmailConfirmed = true, FullName = name, TenantId = tenantId, CustomerId = customerId, IsActive = true };
             var result = await users.CreateAsync(user, "Test123!");
@@ -141,10 +143,13 @@ public static class TestSeed
             return user;
         }
 
+        var platformAdmin = includePlatformAdmin
+            ? await MkUser("platform-admin@test.local", "Test Platform Admin", null, null, RoleNames.PlatformAdministrator)
+            : null;
         var agentA = await MkUser("agent-a@test.local", "Test Agent A", tenantA.Id, null, RoleNames.Agent);
         await MkUser("finance-a@test.local", "Test Finance A", tenantA.Id, null, RoleNames.FinanceOfficer);
         await MkUser("claims-a@test.local", "Test Claims A", tenantA.Id, null, RoleNames.ClaimsOfficer);
-        await MkUser("owner-a@test.local", "Test Owner A", tenantA.Id, null, RoleNames.AgencyOwner);
+        var ownerA = await MkUser("owner-a@test.local", "Test Owner A", tenantA.Id, null, RoleNames.AgencyOwner);
         var adminA = await MkUser("admin-a@test.local", "Test Admin A", tenantA.Id, null, RoleNames.AgencyAdministrator);
         var victim = await MkUser("victim@test.local", "Test Victim", tenantA.Id, null, RoleNames.Agent);
         var demoteAdmin = await MkUser("demote-a@test.local", "Test Demote Admin", tenantA.Id, null, RoleNames.AgencyAdministrator);
@@ -206,6 +211,7 @@ public static class TestSeed
             VictimUserId = victim.Id, DemoteAdminUserId = demoteAdmin.Id,
             CustomerAUserId = customerAUser.Id, CustomerA2UserId = customerA2User.Id,
             ClaimAId = claimA.Id, ClaimA2Id = claimA2.Id,
+            OwnerAUserId = ownerA.Id, PlatformAdminUserId = platformAdmin?.Id ?? Guid.Empty,
             CustomerAId = customerA.Id, CustomerA2Id = customerA2.Id, CustomerBId = customerB.Id,
             CarrierAId = carrierA.Id, ProductAId = productA.Id,
             PolicyAId = policyA.Id, PolicyA2Id = policyA2.Id, PolicyBId = policyB.Id,

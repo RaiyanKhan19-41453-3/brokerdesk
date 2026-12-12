@@ -46,16 +46,37 @@ public static class RolePolicy
             throw new BusinessException($"Role '{requestedRole}' cannot be assigned by a user with role '{actingRole ?? "none"}'.");
     }
 
-    /// <summary>Only a platform administrator may modify an account that currently holds the PlatformAdministrator role.</summary>
+    /// <summary>
+    /// Role-change target protection: platform administrators only by platform administrators;
+    /// agency owners only by platform administrators or agency owners (never by agency
+    /// administrators); customer accounts never converted via staff administration.
+    /// </summary>
     public static void EnsureCanModifyTarget(string? actingRole, IEnumerable<string> currentRoles)
     {
-        if (currentRoles.Contains(RoleNames.PlatformAdministrator) && actingRole != RoleNames.PlatformAdministrator)
+        var roles = currentRoles.ToList();
+        if (roles.Contains(RoleNames.PlatformAdministrator) && actingRole != RoleNames.PlatformAdministrator)
             throw new BusinessException("Platform administrator accounts can only be managed by a platform administrator.");
+        if (roles.Contains(RoleNames.AgencyOwner)
+            && actingRole is not (RoleNames.PlatformAdministrator or RoleNames.AgencyOwner))
+            throw new BusinessException("Agency owner accounts cannot be modified by an agency administrator.");
         // Customer accounts are managed via the registration/activation workflow, never converted to staff here.
-        if (currentRoles.Contains(RoleNames.Customer) && actingRole != RoleNames.PlatformAdministrator)
-            throw new BusinessException("Customer accounts cannot be converted or modified through staff user administration.");
-        if (currentRoles.Contains(RoleNames.Customer) && actingRole == RoleNames.PlatformAdministrator)
-            throw new BusinessException("Customer accounts are activated/deactivated only; staff conversion requires the customer registration workflow.");
+        if (roles.Contains(RoleNames.Customer))
+            throw new BusinessException("Customer accounts cannot be converted through staff user administration; staff conversion requires the customer registration workflow.");
+    }
+
+    /// <summary>
+    /// Activation/deactivation + admin password-reset target protection. Customer activation is the
+    /// legitimate agency workflow and stays allowed for owners/admins; agency-owner targets are
+    /// protected from agency administrators; platform-administrator targets only by platform administrators.
+    /// </summary>
+    public static void EnsureCanToggleTarget(string? actingRole, IEnumerable<string> currentRoles)
+    {
+        var roles = currentRoles.ToList();
+        if (roles.Contains(RoleNames.PlatformAdministrator) && actingRole != RoleNames.PlatformAdministrator)
+            throw new BusinessException("Platform administrator accounts can only be managed by a platform administrator.");
+        if (roles.Contains(RoleNames.AgencyOwner)
+            && actingRole is not (RoleNames.PlatformAdministrator or RoleNames.AgencyOwner))
+            throw new BusinessException("Agency owner accounts cannot be activated, deactivated or reset by an agency administrator.");
     }
 
     /// <summary>Roles that are appropriate assignees for claims work (used for claims-officer assignment checks).</summary>

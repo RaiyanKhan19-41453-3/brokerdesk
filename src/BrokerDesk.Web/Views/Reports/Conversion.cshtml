@@ -1,5 +1,5 @@
 @model List<BrokerDesk.Domain.Quotation>
-@{ var byStatus = (List<(BrokerDesk.Domain.QuotationStatus, int)>)ViewData["ByStatus"]!; var total = (int)ViewData["Total"]; var converted = (int)ViewData["Converted"]; }
+@{ var byStatus = (List<(BrokerDesk.Domain.QuotationStatus, int)>)ViewData["ByStatus"]!; var total = ViewData["Total"] is int t ? t : 0; var converted = ViewData["Converted"] is int c ? c : 0; }
 <div class="page-head"><div><h1>Quotation conversion</h1><p class="lead">From first request to accepted offer.</p></div><div class="actions"><a class="btn btn-outline" asp-action="Index">All reports</a></div></div>
 <form class="filterbar" method="get"><div class="field"><label for="from">From</label><input id="from" name="from" type="date" value="@Context.Request.Query["from"]" /></div><div class="field"><label for="to">To</label><input id="to" name="to" type="date" value="@Context.Request.Query["to"]" /></div><button class="btn btn-outline" type="submit">Apply</button></form>
 <div class="grid grid-3" style="margin-bottom:16px;">

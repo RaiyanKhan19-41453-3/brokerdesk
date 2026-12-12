@@ -383,10 +383,137 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task AgencyAdmin_CannotDeactivateOrDemoteOwner()
+    {
+        var admin = await HttpTestHelpers.LoginAsync(_factory, "admin-a@test.local", "Test123!");
+
+        var deactivate = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/ToggleActive", new Dictionary<string, string>
+        {
+            ["id"] = _ids.OwnerAUserId.ToString()
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, deactivate.StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            var owner = await db.Users.AsNoTracking().FirstAsync(u => u.Id == _ids.OwnerAUserId);
+            Assert.True(owner.IsActive);
+        }
+
+        var demote = await HttpTestHelpers.PostFormAsync(admin, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = _ids.OwnerAUserId.ToString(), ["role"] = RoleNames.Agent
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, demote.StatusCode);
+        await AssertUserRolesAsync(_ids.OwnerAUserId, RoleNames.AgencyOwner);
+    }
+
+    [Fact]
+    public async Task LastActiveOwner_CannotBeDeactivatedOrDemoted()
+    {
+        // Tenant A has exactly one active owner (owner-a) in the shared seed.
+        var pa = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+
+        var deactivate = await HttpTestHelpers.PostFormAsync(pa, "/UsersAdmin/ToggleActive", new Dictionary<string, string>
+        {
+            ["id"] = _ids.OwnerAUserId.ToString()
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, deactivate.StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            var owner = await db.Users.AsNoTracking().FirstAsync(u => u.Id == _ids.OwnerAUserId);
+            Assert.True(owner.IsActive);
+        }
+
+        var demote = await HttpTestHelpers.PostFormAsync(pa, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = _ids.OwnerAUserId.ToString(), ["role"] = RoleNames.Agent
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, demote.StatusCode);
+        await AssertUserRolesAsync(_ids.OwnerAUserId, RoleNames.AgencyOwner);
+    }
+
+    [Fact]
+    public async Task Owner_CanReactivateStaffAccount()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var create = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "reactivate-me@test.local", ["FullName"] = "Reactivate Me", ["Role"] = RoleNames.Agent, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, create.StatusCode);
+        Guid userId;
+        await using (var db = await AdminDbAsync())
+        {
+            userId = (await db.Users.AsNoTracking().FirstAsync(u => u.Email == "reactivate-me@test.local")).Id;
+        }
+        var deactivate = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/ToggleActive", new Dictionary<string, string> { ["id"] = userId.ToString() }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, deactivate.StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.False((await db.Users.AsNoTracking().FirstAsync(u => u.Id == userId)).IsActive);
+        }
+        // Legitimate reactivation must NOT be blocked by last-owner guard (target is not an owner).
+        var reactivate = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/ToggleActive", new Dictionary<string, string> { ["id"] = userId.ToString() }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, reactivate.StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.True((await db.Users.AsNoTracking().FirstAsync(u => u.Id == userId)).IsActive);
+        }
+    }
+
+    [Fact]
+    public async Task UnconfirmedCustomer_CannotBeActivated_OrSignInWhenForcedActive()
+    {
+        var anon = HttpTestHelpers.NoRedirectClient(_factory);
+        var register = await HttpTestHelpers.PostFormAsync(anon, "/Account/Register", new Dictionary<string, string>
+        {
+            ["TenantId"] = _ids.TenantA.ToString(), ["FirstName"] = "Uma", ["LastName"] = "Unconfirmed",
+            ["Email"] = "uma-unconfirmed@test.local", ["Password"] = "Test123!", ["ConfirmPassword"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, register.StatusCode);
+
+        Guid userId;
+        await using (var db = await AdminDbAsync())
+        {
+            var user = await db.Users.AsNoTracking().FirstAsync(u => u.Email == "uma-unconfirmed@test.local");
+            Assert.False(user.EmailConfirmed);
+            Assert.False(user.IsActive);
+            userId = user.Id;
+        }
+
+        // Owner activation attempt must be refused (email unconfirmed).
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var activate = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/ToggleActive", new Dictionary<string, string>
+        {
+            ["id"] = userId.ToString()
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, activate.StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.False((await db.Users.AsNoTracking().FirstAsync(u => u.Id == userId)).IsActive);
+        }
+
+        // Even if an administrator forced IsActive=true in the database, sign-in is refused
+        // by RequireConfirmedAccount with the confirmation-specific message.
+        await using (var db = await AdminDbAsync())
+        {
+            var user = await db.Users.FirstAsync(u => u.Id == userId);
+            user.IsActive = true;
+            await db.SaveChangesAsync();
+        }
+        var loginClient = HttpTestHelpers.NoRedirectClient(_factory);
+        var login = await HttpTestHelpers.PostFormAsync(loginClient, "/Account/Login", new Dictionary<string, string>
+        {
+            ["Email"] = "uma-unconfirmed@test.local", ["Password"] = "Test123!", ["RememberMe"] = "false"
+        });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        Assert.Contains("confirm your email", await login.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {
         using var factory = new BrokerDeskTestFactory();
-        var seeded = await TestSeed.SeedAsync(factory.Services);
+        var seeded = await TestSeed.SeedAsync(factory.Services, includePlatformAdmin: false);
 
         await using var scope = factory.Services.CreateAsyncScope();
         var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();

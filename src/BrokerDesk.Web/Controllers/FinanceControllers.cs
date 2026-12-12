@@ -23,6 +23,7 @@ public class PaymentsController(PaymentService service, CommissionService commis
     {
         var model = new PaymentFormViewModel
         {
+            IdempotencyKey = Guid.NewGuid().ToString("N"),
             CustomerId = customerId ?? Guid.Empty, PolicyId = policyId,
             Customers = await db.Customers.AsNoTracking().OrderBy(c => c.FirstName).ToListAsync(ct),
             Policies = await db.Policies.AsNoTracking().OrderByDescending(p => p.CreatedAtUtc).ToListAsync(ct)
@@ -45,7 +46,8 @@ public class PaymentsController(PaymentService service, CommissionService commis
         {
             var payment = await service.RecordAsync(new PaymentRecordInput(
                 model.CustomerId, model.PolicyId, model.Amount, model.CurrencyCode, model.Method,
-                model.Reference, model.PaymentDate, model.Notes, Guid.NewGuid().ToString("N")), ct);
+                model.Reference, model.PaymentDate, model.Notes,
+                string.IsNullOrWhiteSpace(model.IdempotencyKey) ? Guid.NewGuid().ToString("N") : model.IdempotencyKey), ct);
             // Commission is recognised (idempotently) when premium is received.
             var commission = await commissions.RecognizeForPaymentAsync(payment, ct);
             TempData["Success"] = commission is null

@@ -24,10 +24,15 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
         await Guard.RequireFound(db.Payments.Include(p => p.Customer).Include(p => p.Policy).FirstOrDefaultAsync(p => p.Id == id, ct), "Payment");
 
     /// <summary>
-    /// Record a premium receipt. Financial records are append-only: a correction is made by
-    /// voiding, which writes a reversing ledger entry. Idempotency keys make retries safe.
-    /// Overpayment against a linked policy is rejected (no silent negative receivables);
-    /// payments with no policy link are recorded as unallocated customer receipts.
+    /// Record a premium receipt — concurrency-safe against double-spending the same outstanding
+    /// premium. The transaction begins BEFORE any balance is read; for policy-linked payments the
+    /// policy row is locked (`SELECT … FOR UPDATE` on PostgreSQL via <see cref="IApplicationDbContext.LockPolicyRowAsync"/>),
+    /// so a competing recording for the same policy blocks until this transaction commits or rolls
+    /// back, then re-reads the outstanding balance including this payment. Different policies lock
+    /// different rows and proceed in parallel. Unique indexes on (TenantId, IdempotencyKey) and
+    /// (TenantId, ReceiptNumber) are the final safeguard; a unique-violation loser re-reads by
+    /// idempotency key and returns the winner only when the financial payload matches exactly.
+    /// Financial records are append-only: corrections are made by voiding (reversing ledger entry).
     /// </summary>
     public async Task<Payment> RecordAsync(PaymentRecordInput input, CancellationToken ct = default)
     {
@@ -35,57 +40,109 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
         MoneyRules.ValidateAmount(input.Amount);
         var tenantId = Guard.RequireTenant(tenant);
         var amount = MoneyRules.Round(input.Amount);
+        var currency = input.CurrencyCode.Trim().ToUpperInvariant();
 
-        if (!string.IsNullOrWhiteSpace(input.IdempotencyKey))
+        // Fast path (outside tx): exact replay of a committed request.
+        var existing = await FindByIdempotencyKeyAsync(input, tenantId, amount, currency, ct);
+        if (existing is not null) return existing;
+
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
         {
-            var existing = await db.Payments.FirstOrDefaultAsync(p => p.IdempotencyKey == input.IdempotencyKey && p.TenantId == tenantId, ct);
-            if (existing is not null) return existing;
+            try
+            {
+                return await RecordOnceAsync(input, tenantId, amount, currency, ct);
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < maxAttempts)
+            {
+                db.DetachAll();
+                continue; // retryable: re-run the whole locked transaction (idempotency rechecked inside)
+            }
         }
-
-        var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == input.CustomerId, ct)
-            ?? throw new BusinessException("Customer was not found.");
-        Policy? policy = null;
-        if (input.PolicyId.HasValue)
-        {
-            policy = await db.Policies.FirstOrDefaultAsync(p => p.Id == input.PolicyId, ct)
-                ?? throw new BusinessException("Policy was not found.");
-            if (policy.CustomerId != customer.Id) throw new BusinessException("The policy does not belong to the selected customer.");
-            if (!string.Equals(policy.CurrencyCode, input.CurrencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
-                throw new BusinessException("Payment currency must match the policy currency. Different currencies are never silently aggregated.");
-            if (policy.Status is PolicyStatus.Cancelled or PolicyStatus.Lapsed)
-                throw new BusinessException("Payments cannot be recorded against a cancelled or lapsed policy.");
-            var alreadyPaid = await db.Payments
-                .Where(p => p.PolicyId == policy.Id && p.Status == PaymentStatus.Recorded)
-                .SumAsync(p => p.Amount, ct);
-            var outstanding = policy.Premium - alreadyPaid;
-            if (amount > outstanding)
-                throw new BusinessException($"Payment of {amount} {policy.CurrencyCode} exceeds the outstanding premium of {MoneyRules.Round(outstanding)} {policy.CurrencyCode} for policy {policy.Number}. Overpayments are not accepted; record the exact outstanding amount or an endorsement must increase the premium first.");
-        }
-
-        var receiptNumber = await numbers.NextAsync(NumberService.Payment, "RC", () => numbers.MaxPaymentSuffixAsync(ct), ct);
-        var payment = new Payment
-        {
-            TenantId = tenantId, ReceiptNumber = receiptNumber, CustomerId = customer.Id, PolicyId = policy?.Id,
-            Amount = amount, CurrencyCode = input.CurrencyCode.Trim().ToUpperInvariant(),
-            Method = input.Method, Reference = input.Reference,
-            PaymentDateUtc = DateTime.SpecifyKind(input.PaymentDateUtc, DateTimeKind.Utc),
-            Status = PaymentStatus.Recorded, RecordedByUserId = tenant.UserId, Notes = input.Notes,
-            IdempotencyKey = input.IdempotencyKey
-        };
-
-        using var tx = db.BeginTransaction();
-        db.Payments.Add(payment);
-        db.LedgerEntries.Add(new FinancialLedgerEntry
-        {
-            TenantId = tenantId, Type = LedgerEntryType.PremiumReceipt, Amount = payment.Amount,
-            CurrencyCode = payment.CurrencyCode, ReferenceType = nameof(Payment), ReferenceId = payment.Id,
-            Description = $"Premium receipt {payment.ReceiptNumber} for customer {customer.DisplayName}"
-        });
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        await AuditWriter.WriteAsync(db, tenant, "Payment.Record", nameof(Payment), payment.Id.ToString(), payment.ReceiptNumber, ct);
-        return payment;
     }
+
+    private async Task<Payment> RecordOnceAsync(PaymentRecordInput input, Guid tenantId, decimal amount, string currency, CancellationToken ct)
+    {
+        using var tx = db.BeginTransaction();
+        try
+        {
+            // Re-check idempotency inside the transaction (concurrent duplicate may have committed).
+            var replay = await FindByIdempotencyKeyAsync(input, tenantId, amount, currency, ct);
+            if (replay is not null) { await tx.CommitAsync(ct); return replay; }
+
+            var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == input.CustomerId, ct)
+                ?? throw new BusinessException("Customer was not found.");
+            Policy? policy = null;
+            if (input.PolicyId.HasValue)
+            {
+                // Lock BEFORE reading the balance: competitors for this policy now serialise here.
+                await db.LockPolicyRowAsync(input.PolicyId.Value, ct);
+                policy = await db.Policies.FirstOrDefaultAsync(p => p.Id == input.PolicyId, ct)
+                    ?? throw new BusinessException("Policy was not found.");
+                if (policy.CustomerId != customer.Id) throw new BusinessException("The policy does not belong to the selected customer.");
+                if (!string.Equals(policy.CurrencyCode, currency, StringComparison.OrdinalIgnoreCase))
+                    throw new BusinessException("Payment currency must match the policy currency. Different currencies are never silently aggregated.");
+                if (policy.Status is PolicyStatus.Cancelled or PolicyStatus.Lapsed)
+                    throw new BusinessException("Payments cannot be recorded against a cancelled or lapsed policy.");
+                var alreadyPaid = await db.Payments
+                    .Where(p => p.PolicyId == policy.Id && p.Status == PaymentStatus.Recorded)
+                    .SumAsync(p => p.Amount, ct);
+                var outstanding = policy.Premium - alreadyPaid;
+                if (amount > outstanding)
+                    throw new BusinessException($"Payment of {amount} {currency} exceeds the outstanding premium of {MoneyRules.Round(outstanding)} {currency} for policy {policy.Number}. Overpayments are not accepted; record the exact outstanding amount or an endorsement must increase the premium first.");
+            }
+
+            var receiptNumber = await numbers.NextAsync(NumberService.Payment, "RC", () => numbers.MaxPaymentSuffixAsync(ct), ct);
+            var payment = new Payment
+            {
+                TenantId = tenantId, ReceiptNumber = receiptNumber, CustomerId = customer.Id, PolicyId = policy?.Id,
+                Amount = amount, CurrencyCode = currency,
+                Method = input.Method, Reference = input.Reference,
+                PaymentDateUtc = DateTime.SpecifyKind(input.PaymentDateUtc, DateTimeKind.Utc),
+                Status = PaymentStatus.Recorded, RecordedByUserId = tenant.UserId, Notes = input.Notes,
+                IdempotencyKey = input.IdempotencyKey
+            };
+            db.Payments.Add(payment);
+            db.LedgerEntries.Add(new FinancialLedgerEntry
+            {
+                TenantId = tenantId, Type = LedgerEntryType.PremiumReceipt, Amount = payment.Amount,
+                CurrencyCode = payment.CurrencyCode, ReferenceType = nameof(Payment), ReferenceId = payment.Id,
+                Description = $"Premium receipt {payment.ReceiptNumber} for customer {customer.DisplayName}"
+            });
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            await AuditWriter.WriteAsync(db, tenant, "Payment.Record", nameof(Payment), payment.Id.ToString(), payment.ReceiptNumber, ct);
+            return payment;
+        }
+        catch (DbUpdateException)
+        {
+            // Unique-violation race (idempotency key or receipt number): rollback leaves nothing behind.
+            await tx.DisposeAsync();
+            db.DetachAll();
+            var winner = await FindByIdempotencyKeyAsync(input, tenantId, amount, currency, ct);
+            if (winner is not null) return winner;
+            throw;
+        }
+    }
+
+    /// <summary>Find a committed payment by tenant-scoped idempotency key; verify the financial payload matches exactly or reject reuse.</summary>
+    private async Task<Payment?> FindByIdempotencyKeyAsync(PaymentRecordInput input, Guid tenantId, decimal amount, string currency, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(input.IdempotencyKey)) return null;
+        var existing = await db.Payments.FirstOrDefaultAsync(p => p.IdempotencyKey == input.IdempotencyKey && p.TenantId == tenantId, ct);
+        if (existing is null) return null;
+        var samePayload = existing.CustomerId == input.CustomerId
+            && existing.PolicyId == input.PolicyId
+            && existing.Amount == amount
+            && string.Equals(existing.CurrencyCode, currency, StringComparison.OrdinalIgnoreCase)
+            && existing.Method == input.Method
+            // PostgreSQL timestamptz stores microsecond precision; compare at that granularity.
+            && TruncateToMicroseconds(existing.PaymentDateUtc) == TruncateToMicroseconds(DateTime.SpecifyKind(input.PaymentDateUtc, DateTimeKind.Utc));
+        if (!samePayload)
+            throw new BusinessException("This idempotency key was already used for a different payment. Supply a new key for a new payment.");
+        return existing;
+    }
+
 
     /// <summary>
     /// Void a receipt: reversing ledger entry for the premium, and commission correction via
@@ -114,6 +171,9 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
         await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Payment.Void", nameof(Payment), payment.Id.ToString(), $"{payment.ReceiptNumber}: {reason}", ct);
     }
+
+    private static DateTime TruncateToMicroseconds(DateTime value) =>
+        new(value.Ticks - (value.Ticks % 10), DateTimeKind.Utc);
 
     /// <summary>Outstanding premium per policy: premium (as endorsed) minus recorded (non-voided) receipts, same currency only. Never negative: overpayment is rejected at recording time.</summary>
     public async Task<Dictionary<string, decimal>> GetOutstandingByCurrencyAsync(CancellationToken ct = default)

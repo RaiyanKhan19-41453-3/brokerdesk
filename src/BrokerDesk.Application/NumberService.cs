@@ -26,7 +26,10 @@ public sealed class NumberService(IApplicationDbContext db, ITenantContext tenan
     public async Task<string> NextAsync(string sequenceName, string prefix, Func<Task<int>> currentMaxProvider, CancellationToken ct = default)
     {
         var tenantId = Guard.RequireTenant(tenant);
-        using var tx = db.BeginTransaction();
+        // Join the caller's transaction when one is active (e.g. payment recording locks the
+        // policy first, then allocates a receipt number inside the same atomic transaction).
+        var ownsTx = db.CurrentTransaction is null;
+        using var tx = ownsTx ? db.BeginTransaction() : null;
         var row = await db.TenantSequences.FirstOrDefaultAsync(s => s.TenantId == tenantId && s.SequenceName == sequenceName, ct);
         if (row is null)
         {
@@ -47,7 +50,7 @@ public sealed class NumberService(IApplicationDbContext db, ITenantContext tenan
         }
 
         var allocated = await AllocateInTransactionAsync(row, ct);
-        await tx.CommitAsync(ct);
+        if (ownsTx) await tx!.CommitAsync(ct);
         return $"{prefix}-{allocated:D5}";
     }
 

@@ -2,6 +2,7 @@
 <div class="page-head"><div><h1>Record premium receipt</h1><p class="lead">Recording a receipt recognises the related commission (pro-rated, idempotent). The receipt is immutable except by voiding with a reason.</p></div></div>
 <div class="card"><form asp-action="Create" method="post">
     @Html.AntiForgeryToken()
+    <input asp-for="IdempotencyKey" type="hidden" />
     <div asp-validation-summary="ModelOnly" class="validation-summary-errors"></div>
     <div class="form-grid">
         <div class="field"><label asp-for="CustomerId">Customer</label><select asp-for="CustomerId" asp-items="@(new SelectList(Model.Customers, "Id", "DisplayName"))" required><option value="">Select customer…</option></select><span asp-validation-for="CustomerId" class="field-validation-error"></span></div>

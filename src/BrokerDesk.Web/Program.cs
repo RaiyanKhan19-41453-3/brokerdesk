@@ -37,7 +37,11 @@ builder.Services.AddIdentity<ApplicationUser, IdentityRole<Guid>>(options =>
     options.User.RequireUniqueEmail = true;
     options.Lockout.MaxFailedAccessAttempts = 5;
     options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
-    options.SignIn.RequireConfirmedAccount = false;
+    // Email confirmation is required to sign in. Administrator-created staff accounts and the
+    // one-time provisioning flow set EmailConfirmed=true at creation (operator-verified channel);
+    // self-registered customers remain unconfirmed until they prove email ownership, and are
+    // additionally gated by agency activation (IsActive) in AccountController/middleware.
+    options.SignIn.RequireConfirmedAccount = true;
 })
 .AddEntityFrameworkStores<AppDbContext>()
 .AddDefaultTokenProviders();

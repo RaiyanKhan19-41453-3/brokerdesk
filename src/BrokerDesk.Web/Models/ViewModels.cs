@@ -178,6 +178,8 @@ public class PaymentFormViewModel
     public string? Reference { get; set; }
     public DateTime PaymentDate { get; set; } = DateTime.UtcNow;
     public string? Notes { get; set; }
+    /// <summary>Stable client-generated idempotency key for this form instance: generated on GET, preserved through retries.</summary>
+    public string IdempotencyKey { get; set; } = string.Empty;
     public List<Customer> Customers { get; set; } = new();
     public List<Policy> Policies { get; set; } = new();
 }
