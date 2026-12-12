@@ -235,7 +235,7 @@ The round-4 test re-recognized a second payment before asserting, masking any st
 ### 16.5 Round-5 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 89 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 13 via env) · E2E 5 ✅ — **113 total**, zero warnings verified by build-output inspection
 - PostgreSQL suites repeated consecutively without flakes (after fixing the held-lock test's lock-wait detection: row-lock waits surface as `transactionid` waits in `pg_locks`)
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49001152533 on `7918a5c` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 5)
 Retry-exhaustion path verified via the shared verification helper rather than forced triple-conflict injection (§16.2); actor-TOCTOU mid-request interleaving remains structurally addressed, not externally provable (§15.5); concurrency proven functionally, not load-tested. No production-readiness/compliance claim.
