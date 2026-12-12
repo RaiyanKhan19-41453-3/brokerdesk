@@ -259,7 +259,7 @@ Rewritten with a held policy-lock transaction: recognition on a dedicated thread
 ### Round-6 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 97 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 17) · E2E 5 ✅ — **121 total**, zero warnings verified from build output; PostgreSQL suites repeated consecutively without flakes
 - Migrations verified on fresh DB (suites) and on the existing development DB with allocation history
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49003294180 on `a0ef44b` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 6)
 Actor-TOCTOU mid-request interleaving remains structurally addressed (reload-after-lock) with sequential stale-session proof (§15.5) rather than externally forced interleaving; recognition exhaustion verification uses the shared attribution helper rather than forced triple-conflict injection (§16.2). No production-readiness/compliance claim.
