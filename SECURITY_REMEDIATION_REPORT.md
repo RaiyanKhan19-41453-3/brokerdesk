@@ -4,8 +4,8 @@ Hostile engineering audit & remediation of the existing BrokerDesk application.
 Classification key: **FIXED AND TESTED** · **FIXED BUT NOT FULLY VERIFIED** · **PARTIALLY MITIGATED** · **OPEN / NOT FIXED**.
 
 - Initial commit audited: `0123214` (clean tree, no uncommitted changes found)
-- Final commit: see `git log -1` on `main` (this report is committed with the remediation)
-- GitHub Actions: see §10 (link added after the green run)
+- Remediation commits: `2ae9246` (code+tests+docs), `c0dd359` (CI production-smoke fresh-database fix); this report update follows on `main`
+- GitHub Actions (green): https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48983248038 (run on `c0dd359`; all 10 steps passed — prod build, dev stack as runner UID, PostgreSQL migrations, full suite, PostgreSQL smoke, production provisioning smoke)
 - Scope discipline: no new features; .NET 10 MVC/EF/PostgreSQL/Identity modular monolith and Docker-only workflow preserved.
 
 ---
@@ -103,7 +103,7 @@ All commands run inside Docker (`docker compose exec web …`); host has no .NET
 | Fresh dev stack (new Dockerfile/compose): migrations ×2, seed counts, login | ✅ Verified locally |
 | Compiler warnings | 0 |
 
-GitHub Actions final run: **<LINK_AFTER_PUSH>** — status updated in the follow-up commit once green. Local green ≠ remote green is treated as incomplete by definition (§16 of the brief); this report does not claim completion until that run passes.
+GitHub Actions: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48983248038 on commit `c0dd359` (all steps passed). The first attempt (`2ae9246`, run 48981194268) failed only at the production-smoke step because it reused the seeded dev database — the one-time bootstrap correctly refused (exit 2, verified in logs); the step now uses a fresh database and passes. The follow-up documentation commit re-runs CI and must also be green for completion to be claimed.
 
 ## 11. Files changed (summary)
 
@@ -121,6 +121,6 @@ GitHub Actions final run: **<LINK_AFTER_PUSH>** — status updated in the follow
 - **At-least-once email** delivery window (documented §5) — PARTIALLY MITIGATED by design; exactly-once is impossible with SMTP and is not claimed.
 - **Malware scanning** of uploads — OPEN for commercial deployment (signature validation only). **Multi-replica storage** (local volume) — OPEN (interface ready). **Carrier/bank integrations, filed rating/tax, AV, TLS termination** — deployment work, out of remediation scope.
 - **Concurrent commission allocation** relies on entry row-version touches + transactions (PostgreSQL row locks); proven on SQLite + PostgreSQL round-trips, not load-tested.
-- **CI green** is the outstanding gate at time of writing (see §10 link); if Actions surfaces environment-specific failures they will be fixed and re-pushed rather than papered over.
+- **CI green** achieved on `c0dd359` (run 48983248038); the documentation-only follow-up commit re-runs the same workflow and is verified green before completion is claimed.
 
 No finding above is marked complete without a passing regression test or a verified runtime check. No regulatory-compliance or production-readiness claim is made.
