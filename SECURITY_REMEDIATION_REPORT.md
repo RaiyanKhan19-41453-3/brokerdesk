@@ -212,7 +212,7 @@ Endorsement (was: read-then-transact — now lock-then-read), policy transitions
 ### Round-4 evidence
 - Local (Docker): unit 19 ✅ · integration+regression 80 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 10 via env) · E2E 5 ✅ — **104 total**, zero warnings
 - PostgreSQL concurrency/hardening suites stable across repeated runs (the round-3 combined run initially exposed a real `timestamptz` microsecond-truncation bug in the idempotency fingerprint — fixed and re-verified ×3)
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48995938499 on `e16b2e7` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 4)
 Actor-TOCTOU proof limitation (§15.5); agreement catalogue snapshot semantics (§15.1); concurrency proven functionally, not load-tested. No production-readiness/compliance claim.
