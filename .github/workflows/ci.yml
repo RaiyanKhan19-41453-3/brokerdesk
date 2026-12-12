@@ -74,7 +74,7 @@ jobs:
             brokerdesk:ci /app/provisioning/BrokerDesk.Provisioning.dll
           curl -fs http://localhost:8086/Account/Login | grep -qi "sign in"
           # Data Protection keys persisted to the mounted volume (not container-ephemeral).
-          KEYCOUNT=$(docker run --rm -v brokerdesk-prodsmoke-keys:/data/dataprotection brokerdesk:ci ls -la /data/dataprotection | grep -c "xml" || true)
+          KEYCOUNT=$(docker run --rm --entrypoint sh -v brokerdesk-prodsmoke-keys:/data/dataprotection brokerdesk:ci -c 'ls -la /data/dataprotection' | grep -c "xml" || true)
           echo "persisted data-protection key files: $KEYCOUNT"
           test "$KEYCOUNT" -ge 1
           docker rm -f brokerdesk-prod-smoke >/dev/null
