@@ -283,7 +283,7 @@ Snapshot audit found three genuinely redundant single-column indexes whose leadi
 ### Round-7 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 99 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 17) · E2E 5 ✅ — **123 total**, zero warnings verified from build output; PostgreSQL suites repeated consecutively without flakes
 - Fresh-DB migrations (suites) and existing-DB upgrade with allocation history (dev stack) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49008630722 on `81a514d` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 7)
 Actor-TOCTOU mid-request interleaving remains structurally addressed (reload-after-lock) with sequential stale-session proof (§15.5/§18.1) rather than externally forced interleaving; retry-exhaustion verification via shared helper (§16.2) unchanged. No production-readiness/compliance claim.
