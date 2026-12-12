@@ -88,6 +88,7 @@ public interface IApplicationDbContext
     Task LockCommissionEntryRowAsync(Guid entryId, CancellationToken ct = default);
     /// <summary>Detach all tracked entities (used to reset state after a rolled-back transaction).</summary>
     void DetachAll();
+    Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry Entry(object entity);
 }
 
 /// <summary>Tenant-aware read model over Identity users. The Application layer never queries Identity tables directly;

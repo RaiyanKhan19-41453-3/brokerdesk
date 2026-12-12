@@ -182,5 +182,40 @@ Lock ordering across workflows: record/recognize/void take policy (→ payment) 
 - Production image: built; provisioning + Data Protection persistence checks green in CI
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48993896328 on `ae3d8fb` (all steps incl. PostgreSQL smoke/concurrency and production smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 15. Round-4 addendum — recognition lock ordering, honest concurrency classification, shared entry-locking protocol, actor revalidation
+
+A fourth hostile pass audited the round-3 mechanisms themselves. Findings (all FIXED AND TESTED unless noted):
+
+### 15.1 Recognition read its calculation inputs before locking — FIXED AND TESTED (PostgreSQL)
+Round-3 `RecognizeForPaymentAsync` loaded policy+product, *then* locked the policy row and rebalanced with the stale tracked entity (a concurrent endorsement between load and lock would be invisible). **Fix:** peek only lock keys inside the transaction → lock policy → lock payment (policy→payment order, consistent with voiding) → reload payment/policy/product with `ReloadAsync` → revalidate status/association → resolve agreement → rebalance. Agreement resolution is a deliberate snapshot at statement time inside the transaction (catalogue edits are not covered by the policy lock — documented, not silently claimed). Tests: recognition racing an endorsement converges to current-terms attribution (final totals exact under endorsed premium); recognition racing a void of the same payment converges to zero.
+
+### 15.2 Concurrency exceptions were misclassified as duplicates — FIXED AND TESTED
+Round-3 caught every `DbUpdateConcurrencyException` and returned whatever principal existed (or `null` — silently hiding a failed rebalance when the conflict came from an unrelated settlement write). **Fix:** service-owned transactions retry the *entire* operation (fresh transaction, detached state, fresh reads) up to 3 attempts; only after exhaustion may a verified persisted principal for the exact payment+policy+tenant be returned; otherwise a clear `BusinessException` surfaces. Caller-owned transactions propagate conflicts untouched. Audit is written only after a successful commit. Tests: concurrent recognition vs carrier settlement shapes (in PG suites), duplicate recognition still idempotent, no partial ledger/entries after failures (asserted via totals).
+
+### 15.3 One commission-entry locking protocol — FIXED AND TESTED (PostgreSQL)
+Rebalance previously read entries/allocations without entry locks. **Protocol now shared by all three writers:** transaction → policy row (rebalance/void/recognition) or carrier row (settlement) or entry row (manual reversal) → commission-entry rows in deterministic `(CreatedAtUtc, Id)` order → reload entries/allocations → compute → write. `ReverseAllocationAsync` peeks the entry lock key, locks, then reloads the allocation and revalidates not-reversed. No path acquires policy/carrier locks after entry locks, so no cycle exists (rebalance: policy→entries; settlement: carrier→entries; reversal: entry). New test `AllocationVsRebalance_VoidRacingCarrierPayment_ExactFinalState` proves the interaction with exact persisted totals (earned 0, net allocated 0, received 15,000, exactly one −7,500 adjustment, allocations reversed once, ledger reconciled) in either interleaving, with a bounded retry of the void when it legitimately loses an xmin race.
+
+### 15.4 Carrier over-allocation test strengthened; reversal-race test made exact
+The over-allocation scenario now asserts the exact table: 2 payments recorded, 24,000 received, 15,000 net allocated, 9,000 unapplied, 0 over-allocation, entry Paid — a BusinessException rejection now fails the test. The reversal race asserts one of three fully-specified outcomes (received/net/unapplied/status/allocation-count tuples), replacing the earlier broad `0 or 15000` assertion.
+
+### 15.5 Acting-administrator revalidation (TOCTOU on the actor) — FIXED AND TESTED
+Round-3 reloaded the *target* after the tenant lock but authorized with stale *claims* for the actor. **Fix:** all four sensitive operations (Create, ToggleActive, SetRole, SendPasswordReset) now, inside the transaction after the tenant lock, lock acting+target user rows in ascending-ID order and reload the acting user + roles from Identity storage (inactive/locked-out actors rejected), then apply the hierarchy with database roles. Self-role-change is explicitly rejected (deliberate policy; self-deactivation was already rejected). Tests: demoted administrator's stale session is denied with target unchanged (sequential stale-session proof, honestly labelled — a true mid-request interleaving cannot be forced externally without instrumentation, and the reload-after-lock structure removes the window by construction); previously promoted owner cannot be deactivated by an administrator (PG suite).
+
+### 15.6 Other policy workflows audited
+Endorsement (was: read-then-transact — now lock-then-read), policy transitions, proposal transitions, claim transitions: all now begin their transaction *before* locking and re-reading mutable state, with history/audit committing atomically. Lock hierarchy documented above; no indiscriminate locking added elsewhere.
+
+### 15.7 Warnings & PG gating
+`xUnit2031` warnings fixed via filtering overloads; full build verified **0 warnings** by output inspection. PostgreSQL suites now fail loudly without `BROKERDESK_TEST_POSTGRES_BASE` (wired through `scripts/run-tests.sh` and CI), so a green CI step 6/7 cannot be vacuous.
+
+### Round-4 evidence
+- Local (Docker): unit 19 ✅ · integration+regression 80 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 10 via env) · E2E 5 ✅ — **104 total**, zero warnings
+- PostgreSQL concurrency/hardening suites stable across repeated runs (the round-3 combined run initially exposed a real `timestamptz` microsecond-truncation bug in the idempotency fingerprint — fixed and re-verified ×3)
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 4)
+Actor-TOCTOU proof limitation (§15.5); agreement catalogue snapshot semantics (§15.1); concurrency proven functionally, not load-tested. No production-readiness/compliance claim.
+
 ### Remaining limitations (round 3)
 TOCTOU proof limitation in §14.4 (structural fix + sequential/concurrent evidence, no mid-request instrumentation); allocation/void concurrency is proven functionally on PostgreSQL, not load-tested; SQLite suites remain non-evidence for locking (by design). No production-readiness or compliance claim is made.

@@ -510,6 +510,61 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task DemotedAdmin_StaleSession_CannotManageUsers()
+    {
+        // Sequential stale-session evidence (not claimed as concurrent interleaving):
+        // the demoted administrator's pre-existing cookie must not authorize further actions.
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var create = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/Create", new Dictionary<string, string>
+        {
+            ["Email"] = "stale-admin@test.local", ["FullName"] = "Stale Admin", ["Role"] = RoleNames.AgencyAdministrator, ["Password"] = "Test123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, create.StatusCode);
+        Guid adminId;
+        await using (var db = await AdminDbAsync())
+        {
+            adminId = (await db.Users.AsNoTracking().FirstAsync(u => u.Email == "stale-admin@test.local")).Id;
+        }
+
+        var staleAdmin = await HttpTestHelpers.LoginAsync(_factory, "stale-admin@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await staleAdmin.GetAsync("/UsersAdmin")).StatusCode);
+        // Capture a valid antiforgery token BEFORE demotion (after demotion even the token
+        // fetch is denied, which is itself the stamp-invalidation behaviour under test).
+        var staleToken = await HttpTestHelpers.AntiforgeryTokenAsync(staleAdmin, "/UsersAdmin");
+
+        var demote = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = adminId.ToString(), ["role"] = RoleNames.Agent
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, demote.StatusCode);
+        await AssertUserRolesAsync(adminId, RoleNames.Agent);
+
+        // Stale session attempts a privileged action: must be denied (login redirect via stamp
+        // invalidation) and the target must be unchanged.
+        var targetId = _ids.AgentAUserId;
+        var attempt = await staleAdmin.PostAsync("/UsersAdmin/ToggleActive", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["id"] = targetId.ToString(), ["__RequestVerificationToken"] = staleToken
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, attempt.StatusCode);
+        Assert.Contains("/Account/Login", attempt.Headers.Location!.ToString());
+        await using var assertDb = await AdminDbAsync();
+        Assert.True((await assertDb.Users.AsNoTracking().FirstAsync(u => u.Id == targetId)).IsActive);
+    }
+
+    [Fact]
+    public async Task SelfRoleChange_IsRejected()
+    {
+        var owner = await HttpTestHelpers.LoginAsync(_factory, "owner-a@test.local", "Test123!");
+        var response = await HttpTestHelpers.PostFormAsync(owner, "/UsersAdmin/SetRole", new Dictionary<string, string>
+        {
+            ["id"] = _ids.OwnerAUserId.ToString(), ["role"] = RoleNames.Agent
+        }, tokenUrl: "/UsersAdmin");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        await AssertUserRolesAsync(_ids.OwnerAUserId, RoleNames.AgencyOwner);
+    }
+
+    [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {
         using var factory = new BrokerDeskTestFactory();

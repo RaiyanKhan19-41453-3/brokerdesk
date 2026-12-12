@@ -166,39 +166,30 @@ public class PostgresHardeningTests : IDisposable
             policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-ALLOC-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
         await s0.Commissions.RecognizeForPaymentAsync(payment);
 
-        // Two concurrent 12,000 carrier payments against 15,000 owed.
+        // Two concurrent 12,000 carrier payments against 15,000 owed: BOTH must be recorded
+        // (carrier-row lock serialises them; the second allocates only the remaining 3,000).
         var carrierPayments = await RunConcurrent(2, async i =>
         {
             var s = TenantScope();
-            try
-            {
-                return await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 12000m, "BDT", DateTime.UtcNow, $"PG-CARR-{i}", null);
-            }
-            catch (BusinessException)
-            {
-                return null; // explicit concurrency rejection is an acceptable safe outcome
-            }
+            return await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 12000m, "BDT", DateTime.UtcNow, $"PG-CARR-{i}", null);
         });
 
+        // Exact expected persisted totals (no tolerance for either payment failing):
+        Assert.Equal(2, carrierPayments.Select(c => c.Id).Distinct().Count());
         var db = await AdminDbAsync();
         var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
         var allocatedNet = await db.CommissionPaymentAllocations.AsNoTracking()
             .Where(a => a.CommissionEntryId == entry.Id && a.ReversedAtUtc == null).SumAsync(a => a.Amount);
-        Assert.True(allocatedNet <= 15000m, $"Allocated {allocatedNet} exceeds entitlement 15000");
-        Assert.False(allocatedNet == 24000m);
-        // If both payments recorded, total cash received 24,000 and unapplied = 24,000 − allocated.
-        var recorded = carrierPayments.Count(c => c is not null);
         var received = await db.CommissionPayments.AsNoTracking().Where(p => p.CarrierId == policy.CarrierId).SumAsync(p => p.Amount);
-        Assert.Equal(recorded * 12000m, received);
-        Assert.Equal(received - allocatedNet, await db.CommissionPayments.AsNoTracking()
+        var unapplied = await db.CommissionPayments.AsNoTracking()
             .Where(p => p.CarrierId == policy.CarrierId)
             .Select(p => p.Amount - p.Allocations.Where(a => a.ReversedAtUtc == null).Sum(a => a.Amount))
-            .SumAsync());
-        if (allocatedNet == 15000m)
-        {
-            var settled = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.Id == entry.Id);
-            Assert.Equal(CommissionStatus.Paid, settled.Status);
-        }
+            .SumAsync();
+        Assert.Equal(24000m, received);       // total cash received
+        Assert.Equal(15000m, allocatedNet);   // net allocated == entitlement exactly
+        Assert.Equal(9000m, unapplied);       // surplus remains unapplied
+        Assert.Equal(0m, allocatedNet - 15000m); // over-allocation
+        Assert.Equal(CommissionStatus.Paid, entry.Status);
     }
 
     [Fact]
@@ -313,9 +304,37 @@ public class PostgresHardeningTests : IDisposable
         var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
         var netAllocated = await db.CommissionPaymentAllocations.AsNoTracking()
             .Where(a => a.CommissionEntryId == entry.Id && a.ReversedAtUtc == null).SumAsync(a => a.Amount);
-        Assert.True(netAllocated is 0m or 15000m, $"Net allocated {netAllocated} is neither 0 (reversal won) nor 15000 (reallocation won) — inconsistent");
-        var effective = await TenantScope().Commissions.GetEntryOutstandingAsync(entry) + netAllocated;
-        Assert.True(effective <= 15000m);
+        var received = await db.CommissionPayments.AsNoTracking().Where(p => p.CarrierId == policy.CarrierId).SumAsync(p => p.Amount);
+        var unapplied = received - netAllocated;
+        var alloc1 = await db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == firstCarrierPayment.Id);
+        Assert.NotNull(alloc1.ReversedAtUtc); // the original allocation was reversed in every legal outcome
+
+        // Exactly one of three fully-specified outcomes (no broad "either is fine" hiding):
+        var settled = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.Id == entry.Id);
+        if (received == 30000m && netAllocated == 15000m)
+        {
+            // Reversal won the entry lock first; the new payment then re-allocated in full.
+            Assert.Equal(15000m, unapplied);
+            Assert.Equal(CommissionStatus.Paid, settled.Status);
+            Assert.Equal(2, await db.CommissionPaymentAllocations.CountAsync(a => a.CommissionEntryId == entry.Id));
+        }
+        else if (received == 30000m && netAllocated == 0m)
+        {
+            // Allocation won first (recorded 15,000 unapplied), then reversal reversed alloc1.
+            Assert.Equal(30000m, unapplied);
+            Assert.Equal(CommissionStatus.Recognized, settled.Status);
+            Assert.Equal(1, await db.CommissionPaymentAllocations.CountAsync(a => a.CommissionEntryId == entry.Id));
+        }
+        else if (received == 15000m && netAllocated == 0m)
+        {
+            // New carrier payment was explicitly rejected on xmin conflict; reversal still applied.
+            Assert.Equal(15000m, unapplied);
+            Assert.Equal(CommissionStatus.Recognized, settled.Status);
+        }
+        else
+        {
+            Assert.Fail($"Inconsistent race outcome: received={received} netAllocated={netAllocated} unapplied={unapplied} status={settled.Status}");
+        }
     }
 
     [Fact]
@@ -373,5 +392,120 @@ public class PostgresHardeningTests : IDisposable
         var db = await AdminDbAsync();
         var target = await db.Users.AsNoTracking().FirstAsync(u => u.Id == targetId);
         Assert.True(target.IsActive, "Administrator deactivated a user who had just been promoted to AgencyOwner (stale-role TOCTOU).");
+    }
+
+    [Fact]
+    public async Task AllocationVsRebalance_VoidRacingCarrierPayment_ExactFinalState()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 50000m, "BDT", PaymentMethod.BankTransfer, "PG-AVR-1", DateTime.UtcNow.AddDays(-2), null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment); // 7,500 attributed
+        var firstCarrier = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 7500m, "BDT", DateTime.UtcNow, "PG-AVR-C1", null);
+        Assert.NotNull(firstCarrier);
+
+        var outcomes = await RunConcurrent(2, async i =>
+        {
+            var s = TenantScope();
+            try
+            {
+                if (i == 0) await s.Payments.VoidAsync(payment.Id, "pg alloc-vs-rebalance void");
+                else await s.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 7500m, "BDT", DateTime.UtcNow, "PG-AVR-C2", null);
+                return true;
+            }
+            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
+            {
+                return false;
+            }
+        });
+
+        // If the void lost an xmin race it must be retryable to the same converged state.
+        if (!outcomes[0])
+        {
+            var sRetry = TenantScope();
+            await sRetry.Payments.VoidAsync(payment.Id, "pg alloc-vs-rebalance void retry");
+        }
+
+        var db = await AdminDbAsync();
+        // Exact final state regardless of interleaving:
+        Assert.Equal(0m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.Equal(0m, await db.CommissionPaymentAllocations.AsNoTracking()
+            .Where(a => a.CommissionEntry!.PolicyId == policy.Id && a.ReversedAtUtc == null).SumAsync(a => a.Amount));
+        Assert.Equal(1, await db.CommissionPaymentAllocations.CountAsync(a => a.CommissionEntry!.PolicyId == policy.Id && a.ReversedAtUtc != null));
+        var received = await db.CommissionPayments.AsNoTracking().Where(p => p.CarrierId == policy.CarrierId).SumAsync(p => p.Amount);
+        Assert.Equal(15000m, received); // both carrier payments recorded (allocation never refuses cash)
+        Assert.Equal(1, await db.CommissionEntries.CountAsync(c => c.PolicyId == policy.Id && c.ReversesEntryId != null && c.Amount == -7500m));
+        Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceType == nameof(Payment) && l.ReferenceId == payment.Id && l.Type == LedgerEntryType.PremiumReversal));
+    }
+
+    [Fact]
+    public async Task RecognitionRacingEndorsement_ConvergesToCurrentAttribution()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m); // F=15,000 initially
+        var s0 = TenantScope();
+        var p1 = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 50000m, "BDT", PaymentMethod.BankTransfer, "PG-RYE-1", DateTime.UtcNow.AddDays(-1), null, Guid.NewGuid().ToString("N")));
+
+        await RunConcurrent(2, async i =>
+        {
+            var s = TenantScope();
+            if (i == 0)
+            {
+                var payment = await s.Db.Payments.FirstAsync(p => p.Id == p1.Id);
+                return await s.Commissions.RecognizeForPaymentAsync(payment);
+            }
+            var svc = s.Provider.GetRequiredService<ProposalPolicyService>();
+            await svc.AddEndorsementAsync(policy.Id, "Limit increase", "pg race endorsement", 100000m, "BDT", DateTime.UtcNow);
+            return null;
+        });
+
+        // Complete the premium under the endorsed terms; recognition of p2 rebalances everything
+        // to the CURRENT premium/commissionable terms (F = 30,000 on 200,000).
+        var s2 = TenantScope();
+        var p2 = await s2.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 150000m, "BDT", PaymentMethod.BankTransfer, "PG-RYE-2", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s2.Commissions.RecognizeForPaymentAsync(p2);
+
+        var db = await AdminDbAsync();
+        Assert.Equal(30000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        decimal NetFor(Guid pid) => db.CommissionEntries.AsNoTracking().Where(c => c.PaymentId == pid).ToList().Sum(c => c.Amount);
+        Assert.Equal(7500m, NetFor(p1.Id));   // 30,000 × 50k/200k
+        Assert.Equal(22500m, NetFor(p2.Id));  // remainder to cap
+        Assert.Equal(200000m, (await db.Policies.AsNoTracking().FirstAsync(p => p.Id == policy.Id)).Premium);
+    }
+
+    [Fact]
+    public async Task RecognitionRacingVoid_SamePayment_ConvergesToZero()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var p1 = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 50000m, "BDT", PaymentMethod.BankTransfer, "PG-RYV-1", DateTime.UtcNow.AddDays(-1), null, Guid.NewGuid().ToString("N")));
+
+        await RunConcurrent(2, async i =>
+        {
+            var s = TenantScope();
+            if (i == 0)
+            {
+                var payment = await s.Db.Payments.FirstAsync(p => p.Id == p1.Id);
+                return await s.Commissions.RecognizeForPaymentAsync(payment);
+            }
+            await s.Payments.VoidAsync(p1.Id, "pg recognition-vs-void");
+            return null;
+        });
+
+        var db = await AdminDbAsync();
+        Assert.Equal(0m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.Equal(PaymentStatus.Voided, (await db.Payments.AsNoTracking().FirstAsync(p => p.Id == p1.Id)).Status);
+        var entryIds = await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).Select(c => c.Id).ToListAsync();
+        var ledgerNet = await db.LedgerEntries.AsNoTracking()
+            .Where(l => entryIds.Contains(l.ReferenceId) && (l.Type == LedgerEntryType.CommissionEarned || l.Type == LedgerEntryType.CommissionReversal))
+            .SumAsync(l => l.Amount);
+        Assert.Equal(0m, ledgerNet);
+        Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceId == p1.Id && l.Type == LedgerEntryType.PremiumReversal));
     }
 }

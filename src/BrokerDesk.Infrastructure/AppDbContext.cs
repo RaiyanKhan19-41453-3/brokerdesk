@@ -51,6 +51,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
     public Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? CurrentTransaction => Database.CurrentTransaction;
     public bool IsPostgreSql => Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
     public void DetachAll() => ChangeTracker.Clear();
+    public override Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry Entry(object entity) => base.Entry(entity);
 
     public async Task LockPolicyRowAsync(Guid policyId, CancellationToken ct = default)
     {
@@ -93,6 +94,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
     {
         if (!IsPostgreSql) return;
         await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"CommissionEntries\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { entryId }, ct);
+    }
+
+    public async Task LockUserRowAsync(Guid userId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"AspNetUsers\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { userId }, ct);
     }
 
     protected override void OnModelCreating(ModelBuilder builder)

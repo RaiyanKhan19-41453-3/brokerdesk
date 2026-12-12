@@ -137,6 +137,33 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         return View(model);
     }
 
+    /// <summary>
+    /// Reload the acting user + roles from Identity storage (never trust stale claims for
+    /// privileged operations). Returns null role when the acting account is missing, inactive
+    /// or locked out. Callers invoke this AFTER acquiring the tenant/user locks.
+    /// </summary>
+    private async Task<(ApplicationUser? Acting, string? ActingRole)> ReloadActingAsync(CancellationToken ct)
+    {
+        var actingId = tenantContext.UserId;
+        if (actingId is null) return (null, null);
+        var acting = await users.FindByIdAsync(actingId.Value.ToString());
+        if (acting is null || !acting.IsActive || (acting.LockoutEnd is not null && acting.LockoutEnd > DateTimeOffset.UtcNow))
+            return (null, null);
+        var roles = await users.GetRolesAsync(acting);
+        var role = roles.Contains(RoleNames.PlatformAdministrator) ? RoleNames.PlatformAdministrator
+            : roles.Contains(RoleNames.AgencyOwner) ? RoleNames.AgencyOwner
+            : roles.Contains(RoleNames.AgencyAdministrator) ? RoleNames.AgencyAdministrator
+            : null;
+        return (acting, role);
+    }
+
+    /// <summary>Lock acting/target user rows in ascending-ID order (deadlock-free vs other admin operations using the same protocol).</summary>
+    private async Task LockUserRowsAsync(CancellationToken ct, params Guid?[] userIds)
+    {
+        foreach (var userId in userIds.Where(id => id.HasValue && id.Value != Guid.Empty).Select(id => id!.Value).Distinct().OrderBy(id => id))
+            await db.LockUserRowAsync(userId, ct);
+    }
+
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> Create(UserCreateViewModel model, CancellationToken ct = default)
     {
@@ -144,13 +171,23 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         model.Roles = RolePolicy.AssignableRolesFor(ActingRole()).ToList();
         if (!ModelState.IsValid) return View(model);
 
-        // Server-side matrix enforcement — forged role values never reach Identity.
-        try { RolePolicy.EnsureCanAssign(ActingRole(), model.Role); }
-        catch (BusinessException ex) { ModelState.AddModelError(nameof(model.Role), ex.Message); return View(model); }
-
         var tenantId = tenantContext.IsPlatformAdmin
             ? (model.TenantId ?? throw new BusinessException("Select an agency for the new user."))
             : Guard.RequireTenant(tenantContext);
+
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        await LockUserRowsAsync(ct, tenantContext.UserId);
+        var (acting, actingRole) = await ReloadActingAsync(ct);
+        if (acting is null)
+        {
+            ModelState.AddModelError(string.Empty, "Your account is inactive, locked, or no longer authorised for user administration.");
+            return View(model);
+        }
+        // Server-side matrix enforcement against DATABASE roles — forged values/claims never reach Identity.
+        try { RolePolicy.EnsureCanAssign(actingRole, model.Role); }
+        catch (BusinessException ex) { ModelState.AddModelError(nameof(model.Role), ex.Message); return View(model); }
+
         if (await users.FindByEmailAsync(model.Email.Trim()) is not null)
         {
             ModelState.AddModelError(string.Empty, "Registration could not be completed with these details. If this email is already registered, sign in or use password reset.");
@@ -178,6 +215,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         await notifications.QueueEmailAsync(tenantId, user.Id, null, user.Email, "Your BrokerDesk account",
             $"A BrokerDesk account was created for you with the role '{model.Role}'. Sign in with the credentials provided by your administrator and change your password.", "ApplicationUser", user.Id, ct);
         await WriteAuditAsync("User.Create", user.Id.ToString(), $"{user.Email} as {model.Role} in tenant {tenantId}", tenantId, ct);
+        await tx.CommitAsync(ct);
         TempData["Success"] = "Team member created and invitation email queued.";
         return RedirectToAction(nameof(Index));
     }
@@ -201,7 +239,14 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         }
         using var tx = db.BeginTransaction();
         if (peekTenantId.HasValue) await db.LockTenantRowAsync(peekTenantId.Value, ct);
-        // Reload target + roles AFTER the lock so concurrent promotions/demotions are honoured (TOCTOU-safe).
+        await LockUserRowsAsync(ct, tenantContext.UserId, id);
+        // Reload acting user/roles AND target after locks: neither stale claims nor stale target data are trusted.
+        var (actingToggle, actingRoleDb) = await ReloadActingAsync(ct);
+        if (actingToggle is null)
+        {
+            TempData["Error"] = "Your account is inactive, locked, or no longer authorised for user administration.";
+            return RedirectToAction(nameof(Index));
+        }
         var user = await users.FindByIdAsync(id.ToString());
         if (user is null || !CanAccessTenantUser(user) || user.Id == tenantContext.UserId)
         {
@@ -209,7 +254,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
         var currentRoles = await users.GetRolesAsync(user);
-        try { RolePolicy.EnsureCanToggleTarget(ActingRole(), currentRoles); }
+        try { RolePolicy.EnsureCanToggleTarget(actingRoleDb, currentRoles); }
         catch (BusinessException ex) { TempData["Error"] = ex.Message; return RedirectToAction(nameof(Index)); }
 
         var activating = !user.IsActive;
@@ -255,18 +300,30 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         }
         using var tx = db.BeginTransaction();
         if (peekTenantId.HasValue) await db.LockTenantRowAsync(peekTenantId.Value, ct);
-        // Reload after the lock (TOCTOU-safe): roles may have changed concurrently.
+        await LockUserRowsAsync(ct, tenantContext.UserId, id);
+        var (actingSetRole, actingRoleDbSet) = await ReloadActingAsync(ct);
+        if (actingSetRole is null)
+        {
+            TempData["Error"] = "Your account is inactive, locked, or no longer authorised for user administration.";
+            return RedirectToAction(nameof(Index));
+        }
+        // Reload target after the locks (TOCTOU-safe): roles may have changed concurrently.
         var user = await users.FindByIdAsync(id.ToString());
         if (user is null || !CanAccessTenantUser(user))
         {
             TempData["Error"] = "Account not found or not accessible.";
             return RedirectToAction(nameof(Index));
         }
+        if (user.Id == actingSetRole.Id)
+        {
+            TempData["Error"] = "You cannot change your own role. Ask another administrator or a platform administrator.";
+            return RedirectToAction(nameof(Index));
+        }
         var currentRoles = await users.GetRolesAsync(user);
         try
         {
-            RolePolicy.EnsureCanModifyTarget(ActingRole(), currentRoles);
-            RolePolicy.EnsureCanAssign(ActingRole(), role);
+            RolePolicy.EnsureCanModifyTarget(actingRoleDbSet, currentRoles);
+            RolePolicy.EnsureCanAssign(actingRoleDbSet, role);
         }
         catch (BusinessException ex)
         {
@@ -309,6 +366,13 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         }
         using var tx = db.BeginTransaction();
         if (peekTenantId.HasValue) await db.LockTenantRowAsync(peekTenantId.Value, ct);
+        await LockUserRowsAsync(ct, tenantContext.UserId, id);
+        var (actingReset, actingRoleDbReset) = await ReloadActingAsync(ct);
+        if (actingReset is null)
+        {
+            TempData["Error"] = "Your account is inactive, locked, or no longer authorised for user administration.";
+            return RedirectToAction(nameof(Index));
+        }
         var user = await users.FindByIdAsync(id.ToString());
         if (user is null || !CanAccessTenantUser(user))
         {
@@ -316,7 +380,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
         var currentRoles = await users.GetRolesAsync(user);
-        try { RolePolicy.EnsureCanToggleTarget(ActingRole(), currentRoles); }
+        try { RolePolicy.EnsureCanToggleTarget(actingRoleDbReset, currentRoles); }
         catch (BusinessException ex) { TempData["Error"] = ex.Message; return RedirectToAction(nameof(Index)); }
         var token = await users.GeneratePasswordResetTokenAsync(user);
         var link = Url.Action("ResetPassword", "Account", new { email = user.Email, token }, Request.Scheme);

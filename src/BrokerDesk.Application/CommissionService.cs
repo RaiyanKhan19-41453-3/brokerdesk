@@ -34,36 +34,75 @@ namespace BrokerDesk.Application;
 /// </summary>
 public sealed class CommissionService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog)
 {
+    /// <summary>
+    /// Recognition with lock-before-read ordering and honest concurrency handling:
+    /// peek only the lock keys → begin/join tx → lock policy → lock payment → reload payment,
+    /// policy and product from the database → revalidate → rebalance (agreement resolved inside
+    /// the transaction at rebalance time — a deliberate snapshot at statement time under
+    /// READ COMMITTED; catalogue edits are not covered by the policy lock).
+    /// Service-owned transactions retry the whole operation on DbUpdateConcurrencyException
+    /// (bounded, fresh reads each attempt); only a verified persisted principal for this exact
+    /// payment/policy/tenant may be returned after exhaustion. Caller-owned transactions
+    /// propagate conflicts to their owner — never swallowed, never replaced.
+    /// </summary>
     public async Task<CommissionEntry?> RecognizeForPaymentAsync(Payment payment, CancellationToken ct = default)
     {
-        if (payment.Status != PaymentStatus.Recorded || payment.PolicyId is null) return null;
-        var policy = await db.Policies.Include(p => p.Product).FirstOrDefaultAsync(p => p.Id == payment.PolicyId, ct);
-        if (policy is null) return null;
-
+        if (payment.PolicyId is null) return null;
         var ownsTx = db.CurrentTransaction is null;
-        using var tx = ownsTx ? db.BeginTransaction() : null;
-        try
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
         {
-            await db.LockPolicyRowAsync(policy.Id, ct);
-            var principals = await RebalancePolicyAsync(policy, null, ct);
-            if (ownsTx)
+            try
             {
-                await db.SaveChangesAsync(ct);
-                await tx!.CommitAsync(ct);
+                var principal = await RecognizeOnceAsync(payment.Id, ownsTx, ct);
+                if (ownsTx && principal is not null)
+                    await AuditWriter.WriteAsync(db, tenant, "Commission.Recognize", nameof(CommissionEntry), principal.Id.ToString(), $"{principal.Amount} {principal.CurrencyCode}", ct);
+                return principal;
             }
-            var principal = principals.TryGetValue(payment.Id, out var p) ? p : null;
-            if (ownsTx && principal is not null)
-                await AuditWriter.WriteAsync(db, tenant, "Commission.Recognize", nameof(CommissionEntry), principal.Id.ToString(), $"{principal.Amount} {principal.CurrencyCode}", ct);
-            return principal;
+            catch (DbUpdateConcurrencyException ex)
+            {
+                if (!ownsTx) throw; // caller owns the transaction: propagate, never swallow
+                db.DetachAll();
+                if (attempt < maxAttempts) continue;
+                // Exhausted: a duplicate result is legitimate ONLY if the expected principal
+                // verifiably exists for this payment+policy+tenant in committed state.
+                var winner = await db.CommissionEntries.AsNoTracking()
+                    .FirstOrDefaultAsync(c => c.IdempotencyKey == $"COMM-PAY-{payment.Id:N}"
+                        && c.PaymentId == payment.Id && c.PolicyId == payment.PolicyId && c.TenantId == payment.TenantId, ct);
+                if (winner is not null) return winner;
+                throw new BusinessException(
+                    $"Commission recognition failed after {maxAttempts} attempts due to concurrent modification ({ex.Message}). No commission was booked; please retry.");
+            }
         }
-        catch (DbUpdateConcurrencyException)
+    }
+
+    private async Task<CommissionEntry?> RecognizeOnceAsync(Guid paymentId, bool ownsTx, CancellationToken ct)
+    {
+        using var tx = ownsTx ? db.BeginTransaction() : null;
+        // Preliminary lookup INSIDE the transaction, only to learn the lock keys.
+        var peek = await db.Payments.AsNoTracking().Where(p => p.Id == paymentId)
+            .Select(p => new { p.PolicyId }).FirstOrDefaultAsync(ct);
+        if (peek?.PolicyId is null) return null;
+
+        await db.LockPolicyRowAsync(peek.PolicyId.Value, ct);
+        await db.LockPaymentRowAsync(paymentId, ct);
+
+        // Reload after locks: tracked instances (if any) are refreshed from committed state.
+        var freshPayment = await db.Payments.FirstAsync(p => p.Id == paymentId, ct);
+        await db.Entry(freshPayment).ReloadAsync(ct);
+        if (freshPayment.Status != PaymentStatus.Recorded || freshPayment.PolicyId != peek.PolicyId) return null;
+
+        var policy = await db.Policies.Include(p => p.Product).FirstAsync(p => p.Id == peek.PolicyId.Value, ct);
+        await db.Entry(policy).ReloadAsync(ct);
+        if (policy.Product is not null) await db.Entry(policy.Product).ReloadAsync(ct);
+
+        var principals = await RebalancePolicyAsync(policy, null, ct);
+        if (ownsTx)
         {
-            if (ownsTx) await tx!.DisposeAsync();
-            db.DetachAll();
-            // Concurrent recognition won; return its principal for this payment (idempotent).
-            return await db.CommissionEntries.AsNoTracking()
-                .FirstOrDefaultAsync(c => c.IdempotencyKey == $"COMM-PAY-{payment.Id:N}", ct);
+            await db.SaveChangesAsync(ct);
+            await tx!.CommitAsync(ct);
         }
+        return principals.TryGetValue(paymentId, out var principal) ? principal : null;
     }
 
     /// <summary>
@@ -74,9 +113,13 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     public async Task ReverseForVoidedPaymentAsync(Payment payment, string reason, CancellationToken ct = default)
     {
         if (payment.PolicyId is null) return;
+        // Lock BEFORE loading the policy used for calculation (the void caller already holds
+        // policy+payment locks; locking again in the same transaction is a no-op re-acquire).
+        await db.LockPolicyRowAsync(payment.PolicyId.Value, ct);
         var policy = await db.Policies.Include(p => p.Product).FirstOrDefaultAsync(p => p.Id == payment.PolicyId, ct);
         if (policy is null) return;
-        await db.LockPolicyRowAsync(policy.Id, ct);
+        await db.Entry(policy).ReloadAsync(ct);
+        if (policy.Product is not null) await db.Entry(policy.Product).ReloadAsync(ct);
         await RebalancePolicyAsync(policy, reason, ct);
         // Caller owns SaveChanges/commit when a transaction is already active; otherwise save here.
         if (db.CurrentTransaction is null) await db.SaveChangesAsync(ct);
@@ -114,6 +157,19 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
             previousBoundary = boundary;
         }
         var cumulativeTotal = receipts.Sum(r => r.Amount);
+
+        // Shared entry-locking protocol: lock every existing entry for this policy in
+        // deterministic (CreatedAtUtc, Id) order BEFORE reading entries or allocation balances.
+        // Carrier settlement takes the same entry locks (after its carrier lock); manual
+        // allocation reversal takes the single entry lock. No path acquires policy/carrier
+        // locks after entry locks, so no lock-order cycle exists.
+        var existingEntryIds = await db.CommissionEntries.AsNoTracking()
+            .Where(c => c.PolicyId == policy.Id)
+            .OrderBy(c => c.CreatedAtUtc).ThenBy(c => c.Id)
+            .Select(c => c.Id)
+            .ToListAsync(ct);
+        foreach (var entryId in existingEntryIds)
+            await db.LockCommissionEntryRowAsync(entryId, ct);
 
         var allEntries = await db.CommissionEntries
             .Where(c => c.PolicyId == policy.Id)
@@ -288,7 +344,9 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         foreach (var entry in open)
         {
             if (remaining <= 0) break;
-            entry.UpdatedAtUtc = DateTime.UtcNow; // touch for RowVersion concurrency detection
+            // Reload after entry locks so amounts/status are current committed state.
+            await db.Entry(entry).ReloadAsync(ct);
+            entry.UpdatedAtUtc = DateTime.UtcNow; // touch so xmin detects any concurrent writer
             var outstanding = await GetEntryOutstandingAsync(entry, ct);
             if (outstanding <= 0) continue;
             var allocationAmount = Math.Min(remaining, outstanding);
@@ -329,6 +387,7 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         var allocation = await Guard.RequireFound(
             db.CommissionPaymentAllocations.FirstOrDefaultAsync(a => a.Id == allocationId, ct), "Commission allocation");
         await db.LockCommissionEntryRowAsync(allocation.CommissionEntryId, ct);
+        await db.Entry(allocation).ReloadAsync(ct);
         if (allocation.ReversedAtUtc is not null) throw new BusinessException("This allocation has already been reversed.");
         allocation.ReversedAtUtc = DateTime.UtcNow;
         allocation.ReversedByUserId = tenant.UserId;
