@@ -81,6 +81,11 @@ public interface IApplicationDbContext
     Task LockPolicyRowAsync(Guid policyId, CancellationToken ct = default);
     /// <summary>Within the current transaction, take a PostgreSQL row lock on the tenant row (serialises tenant-scoped privileged operations such as last-owner checks). Must be called inside a transaction.</summary>
     Task LockTenantRowAsync(Guid tenantId, CancellationToken ct = default);
+    Task LockCarrierRowAsync(Guid carrierId, CancellationToken ct = default);
+    Task LockPaymentRowAsync(Guid paymentId, CancellationToken ct = default);
+    Task LockClaimRowAsync(Guid claimId, CancellationToken ct = default);
+    Task LockProposalRowAsync(Guid proposalId, CancellationToken ct = default);
+    Task LockCommissionEntryRowAsync(Guid entryId, CancellationToken ct = default);
     /// <summary>Detach all tracked entities (used to reset state after a rolled-back transaction).</summary>
     void DetachAll();
 }

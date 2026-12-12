@@ -35,8 +35,10 @@ jobs:
           docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -t -c \
             "select count(*) from \"__EFMigrationsHistory\";" | grep -Eq '^[[:space:]]*[1-9]'
 
-      - name: Run full test suite in container (SQLite-backed integration/E2E)
-        run: docker compose exec -T web dotnet test BrokerDesk.slnx --nologo
+      - name: Run full test suite in container (SQLite-backed integration/E2E + PostgreSQL suites)
+        run: |
+          docker compose exec -T -e "BROKERDESK_TEST_POSTGRES_BASE=Host=postgres;Port=5432;Database=brokerdesk_dev;Username=brokerdesk;Password=brokerdesk_dev_password" web \
+            dotnet test BrokerDesk.slnx --nologo
 
       - name: PostgreSQL smoke + concurrency tests (real provider, migrations, precision, row-locking)
         env:

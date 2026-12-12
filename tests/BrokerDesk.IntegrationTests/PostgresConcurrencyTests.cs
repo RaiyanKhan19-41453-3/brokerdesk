@@ -173,8 +173,8 @@ public class PostgresConcurrencyTests : IDisposable
                 return (Ok: false, Payment: (Payment?)null, Error: ex.Message);
             }
         });
-        Assert.Single(outcomes.Where(o => o.Ok));
-        Assert.Single(outcomes.Where(o => !o.Ok));
+        Assert.Single(outcomes, o => o.Ok);
+        Assert.Single(outcomes, o => !o.Ok);
         Assert.Contains("exceeds the outstanding", outcomes.First(o => !o.Ok).Error!);
 
         var db = await AdminDbAsync();
@@ -343,7 +343,7 @@ public class PostgresConcurrencyTests : IDisposable
             .Select(u => new { u.Id, u.IsActive })
             .ToListAsync();
         Assert.Equal(2, owners.Count);
-        Assert.Single(owners.Where(o => !o.IsActive)); // exactly one deactivation won; the last-owner guard held for the other
-        Assert.Single(owners.Where(o => o.IsActive));
+        Assert.Single(owners, o => !o.IsActive); // exactly one deactivation won; the last-owner guard held for the other
+        Assert.Single(owners, o => o.IsActive);
     }
 }

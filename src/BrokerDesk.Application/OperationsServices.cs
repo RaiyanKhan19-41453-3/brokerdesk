@@ -137,6 +137,8 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
     /// <summary>Record an insurer-driven decision. The agency records the carrier's outcome; it does not approve claims itself.</summary>
     public async Task TransitionAsync(Guid claimId, ClaimStatus to, string? insurerReference, decimal? approvedAmount, decimal? paidAmount, string? notes, Guid? assignOfficerId, CancellationToken ct = default)
     {
+        using var tx = db.BeginTransaction();
+        await db.LockClaimRowAsync(claimId, ct);
         var claim = await GetAsync(claimId, ct);
         WorkflowRules.EnsureClaimCanTransition(claim.Status, to);
         claim.Status = to;
@@ -167,6 +169,7 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
         claim.UpdatedAtUtc = DateTime.UtcNow;
         db.ClaimHistories.Add(new ClaimHistory { TenantId = claim.TenantId, ClaimId = claim.Id, Status = to, Note = notes, ChangedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Claim.Transition", nameof(Claim), claim.Id.ToString(), $"{claim.Number} -> {to}", ct);
     }
 }

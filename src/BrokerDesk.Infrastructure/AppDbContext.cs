@@ -56,13 +56,43 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
     {
         if (!IsPostgreSql) return;
         // SELECT ... FOR UPDATE: competing transactions block on this row until the holder commits/rolls back.
-        await Policies.FromSqlRaw("SELECT * FROM \"Policies\" WHERE \"Id\" = {0} FOR UPDATE", policyId).ToListAsync(ct);
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Policies\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { policyId }, ct);
     }
 
     public async Task LockTenantRowAsync(Guid tenantId, CancellationToken ct = default)
     {
         if (!IsPostgreSql) return;
-        await Tenants.FromSqlRaw("SELECT * FROM \"Tenants\" WHERE \"Id\" = {0} FOR UPDATE", tenantId).ToListAsync(ct);
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Tenants\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { tenantId }, ct);
+    }
+
+    public async Task LockCarrierRowAsync(Guid carrierId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Carriers\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { carrierId }, ct);
+    }
+
+    public async Task LockPaymentRowAsync(Guid paymentId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Payments\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { paymentId }, ct);
+    }
+
+    public async Task LockClaimRowAsync(Guid claimId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Claims\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { claimId }, ct);
+    }
+
+    public async Task LockProposalRowAsync(Guid proposalId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Proposals\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { proposalId }, ct);
+    }
+
+    public async Task LockCommissionEntryRowAsync(Guid entryId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"CommissionEntries\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { entryId }, ct);
     }
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -126,7 +156,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(p => new { p.TenantId, p.Number }).IsUnique();
             b.HasIndex(p => new { p.TenantId, p.Status, p.EndDateUtc });
             b.HasIndex(p => new { p.TenantId, p.CarrierPolicyNumber });
-            b.Property(p => p.RowVersion).IsRowVersion();
+            if (IsPostgreSql) b.Property<uint>("xmin").IsRowVersion(); // PostgreSQL system column; SQLite has none (locks/tx still apply in tests)
             b.HasMany(p => p.Endorsements).WithOne().HasForeignKey(e => e.PolicyId);
             b.HasMany(p => p.History).WithOne().HasForeignKey(h => h.PolicyId);
         });
@@ -140,14 +170,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         {
             b.HasIndex(p => new { p.TenantId, p.ReceiptNumber }).IsUnique();
             b.HasIndex(p => new { p.TenantId, p.IdempotencyKey }).IsUnique();
-            b.Property(p => p.RowVersion).IsRowVersion();
+            if (IsPostgreSql) b.Property<uint>("xmin").IsRowVersion(); // PostgreSQL system column; SQLite has none (locks/tx still apply in tests)
         });
         builder.Entity<FinancialLedgerEntry>(b => b.HasIndex(l => new { l.TenantId, l.ReferenceType, l.ReferenceId }));
         builder.Entity<CommissionEntry>(b =>
         {
             b.HasIndex(c => c.IdempotencyKey).IsUnique();
             b.HasIndex(c => new { c.TenantId, c.Status, c.CarrierId });
-            b.Property(c => c.RowVersion).IsRowVersion();
+            if (IsPostgreSql) b.Property<uint>("xmin").IsRowVersion(); // PostgreSQL system column; SQLite has none (locks/tx still apply in tests)
         });
         builder.Entity<Claim>(b =>
         {

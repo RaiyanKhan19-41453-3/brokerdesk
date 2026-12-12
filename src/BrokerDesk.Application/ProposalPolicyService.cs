@@ -48,6 +48,8 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
 
     public async Task TransitionAsync(Guid id, ProposalStatus to, string? carrierReference, string? notes, CancellationToken ct = default)
     {
+        using var tx = db.BeginTransaction();
+        await db.LockProposalRowAsync(id, ct);
         var proposal = await GetAsync(id, ct);
         WorkflowRules.EnsureProposalCanTransition(proposal.Status, to);
         proposal.Status = to;
@@ -58,6 +60,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         proposal.UpdatedAtUtc = DateTime.UtcNow;
         db.ProposalHistories.Add(new ProposalHistory { TenantId = proposal.TenantId, ProposalId = proposal.Id, Status = to, Note = notes, ChangedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Proposal.Transition", nameof(Proposal), proposal.Id.ToString(), $"{proposal.Number} -> {to}", ct);
     }
 
@@ -116,12 +119,13 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
 
     public async Task AddEndorsementAsync(Guid policyId, string type, string description, decimal additionalPremium, string currencyCode, DateTime effectiveUtc, CancellationToken ct = default)
     {
-        var policy = await GetPolicyAsync(policyId, ct);
         MoneyRules.ValidateCurrency(currencyCode);
-        if (!string.Equals(policy.CurrencyCode, currencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
-            throw new BusinessException("Endorsement currency must match the policy currency.");
         MoneyRules.EnsureNotNegative(additionalPremium, "Additional premium");
         using var tx = db.BeginTransaction();
+        await db.LockPolicyRowAsync(policyId, ct);
+        var policy = await GetPolicyAsync(policyId, ct);
+        if (!string.Equals(policy.CurrencyCode, currencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
+            throw new BusinessException("Endorsement currency must match the policy currency.");
         db.PolicyEndorsements.Add(new PolicyEndorsement
         {
             TenantId = policy.TenantId, PolicyId = policy.Id, Type = type, Description = description,
@@ -138,11 +142,14 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
 
     public async Task TransitionPolicyAsync(Guid policyId, PolicyStatus to, string? description, CancellationToken ct = default)
     {
+        using var tx = db.BeginTransaction();
+        await db.LockPolicyRowAsync(policyId, ct);
         var policy = await GetPolicyAsync(policyId, ct);
         WorkflowRules.EnsurePolicyCanTransition(policy.Status, to);
         policy.Status = to; policy.UpdatedAtUtc = DateTime.UtcNow;
         db.PolicyHistories.Add(new PolicyHistory { TenantId = policy.TenantId, PolicyId = policy.Id, Action = to.ToString(), Description = description, ChangedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Policy.Transition", nameof(Policy), policy.Id.ToString(), $"{policy.Number} -> {to}", ct);
     }
 }

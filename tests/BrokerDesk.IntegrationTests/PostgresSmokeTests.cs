@@ -24,9 +24,9 @@ public class PostgresSmokeTests
         var baseConnection = BaseConnectionString;
         if (string.IsNullOrWhiteSpace(baseConnection))
         {
-            // No PostgreSQL target configured: the dedicated CI smoke step sets
-            // BROKERDESK_TEST_POSTGRES_BASE and runs this test filtered; the default
-            // SQLite suite intentionally does not exercise the real provider.
+            // Fail loudly: a missing PostgreSQL target must never look like a pass.
+            // CI and scripts/run-tests.sh always supply BROKERDESK_TEST_POSTGRES_BASE.
+            Assert.Fail("BROKERDESK_TEST_POSTGRES_BASE is not set: PostgreSQL smoke tests require a real PostgreSQL database.");
             return;
         }
 

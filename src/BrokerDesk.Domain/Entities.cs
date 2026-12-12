@@ -204,7 +204,6 @@ public class Policy : TenantEntity
     public DateTime StartDateUtc { get; set; }
     public DateTime EndDateUtc { get; set; }
     public DateTime RenewalDateUtc { get; set; }
-    public byte[]? RowVersion { get; set; }
     public Customer? Customer { get; set; }
     public InsuranceCarrier? Carrier { get; set; }
     public InsuranceProduct? Product { get; set; }
@@ -259,7 +258,6 @@ public class Payment : TenantEntity
     public Guid? RecordedByUserId { get; set; }
     public string? Notes { get; set; }
     public string? IdempotencyKey { get; set; }
-    public byte[]? RowVersion { get; set; }
     public Customer? Customer { get; set; }
     public Policy? Policy { get; set; }
 }
@@ -291,7 +289,6 @@ public class CommissionEntry : TenantEntity
     public string IdempotencyKey { get; set; } = string.Empty;
     public DateTime? RecognizedAtUtc { get; set; }
     public DateTime? PaidAtUtc { get; set; }
-    public byte[]? RowVersion { get; set; }
     /// <summary>For adjustment/clawback entries created when a paid commission must be reversed: the original entry this entry reverses. Null for ordinary entries.</summary>
     public Guid? ReversesEntryId { get; set; }
     public Policy? Policy { get; set; }

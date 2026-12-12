@@ -153,9 +153,18 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
     public async Task VoidAsync(Guid paymentId, string reason, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(reason)) throw new BusinessException("A reason is required to void a payment.");
+        using var tx = db.BeginTransaction();
+        // Lock order (consistent with recording/recognition): policy row first, then payment row.
+        // Both reads happen INSIDE the transaction, so a concurrent void either commits first
+        // (this attempt then sees Voided after acquiring the locks and is rejected with no
+        // duplicate reversal) or waits and revalidates against committed state.
+        var peek = await db.Payments.AsNoTracking().Where(p => p.Id == paymentId)
+            .Select(p => new { p.PolicyId }).FirstOrDefaultAsync(ct)
+            ?? throw new BusinessException("Payment was not found.");
+        if (peek.PolicyId.HasValue) await db.LockPolicyRowAsync(peek.PolicyId.Value, ct);
+        await db.LockPaymentRowAsync(paymentId, ct);
         var payment = await GetAsync(paymentId, ct);
         if (payment.Status != PaymentStatus.Recorded) throw new BusinessException("Only a recorded payment can be voided.");
-        using var tx = db.BeginTransaction();
         payment.Status = PaymentStatus.Voided;
         payment.Notes = (payment.Notes is null ? string.Empty : payment.Notes + " ") + $"VOIDED: {reason}";
         payment.UpdatedAtUtc = DateTime.UtcNow;

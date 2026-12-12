@@ -182,9 +182,26 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         return RedirectToAction(nameof(Index));
     }
 
+    /// <summary>Peek only for the lock key: existence + tenant id, read before the transaction. All authorization data is (re)loaded after the tenant row lock is held.</summary>
+    private async Task<Guid?> PeekTenantIdAsync(Guid userId, CancellationToken ct)
+    {
+        var peek = await db.Users.AsNoTracking().Where(u => u.Id == userId)
+            .Select(u => new { u.TenantId }).FirstOrDefaultAsync(ct);
+        return peek?.TenantId;
+    }
+
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> ToggleActive(Guid id, CancellationToken ct = default)
     {
+        var peekTenantId = await PeekTenantIdAsync(id, ct);
+        if (peekTenantId is null && await db.Users.AsNoTracking().AnyAsync(u => u.Id == id, ct) == false)
+        {
+            TempData["Error"] = "Account not found or not accessible.";
+            return RedirectToAction(nameof(Index));
+        }
+        using var tx = db.BeginTransaction();
+        if (peekTenantId.HasValue) await db.LockTenantRowAsync(peekTenantId.Value, ct);
+        // Reload target + roles AFTER the lock so concurrent promotions/demotions are honoured (TOCTOU-safe).
         var user = await users.FindByIdAsync(id.ToString());
         if (user is null || !CanAccessTenantUser(user) || user.Id == tenantContext.UserId)
         {
@@ -203,10 +220,6 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             return RedirectToAction(nameof(Index));
         }
 
-        // Serialise owner-affecting changes per tenant: lock the tenant row, then re-check
-        // last-owner state and apply the change in one transaction.
-        using var tx = db.BeginTransaction();
-        if (user.TenantId.HasValue) await db.LockTenantRowAsync(user.TenantId.Value, ct);
         if (!activating && currentRoles.Contains(RoleNames.AgencyOwner)
             && await CountActiveOwnersAsync(user.TenantId, ct) <= 1)
         {
@@ -234,6 +247,15 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> SetRole(Guid id, string role, CancellationToken ct = default)
     {
+        var peekTenantId = await PeekTenantIdAsync(id, ct);
+        if (peekTenantId is null && await db.Users.AsNoTracking().AnyAsync(u => u.Id == id, ct) == false)
+        {
+            TempData["Error"] = "Account not found or not accessible.";
+            return RedirectToAction(nameof(Index));
+        }
+        using var tx = db.BeginTransaction();
+        if (peekTenantId.HasValue) await db.LockTenantRowAsync(peekTenantId.Value, ct);
+        // Reload after the lock (TOCTOU-safe): roles may have changed concurrently.
         var user = await users.FindByIdAsync(id.ToString());
         if (user is null || !CanAccessTenantUser(user))
         {
@@ -251,8 +273,6 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
             TempData["Error"] = ex.Message;
             return RedirectToAction(nameof(Index));
         }
-        using var tx = db.BeginTransaction();
-        if (user.TenantId.HasValue) await db.LockTenantRowAsync(user.TenantId.Value, ct);
         if (currentRoles.Contains(RoleNames.AgencyOwner) && role != RoleNames.AgencyOwner && user.IsActive
             && await CountActiveOwnersAsync(user.TenantId, ct) <= 1)
         {
@@ -281,6 +301,14 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> SendPasswordReset(Guid id, CancellationToken ct = default)
     {
+        var peekTenantId = await PeekTenantIdAsync(id, ct);
+        if (peekTenantId is null && await db.Users.AsNoTracking().AnyAsync(u => u.Id == id, ct) == false)
+        {
+            TempData["Error"] = "Account not found or not accessible.";
+            return RedirectToAction(nameof(Index));
+        }
+        using var tx = db.BeginTransaction();
+        if (peekTenantId.HasValue) await db.LockTenantRowAsync(peekTenantId.Value, ct);
         var user = await users.FindByIdAsync(id.ToString());
         if (user is null || !CanAccessTenantUser(user))
         {
@@ -295,6 +323,7 @@ public class UsersAdminController(AppDbContext db, UserManager<ApplicationUser> 
         var tenantId = user.TenantId ?? Guid.Empty;
         await notifications.QueueEmailAsync(tenantId, user.Id, user.CustomerId, user.Email, "Reset your BrokerDesk password", $"Reset link: {link}", "ApplicationUser", user.Id, ct);
         await WriteAuditAsync("User.PasswordResetSent", user.Id.ToString(), user.Email ?? string.Empty, user.TenantId, ct);
+        await tx.CommitAsync(ct);
         TempData["Success"] = "Password reset email queued.";
         return RedirectToAction(nameof(Index));
     }

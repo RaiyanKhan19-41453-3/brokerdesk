@@ -257,6 +257,11 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         var currency = currencyCode.Trim().ToUpperInvariant();
 
         using var tx = db.BeginTransaction();
+        // Serialise allocations per carrier: lock the carrier row BEFORE reading entry balances,
+        // then lock eligible entry rows in deterministic chronological order. Competing carrier
+        // payments block here; rebalances proceed under the policy lock and meet entry locks at
+        // save time (xmin then detects any stale write). Different carriers never block each other.
+        await db.LockCarrierRowAsync(carrierId, ct);
         var cp = new CommissionPayment
         {
             TenantId = tenantId, CarrierId = carrier.Id, Amount = MoneyRules.Round(amount),
@@ -276,7 +281,9 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         var open = await db.CommissionEntries
             .Where(c => c.CarrierId == carrierId && c.CurrencyCode == currency && c.ReversesEntryId == null
                 && (c.Status == CommissionStatus.Recognized || c.Status == CommissionStatus.Payable))
-            .OrderBy(c => c.CreatedAtUtc).ToListAsync(ct);
+            .OrderBy(c => c.CreatedAtUtc).ThenBy(c => c.Id).ToListAsync(ct);
+        foreach (var entry in open)
+            await db.LockCommissionEntryRowAsync(entry.Id, ct);
 
         foreach (var entry in open)
         {
@@ -318,10 +325,11 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     public async Task<CommissionPaymentAllocation> ReverseAllocationAsync(Guid allocationId, string reason, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(reason)) throw new BusinessException("A reason is required to reverse an allocation.");
+        using var tx = db.BeginTransaction();
         var allocation = await Guard.RequireFound(
             db.CommissionPaymentAllocations.FirstOrDefaultAsync(a => a.Id == allocationId, ct), "Commission allocation");
+        await db.LockCommissionEntryRowAsync(allocation.CommissionEntryId, ct);
         if (allocation.ReversedAtUtc is not null) throw new BusinessException("This allocation has already been reversed.");
-        using var tx = db.BeginTransaction();
         allocation.ReversedAtUtc = DateTime.UtcNow;
         allocation.ReversedByUserId = tenant.UserId;
         allocation.ReversalReason = reason;
