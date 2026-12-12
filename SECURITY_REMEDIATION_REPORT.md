@@ -329,7 +329,7 @@ Re-verified: partial reversals never exceed remaining net (entry-lock serialisat
 ### Round-9 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 106 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 18) · E2E 5 ✅ — **130 unique tests**; PostgreSQL suites additionally re-run standalone (26 executions) without flakes; **0 warnings** verified from build output
 - Executions vs unique cases: 130 is the unique-case count from one full-suite execution; the extra 26-execution PostgreSQL repeat is reported separately and not added to unique counts
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49012873488 on `f4b0d73` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 9)
 Authorization snapshot semantics within a single request are narrowed (transactional revalidation for money writes, reload-after-lock for user administration) but a demotion committing *after* the in-transaction check and before commit remains theoretically possible for non-financial writes; proving mid-request interleavings externally still requires instrumentation (§15.5). No exactly-once, load-testing, production-readiness, or compliance claim.
