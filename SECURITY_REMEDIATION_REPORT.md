@@ -304,7 +304,7 @@ Re-audited consumers after partial reversals: gross is preserved only where labe
 - Local (Docker): unit 19 ✅ · integration/regression 103 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 17) · E2E 5 ✅ — **127 unique tests**, zero warnings verified from build output; PostgreSQL suites repeated consecutively (25/25) without flakes
 - Executions vs unique cases: the 127 count is unique test cases in one full-suite execution; PostgreSQL suites were additionally re-run standalone (25 executions) for stability and are not double-counted as unique tests
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49010691362 on `23dc269` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 8)
 Mid-request actor-demotion race between handler evaluation and service commit is narrowed (financial POST revalidation, user-admin reload-after-lock) but remains a same-request snapshot semantic at the edges; exactly-once email still not claimed (at-least-once). No production-readiness/compliance claim.
