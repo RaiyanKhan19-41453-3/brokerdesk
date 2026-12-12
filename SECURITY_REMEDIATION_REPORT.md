@@ -141,7 +141,7 @@ Audit view now strongly-typed model; Conversion view uses pattern-matching inste
 ### Round-2 test evidence
 - PostgreSQL concurrency suite (new, gated on `BROKERDESK_TEST_POSTGRES_BASE`, run in CI): **7/7 passed locally** — exact-fit, overpay race, different-policy parallelism, concurrent idempotency, concurrent recognition, concurrent recognize+void, concurrent owner deactivation.
 - SQLite suites: unit 19 + integration/security/financial/ops 61 + E2E 5 all passing (concurrency correctness is claimed from PostgreSQL runs only, per brief §7).
-- CI run for this round: see §10 link update in the follow-up documentation commit.
+- CI run for this round: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/48990730501 on commit `2167658` (all steps incl. PostgreSQL concurrency suite and production provisioning + Data Protection persistence checks). The first round-2 attempt (`6d6f7df`, run 48990342663) failed only at the new key-persistence check due to the same ENTRYPOINT trap (`ls` passed as web-app args); fixed with `--entrypoint sh`, not by weakening the check. This documentation commit re-runs the workflow and must also be green (§10).
 
 ## 12. Remaining risks / open items (honest)
 
