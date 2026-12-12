@@ -78,7 +78,7 @@ public class PostgresConcurrencyTests : IDisposable
     {
         var scope = _factory.Services.CreateScope();
         var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-        tenant.Set(_ids.TenantA, _ids.AgentAUserId, "pg-conc");
+        tenant.Set(_ids.TenantA, _ids.FinanceAUserId, "pg-conc");
         return new Scoped(scope.ServiceProvider,
             scope.ServiceProvider.GetRequiredService<AppDbContext>(),
             scope.ServiceProvider.GetRequiredService<PaymentService>(),

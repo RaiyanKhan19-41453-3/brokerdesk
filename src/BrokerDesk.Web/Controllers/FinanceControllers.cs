@@ -110,7 +110,7 @@ public class PaymentsController(PaymentService service, CommissionService commis
 }
 
 [Authorize(Policy = "FinanceAccess")]
-public class CommissionsController(CommissionService service, CatalogService catalog, AppDbContext db) : Controller
+public class CommissionsController(CommissionService service, CatalogService catalog, AppDbContext db, ITenantContext tenantContext) : Controller
 {
     public async Task<IActionResult> Index(CommissionStatus? status, Guid? carrierId, int page = 1, CancellationToken ct = default)
     {
@@ -145,13 +145,28 @@ public class CommissionsController(CommissionService service, CatalogService cat
     [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> CreateAgreement(Guid carrierId, Guid? productId, CommissionType type, decimal percent, decimal fixedAmount, string currencyCode, CancellationToken ct = default)
     {
+        // Financial-configuration mutation: revalidate the actor from current DB state INSIDE
+        // a transaction holding the tenant-row lock (the same lock role changes take), so a
+        // demotion/deactivation cannot race committed agreement changes past the check.
+        using var tx = db.BeginTransaction();
+        var tenantId = Guard.RequireTenant(tenantContext);
+        await db.LockTenantRowAsync(tenantId, ct);
+        if (!await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, User, ct)) return Forbid();
         try
         {
-            await catalog.CreateAgreementAsync(new CommissionAgreement
+            var agreement = await catalog.CreateAgreementAsync(new CommissionAgreement
             {
                 CarrierId = carrierId, ProductId = productId, Type = type, Percent = percent,
                 FixedAmount = fixedAmount, CurrencyCode = currencyCode, IsActive = true, EffectiveFromUtc = DateTime.UtcNow
             }, ct);
+            db.AuditLogs.Add(new AuditLog
+            {
+                TenantId = tenantId, ActorUserId = tenantContext.UserId, ActorName = tenantContext.UserName,
+                Action = "Commission.AgreementCreate", EntityType = nameof(CommissionAgreement), EntityId = agreement.Id.ToString(),
+                Description = $"Carrier {carrierId}: {type} {percent}% / fixed {fixedAmount} {currencyCode}"
+            });
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
             TempData["Success"] = "Commission agreement saved.";
         }
         catch (Exception ex) when (ex is BusinessException or ArgumentException) { TempData["Error"] = ex.Message; }

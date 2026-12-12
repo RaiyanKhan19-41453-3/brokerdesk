@@ -35,7 +35,7 @@ public class FinancialRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         var scope = _factory.Services.CreateScope();
         var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-        tenant.Set(_ids.TenantA, _ids.AgentAUserId, "fin-test");
+        tenant.Set(_ids.TenantA, _ids.FinanceAUserId, "fin-test");
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         return new Scoped(scope.ServiceProvider,
             db,
@@ -414,7 +414,7 @@ public class FinancialRegressionTests : IClassFixture<BrokerDeskTestFactory>
         // Tenant B reusing the same key string creates its OWN payment (tenant-scoped uniqueness).
         using var scopeB = _factory.Services.CreateScope();
         var tenantB = scopeB.ServiceProvider.GetRequiredService<ITenantContext>();
-        tenantB.Set(_ids.TenantB, null, "fin-xtenant");
+        tenantB.Set(_ids.TenantB, _ids.FinanceBUserId, "fin-xtenant");
         var paymentsB = scopeB.ServiceProvider.GetRequiredService<PaymentService>();
         var second = await paymentsB.RecordAsync(new PaymentRecordInput(
             _ids.CustomerBId, null, 10000m, "BDT", PaymentMethod.BankTransfer, "FIN-XTN-B", DateTime.UtcNow, null, "shared-key-xtenant"));

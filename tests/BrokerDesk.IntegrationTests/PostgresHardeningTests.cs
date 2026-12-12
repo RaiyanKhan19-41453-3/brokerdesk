@@ -77,7 +77,7 @@ public class PostgresHardeningTests : IDisposable
     {
         var scope = Factory.Services.CreateScope();
         var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-        tenant.Set(Ids.TenantA, Ids.AgentAUserId, "pg-hard");
+        tenant.Set(Ids.TenantA, Ids.FinanceAUserId, "pg-hard");
         return new Scoped(scope.ServiceProvider,
             scope.ServiceProvider.GetRequiredService<AppDbContext>(),
             scope.ServiceProvider.GetRequiredService<PaymentService>(),
@@ -834,5 +834,41 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(0m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
         Assert.Equal(15000m, await TenantScope().Commissions.GetUnappliedAsync(carrierPayment));
         Assert.Equal(1, await db.LedgerEntries.CountAsync(l => l.ReferenceId == payment.Id && l.Type == LedgerEntryType.PremiumReversal));
+    }
+
+    [Fact]
+    public async Task ConcurrentDoubleRebalance_PartialReversalExactlyOnce()
+    {
+        RequirePostgres();
+        var policy = await FreshPolicyAsync(100000m);
+        var s0 = TenantScope();
+        var payment = await s0.Payments.RecordAsync(new PaymentRecordInput(
+            policy.CustomerId, policy.Id, 100000m, "BDT", PaymentMethod.BankTransfer, "PG-CDR-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+        await s0.Commissions.RecognizeForPaymentAsync(payment);
+        var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-CDR-C1", null);
+        var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
+        var catalog = s0.Provider.GetRequiredService<CatalogService>();
+        await catalog.CreateAgreementAsync(new CommissionAgreement
+        {
+            TenantId = Ids.TenantA, CarrierId = policy.CarrierId, Type = CommissionType.Percentage,
+            Percent = 10m, CurrencyCode = "BDT", IsActive = true, EffectiveFromUtc = DateTime.UtcNow
+        });
+
+        // Two concurrent recognitions both rebalance 15,000 -> 10,000. Policy+entry locks serialise
+        // them; the second must observe the first's adjustment and create nothing.
+        await RunConcurrent(2, async _ =>
+        {
+            var s = TenantScope();
+            var pmt = await s.Db.Payments.FirstAsync(p => p.Id == payment.Id);
+            return await s.Commissions.RecognizeForPaymentAsync(pmt);
+        });
+
+        var db = await AdminDbAsync();
+        var entry = await db.CommissionEntries.AsNoTracking().FirstAsync(c => c.PaymentId == payment.Id && c.ReversesEntryId == null);
+        Assert.Equal(5000m, await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).SumAsync(r => r.Amount));
+        Assert.Equal(1, await db.CommissionAllocationReversals.CountAsync(r => r.AllocationId == allocation.Id));
+        Assert.Equal(10000m, await TenantScope().Commissions.GetAllocatedNetAsync(entry.Id));
+        Assert.Equal(10000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
+        Assert.Equal(1, await db.CommissionEntries.CountAsync(c => c.PolicyId == policy.Id && c.ReversesEntryId != null));
     }
 }

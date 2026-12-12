@@ -306,6 +306,34 @@ Re-audited consumers after partial reversals: gross is preserved only where labe
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49010691362 on `23dc269` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 20. Round-9 addendum — transactional financial authorization, exact-outcome race tests, completed policy matrix
+
+### 20.1 Financial actor TOCTOU closed transactionally — FIXED AND TESTED
+Round 8's controller-level `FinanceActorGuard` checked DB roles in a separate query before the service call, leaving a window between check and commit. **Fix:** the same revalidation now runs *inside* the financial transactions, after the tenant-row lock (the same lock role changes/deactivations take in user administration): `PaymentService.RecordAsync` and `VoidAsync` (tenant → policy → payment), `CommissionService.RecordCarrierPaymentAsync` (tenant → carrier → entries) and `ReverseAllocationAsync` (tenant → entry) all call `FinanceActorGuardCore.EnsureCurrentlyAuthorizedAsync` (current DB roles + active state, fail-closed) while holding the tenant lock; `CommissionsController.CreateAgreement` — the one FinanceAccess mutation the round-8 guard missed — now wraps creation in a tenant-locked transaction with in-transaction actor revalidation and an audit record. Service-level tests needed a finance actor in their scopes (seed now provides `FinanceAUserId`/`FinanceBUserId`); a demoted finance officer's stale session is denied at the service boundary itself, not only at HTTP. Lock order is consistent (tenant first everywhere; no path acquires tenant/carrier/policy locks after entry locks), so no new deadlock cycle is introduced.
+
+### 20.2 Masking tests rewritten to exact original outcomes — FIXED AND TESTED (PostgreSQL)
+- `ConcurrentVoids_SamePayment`: loser outcome captured and asserted to be the deterministic `BusinessException` ("Only a recorded payment"), not a swallowed `DbUpdateConcurrencyException`.
+- `AllocationReversalRacingNewAllocation`: catch-and-tolerate removed — both operations must succeed (entry lock serialises); branch-exact tuples asserted.
+- `AllocationVsRebalance_VoidRacingCarrierPayment`: catch-and-retry-to-converge removed; both operations must succeed on first attempt with exact final totals (earned 0, net allocated 0, received 15,000, one −7,500 adjustment, one premium reversal).
+- `PartialReversalRacingRebalance`: already exact from round 7; outcomes asserted explicitly.
+- New: concurrent double-rebalance after entitlement reduction records the 5,000 partial reversal **exactly once** (both recognitions contend under policy+entry locks; the loser observes the recorded adjustment and creates nothing).
+
+### 20.3 Authorization matrix completed — FIXED AND TESTED
+All eight policies now have HTTP-level coverage for valid, unauthorized, DB-demoted-stale-session, inactive, and locked accounts (representative endpoints per policy; denied POSTs assert no database mutation). Gaps closed this round: stale finance officer denied on agreement creation (no agreement row); staff user demoted to Customer denied staff pages; customer demoted to staff denied the portal; deactivated customer denied; locked agent denied sales routes. `SalesAccess` drift found in round 8 (defined but unwired) remains wired to Quotations.
+
+### 20.4 Financial lifecycle re-audit (no new calculation changes)
+Re-verified: partial reversals never exceed remaining net (entry-lock serialisation + per-allocation remaining checks), repeated reversals rejected, void-after-settlement clawback, entitlement increase does not resurrect reversed cash, tenant/currency consistency via filters + composite FKs, ledger reconciliation in every scenario. No defect requiring calculation changes was found; historical records remain append-only.
+
+### Round-9 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 106 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 18) · E2E 5 ✅ — **130 unique tests**; PostgreSQL suites additionally re-run standalone (26 executions) without flakes; **0 warnings** verified from build output
+- Executions vs unique cases: 130 is the unique-case count from one full-suite execution; the extra 26-execution PostgreSQL repeat is reported separately and not added to unique counts
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 9)
+Authorization snapshot semantics within a single request are narrowed (transactional revalidation for money writes, reload-after-lock for user administration) but a demotion committing *after* the in-transaction check and before commit remains theoretically possible for non-financial writes; proving mid-request interleavings externally still requires instrumentation (§15.5). No exactly-once, load-testing, production-readiness, or compliance claim.
+
 ### Remaining limitations (round 8)
 Mid-request actor-demotion race between handler evaluation and service commit is narrowed (financial POST revalidation, user-admin reload-after-lock) but remains a same-request snapshot semantic at the edges; exactly-once email still not claimed (at-least-once). No production-readiness/compliance claim.
 

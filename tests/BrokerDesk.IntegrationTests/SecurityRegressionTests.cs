@@ -1027,6 +1027,61 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task DemotedFinanceOfficer_StaleSession_CannotCreateAgreement()
+    {
+        var userId = await CreateDbUserAsync("finance-agree@test.local", RoleNames.FinanceOfficer, _ids.TenantA, null);
+        var client = await HttpTestHelpers.LoginAsync(_factory, "finance-agree@test.local", "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Commissions/Agreements");
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/Commissions/Agreements")).StatusCode);
+
+        await SwapRoleWithoutStampBumpAsync(userId, RoleNames.FinanceOfficer, RoleNames.Agent);
+
+        var attempt = await client.PostAsync("/Commissions/CreateAgreement", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["carrierId"] = _ids.CarrierAId.ToString(), ["type"] = "Percentage", ["percent"] = "13.33",
+            ["fixedAmount"] = "0", ["currencyCode"] = "BDT", ["__RequestVerificationToken"] = token
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, attempt.StatusCode);
+        Assert.Contains("/Account/AccessDenied", attempt.Headers.Location!.ToString());
+        await using var db = await AdminDbAsync();
+        Assert.False(await db.CommissionAgreements.AnyAsync(a => a.CarrierId == _ids.CarrierAId && a.Percent == 13.33m));
+    }
+
+    [Fact]
+    public async Task PolicyMatrix_RemainingGaps()
+    {
+        // CustomerOnly: staff user denied portal.
+        var agent = await HttpTestHelpers.LoginAsync(_factory, "agent-a@test.local", "Test123!");
+        var agentPortal = await agent.GetAsync("/Portal");
+        Assert.Equal(HttpStatusCode.Redirect, agentPortal.StatusCode);
+        Assert.Contains("/Account/AccessDenied", agentPortal.Headers.Location!.ToString());
+
+        // StaffOnly: finance user demoted to Customer in DB (no stamp bump) loses staff pages.
+        var financeUserId = await CreateDbUserAsync("finance-staff@test.local", RoleNames.FinanceOfficer, _ids.TenantA, null);
+        var financeClient = await HttpTestHelpers.LoginAsync(_factory, "finance-staff@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await financeClient.GetAsync("/Customers")).StatusCode);
+        await SwapRoleWithoutStampBumpAsync(financeUserId, RoleNames.FinanceOfficer, RoleNames.Customer);
+        var demotedStaff = await financeClient.GetAsync("/Customers");
+        Assert.Equal(HttpStatusCode.Redirect, demotedStaff.StatusCode);
+        Assert.Contains("/Account/AccessDenied", demotedStaff.Headers.Location!.ToString());
+
+        // CustomerOnly inactivity: deactivated customer session denied everywhere.
+        var customerId = await CreateDbUserAsync("inactive-customer@test.local", RoleNames.Customer, _ids.TenantA, _ids.CustomerA2Id);
+        var customerClient = await HttpTestHelpers.LoginAsync(_factory, "inactive-customer@test.local", "Test123!");
+        Assert.Equal(HttpStatusCode.OK, (await customerClient.GetAsync("/Portal")).StatusCode);
+        await using (var db = await AdminDbAsync())
+        {
+            var user = await db.Users.FirstAsync(u => u.Id == customerId);
+            user.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        var inactivePortal = await customerClient.GetAsync("/Portal");
+        Assert.Equal(HttpStatusCode.Redirect, inactivePortal.StatusCode);
+        var loc = inactivePortal.Headers.Location!.ToString();
+        Assert.True(loc.Contains("/Account/Login") || loc.Contains("/Account/AccessDenied"), loc);
+    }
+
+    [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {
         using var factory = new BrokerDeskTestFactory();

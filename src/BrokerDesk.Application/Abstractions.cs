@@ -104,6 +104,27 @@ public interface ITenantUserDirectory
     Task<bool> HasAnyRoleAsync(Guid userId, params string[] roles);
 }
 
+/// <summary>
+/// Transactional actor revalidation for financial writes (round 9): invoked INSIDE the
+/// financial transaction after the tenant-row lock is held, so a concurrent demotion or
+/// deactivation (which takes the same tenant lock) either committed before this check
+/// (and is honoured) or waits until this transaction commits. Fail-closed when the acting
+/// user cannot be established from current database state.
+/// </summary>
+public static class FinanceActorGuardCore
+{
+    public static readonly string[] FinanceRoles =
+        [Domain.RoleNames.PlatformAdministrator, Domain.RoleNames.AgencyOwner, Domain.RoleNames.AgencyAdministrator, Domain.RoleNames.FinanceOfficer];
+
+    public static async Task EnsureCurrentlyAuthorizedAsync(ITenantUserDirectory directory, ITenantContext tenant, CancellationToken ct)
+    {
+        if (tenant.UserId is null) throw new BusinessException("Financial operations require an authenticated finance actor.");
+        var actor = await directory.GetByIdAsync(tenant.UserId.Value, ct);
+        if (actor is null || !actor.IsActive || !actor.Roles.Intersect(FinanceRoles).Any())
+            throw new BusinessException("The acting user is no longer authorized for financial operations.");
+    }
+}
+
 public interface IEmailSender
 {
     Task SendAsync(string toEmail, string subject, string body, CancellationToken cancellationToken = default);

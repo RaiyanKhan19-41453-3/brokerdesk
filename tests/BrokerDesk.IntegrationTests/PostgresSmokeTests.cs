@@ -56,7 +56,7 @@ public class PostgresSmokeTests
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-            tenant.Set(ids.TenantA, ids.AgentAUserId, "pg-smoke");
+            tenant.Set(ids.TenantA, ids.FinanceAUserId, "pg-smoke");
 
             // Migrations applied: history table exists with our migrations.
             var applied = await db.Database.SqlQueryRaw<string>($"SELECT \"MigrationId\" FROM \"__EFMigrationsHistory\" ORDER BY \"MigrationId\"")

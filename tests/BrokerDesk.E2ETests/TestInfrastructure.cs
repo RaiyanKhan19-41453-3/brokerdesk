@@ -90,6 +90,8 @@ public sealed class SeededIds
     public Guid TenantA { get; set; }
     public Guid TenantB { get; set; }
     public Guid AgentAUserId { get; set; }
+    public Guid FinanceAUserId { get; set; }
+    public Guid FinanceBUserId { get; set; }
     public Guid AgentBUserId { get; set; }
     public Guid AdminAUserId { get; set; }
     public Guid OwnerBUserId { get; set; }
@@ -147,7 +149,7 @@ public static class TestSeed
             ? await MkUser("platform-admin@test.local", "Test Platform Admin", null, null, RoleNames.PlatformAdministrator)
             : null;
         var agentA = await MkUser("agent-a@test.local", "Test Agent A", tenantA.Id, null, RoleNames.Agent);
-        await MkUser("finance-a@test.local", "Test Finance A", tenantA.Id, null, RoleNames.FinanceOfficer);
+        var financeA = await MkUser("finance-a@test.local", "Test Finance A", tenantA.Id, null, RoleNames.FinanceOfficer);
         await MkUser("claims-a@test.local", "Test Claims A", tenantA.Id, null, RoleNames.ClaimsOfficer);
         var ownerA = await MkUser("owner-a@test.local", "Test Owner A", tenantA.Id, null, RoleNames.AgencyOwner);
         var adminA = await MkUser("admin-a@test.local", "Test Admin A", tenantA.Id, null, RoleNames.AgencyAdministrator);
@@ -155,6 +157,7 @@ public static class TestSeed
         var demoteAdmin = await MkUser("demote-a@test.local", "Test Demote Admin", tenantA.Id, null, RoleNames.AgencyAdministrator);
         var agentB = await MkUser("agent-b@test.local", "Test Agent B", tenantB.Id, null, RoleNames.Agent);
         var ownerB = await MkUser("owner-b@test.local", "Test Owner B", tenantB.Id, null, RoleNames.AgencyOwner);
+        var financeB = await MkUser("finance-b@test.local", "Test Finance B", tenantB.Id, null, RoleNames.FinanceOfficer);
 
         var customerA = new Customer { TenantId = tenantA.Id, Type = CustomerType.Individual, FirstName = "Alpha", LastName = "Customer", Email = "alpha@test.local", Status = CustomerStatus.Active, AssignedAgentUserId = agentA.Id };
         var customerA2 = new Customer { TenantId = tenantA.Id, Type = CustomerType.Individual, FirstName = "Second", LastName = "Customer", Email = "second@test.local", Status = CustomerStatus.Active, AssignedAgentUserId = agentA.Id };
@@ -206,12 +209,12 @@ public static class TestSeed
 
         return new SeededIds
         {
-            TenantA = tenantA.Id, TenantB = tenantB.Id, AgentAUserId = agentA.Id,
+            TenantA = tenantA.Id, TenantB = tenantB.Id, AgentAUserId = agentA.Id, FinanceAUserId = financeA.Id,
             AgentBUserId = agentB.Id, AdminAUserId = adminA.Id, OwnerBUserId = ownerB.Id,
             VictimUserId = victim.Id, DemoteAdminUserId = demoteAdmin.Id,
             CustomerAUserId = customerAUser.Id, CustomerA2UserId = customerA2User.Id,
             ClaimAId = claimA.Id, ClaimA2Id = claimA2.Id,
-            OwnerAUserId = ownerA.Id, PlatformAdminUserId = platformAdmin?.Id ?? Guid.Empty,
+            OwnerAUserId = ownerA.Id, FinanceBUserId = financeB.Id, PlatformAdminUserId = platformAdmin?.Id ?? Guid.Empty,
             CustomerAId = customerA.Id, CustomerA2Id = customerA2.Id, CustomerBId = customerB.Id,
             CarrierAId = carrierA.Id, ProductAId = productA.Id,
             PolicyAId = policyA.Id, PolicyA2Id = policyA2.Id, PolicyBId = policyB.Id,

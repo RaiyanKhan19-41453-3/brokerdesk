@@ -5,7 +5,7 @@ namespace BrokerDesk.Application;
 
 public sealed record PaymentRecordInput(Guid CustomerId, Guid? PolicyId, decimal Amount, string CurrencyCode, PaymentMethod Method, string? Reference, DateTime PaymentDateUtc, string? Notes, string? IdempotencyKey);
 
-public sealed class PaymentService(IApplicationDbContext db, ITenantContext tenant, NumberService numbers, CommissionService commissions)
+public sealed class PaymentService(IApplicationDbContext db, ITenantContext tenant, NumberService numbers, CommissionService commissions, ITenantUserDirectory userDirectory)
 {
     public async Task<List<Payment>> SearchAsync(string? search, Guid? customerId, Guid? policyId, CancellationToken ct = default)
     {
@@ -61,11 +61,22 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
         }
     }
 
+    /// <summary>
+    /// Transactional actor revalidation (round 9): inside the payment transaction, after the
+    /// tenant-row lock is held (serialising against role changes/deactivations, which take the
+    /// same tenant lock in user administration), the acting user's CURRENT database roles must
+    /// still grant finance access. This closes the check-to-commit TOCTOU window for money writes.
+    /// </summary>
+    internal async Task EnsureActorCurrentlyAuthorizedAsync(CancellationToken ct) =>
+        await FinanceActorGuardCore.EnsureCurrentlyAuthorizedAsync(userDirectory, tenant, ct);
+
     private async Task<Payment> RecordOnceAsync(PaymentRecordInput input, Guid tenantId, decimal amount, string currency, CancellationToken ct)
     {
         using var tx = db.BeginTransaction();
         try
         {
+            await db.LockTenantRowAsync(tenantId, ct);
+            await EnsureActorCurrentlyAuthorizedAsync(ct);
             // Re-check idempotency inside the transaction (concurrent duplicate may have committed).
             var replay = await FindByIdempotencyKeyAsync(input, tenantId, amount, currency, ct);
             if (replay is not null) { await tx.CommitAsync(ct); return replay; }
@@ -154,13 +165,16 @@ public sealed class PaymentService(IApplicationDbContext db, ITenantContext tena
     {
         if (string.IsNullOrWhiteSpace(reason)) throw new BusinessException("A reason is required to void a payment.");
         using var tx = db.BeginTransaction();
-        // Lock order (consistent with recording/recognition): policy row first, then payment row.
+        // Lock order (consistent everywhere): tenant row first (serialises against actor
+        // demotion/deactivation and other financial writes), then policy, then payment.
         // Both reads happen INSIDE the transaction, so a concurrent void either commits first
         // (this attempt then sees Voided after acquiring the locks and is rejected with no
         // duplicate reversal) or waits and revalidates against committed state.
         var peek = await db.Payments.AsNoTracking().Where(p => p.Id == paymentId)
-            .Select(p => new { p.PolicyId }).FirstOrDefaultAsync(ct)
+            .Select(p => new { p.PolicyId, p.TenantId }).FirstOrDefaultAsync(ct)
             ?? throw new BusinessException("Payment was not found.");
+        await db.LockTenantRowAsync(peek.TenantId, ct);
+        await EnsureActorCurrentlyAuthorizedAsync(ct);
         if (peek.PolicyId.HasValue) await db.LockPolicyRowAsync(peek.PolicyId.Value, ct);
         await db.LockPaymentRowAsync(paymentId, ct);
         var payment = await GetAsync(paymentId, ct);

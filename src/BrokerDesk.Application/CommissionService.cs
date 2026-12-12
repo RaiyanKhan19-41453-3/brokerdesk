@@ -32,7 +32,7 @@ namespace BrokerDesk.Application;
 /// <see cref="CommissionPaymentAllocation"/> rows; an entry is Paid only when allocated ≥ its
 /// effective amount (principal + adjustments). Unapplied cash = received − net allocations.
 /// </summary>
-public sealed class CommissionService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog)
+public sealed class CommissionService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog, ITenantUserDirectory userDirectory)
 {
     /// <summary>
     /// Recognition with lock-before-read ordering and honest concurrency handling:
@@ -375,16 +375,20 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
     {
         MoneyRules.ValidateCurrency(currencyCode);
         MoneyRules.ValidateAmount(amount);
-        var carrier = await db.Carriers.FirstOrDefaultAsync(c => c.Id == carrierId, ct)
-            ?? throw new BusinessException("Carrier was not found.");
         var tenantId = Guard.RequireTenant(tenant);
         var currency = currencyCode.Trim().ToUpperInvariant();
 
         using var tx = db.BeginTransaction();
-        // Serialise allocations per carrier: lock the carrier row BEFORE reading entry balances,
-        // then lock eligible entry rows in deterministic chronological order. Competing carrier
-        // payments block here; rebalances proceed under the policy lock and meet entry locks at
-        // save time (xmin then detects any stale write). Different carriers never block each other.
+        // Lock order: tenant -> carrier -> commission entries. Tenant lock serialises against
+        // actor demotion/deactivation (same lock in user administration); actor authority is
+        // revalidated from current DB roles inside this transaction before any money moves.
+        // Carrier lock then serialises allocations per carrier (different carriers never block);
+        // entry locks (deterministic order) meet rebalances at their entry locks — no cycle,
+        // because no path takes tenant/carrier locks after entry locks.
+        await db.LockTenantRowAsync(tenantId, ct);
+        await FinanceActorGuardCore.EnsureCurrentlyAuthorizedAsync(userDirectory, tenant, ct);
+        var carrier = await db.Carriers.FirstOrDefaultAsync(c => c.Id == carrierId, ct)
+            ?? throw new BusinessException("Carrier was not found.");
         await db.LockCarrierRowAsync(carrierId, ct);
         var cp = new CommissionPayment
         {
@@ -453,8 +457,10 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         if (string.IsNullOrWhiteSpace(reason)) throw new BusinessException("A reason is required to reverse an allocation.");
         using var tx = db.BeginTransaction();
         var peek = await db.CommissionPaymentAllocations.AsNoTracking()
-            .Where(a => a.Id == allocationId).Select(a => new { a.CommissionEntryId }).FirstOrDefaultAsync(ct)
+            .Where(a => a.Id == allocationId).Select(a => new { a.CommissionEntryId, a.TenantId }).FirstOrDefaultAsync(ct)
             ?? throw new BusinessException("Commission allocation was not found.");
+        await db.LockTenantRowAsync(peek.TenantId, ct);
+        await FinanceActorGuardCore.EnsureCurrentlyAuthorizedAsync(userDirectory, tenant, ct);
         await db.LockCommissionEntryRowAsync(peek.CommissionEntryId, ct);
         var allocation = await Guard.RequireFound(
             db.CommissionPaymentAllocations.FirstOrDefaultAsync(a => a.Id == allocationId, ct), "Commission allocation");
