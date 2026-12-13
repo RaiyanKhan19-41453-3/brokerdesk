@@ -150,7 +150,15 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(c => c.AssignedAgentUserId);
         });
         builder.Entity<InsuranceCarrier>(b => b.HasIndex(c => new { c.TenantId, c.Code }).IsUnique());
-        builder.Entity<InsuranceProduct>(b => b.HasIndex(p => new { p.TenantId, p.CarrierId, p.IsActive }));
+        builder.Entity<InsuranceCarrier>(b => b.HasIndex(c => new { c.Id, c.TenantId }).IsUnique());
+        builder.Entity<InsuranceProduct>(b =>
+        {
+            b.HasIndex(p => new { p.TenantId, p.CarrierId, p.IsActive });
+            // Tenant consistency enforced by the database: a product can only reference a carrier of the same tenant.
+            b.HasOne(p => p.Carrier).WithMany()
+                .HasForeignKey(p => new { p.CarrierId, p.TenantId })
+                .HasPrincipalKey(c => new { c.Id, c.TenantId });
+        });
         builder.Entity<Quotation>(b =>
         {
             b.HasIndex(q => new { q.TenantId, q.Number }).IsUnique();

@@ -488,7 +488,7 @@ public class PostgresHardeningTests : IDisposable
         {
             if (recognitionDone.IsSet) break;
             waiting = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName}")
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName} AND a.query LIKE '%FOR UPDATE%'")
                 .FirstAsync();
             if (waiting >= 1) break;
             await Task.Delay(50);
@@ -966,7 +966,7 @@ public class PostgresHardeningTests : IDisposable
         while (DateTime.UtcNow < deadline && !transitionDone.IsSet)
         {
             waiting = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName}")
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName} AND a.query LIKE '%FOR UPDATE%'")
                 .FirstAsync();
             if (waiting >= 1) break;
             await Task.Delay(50);
@@ -1027,7 +1027,7 @@ public class PostgresHardeningTests : IDisposable
         while (DateTime.UtcNow < deadline && !done.IsSet)
         {
             waiting = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName}")
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName} AND a.query LIKE '%FOR UPDATE%'")
                 .FirstAsync();
             if (waiting >= 1) break;
             await Task.Delay(50);
@@ -1122,5 +1122,83 @@ public class PostgresHardeningTests : IDisposable
         Assert.IsType<BusinessException>(error);
         var db = await AdminDbAsync();
         Assert.False(await db.Products.AnyAsync(p => p.Name == productName));
+    }
+
+    [Fact]
+    public async Task CatalogUpdateCarrier_DemotedWhileWaitingForTenantLock_RejectedUnchanged()
+    {
+        RequirePostgres();
+        var actorId = await CreateActorUserAsync("cat-race-upd@test.local", RoleNames.Agent);
+        var originalName = (await (await AdminDbAsync()).Carriers.AsNoTracking().FirstAsync(c => c.Id == Ids.CarrierAId)).Name;
+
+        var (ok, error) = await RunCatalogWhileTenantLockedAsync(actorId,
+            catalog => catalog.UpdateCarrierAsync(Ids.CarrierAId, new CarrierUpsert(
+                "Should Not Persist", "SHOULDNOT", null, null, null, null, CarrierStatus.Inactive, null, null)),
+            async _ =>
+            {
+                using var scope = Factory.Services.CreateScope();
+                var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var user = await users.FindByIdAsync(actorId.ToString());
+                await users.RemoveFromRoleAsync(user!, RoleNames.Agent);
+                await users.AddToRoleAsync(user!, RoleNames.Customer);
+            });
+        Assert.False(ok);
+        Assert.IsType<BusinessException>(error);
+        Assert.Contains("no longer authorized", error!.Message);
+        var db = await AdminDbAsync();
+        var carrier = await db.Carriers.AsNoTracking().FirstAsync(c => c.Id == Ids.CarrierAId);
+        Assert.Equal(originalName, carrier.Name);
+        Assert.Equal(0, await db.AuditLogs.CountAsync(a => a.Action == "Carrier.Update" && a.EntityId == Ids.CarrierAId.ToString()));
+    }
+
+    [Fact]
+    public async Task IssuanceUnrelatedUniqueViolation_PropagatesAndCreatesNothing()
+    {
+        RequirePostgres();
+        // Build an approved proposal through the service lifecycle.
+        var s0 = TenantScope();
+        var quotations = s0.Provider.GetRequiredService<QuotationService>();
+        var proposals = s0.Provider.GetRequiredService<ProposalPolicyService>();
+        var quotation = await quotations.CreateAsync(new QuotationCreate(
+            Ids.CustomerAId, Ids.ProductAId, BusinessLine.Motor, 1800000m, "BDT", "pg issuance failure setup", DateTime.UtcNow.AddDays(7), 14));
+        var option = await quotations.AddManualOptionAsync(quotation.Id, new OptionManualInput(
+            Ids.CarrierAId, "PG-ISSF-QUOTE", 10000m, 0m, 500m, 0m, 1000m, 1800000m, "cover", "excl", DateTime.UtcNow.AddDays(14)));
+        await quotations.MarkPresentedAsync(quotation.Id);
+        await quotations.AcceptAsync(quotation.Id, option.Id, "accepted");
+        var proposal = await proposals.CreateFromQuotationAsync(quotation.Id, "checklist");
+        await proposals.TransitionAsync(proposal.Id, ProposalStatus.Submitted, "PG-ISSF-PROP", "submitted");
+        await proposals.TransitionAsync(proposal.Id, ProposalStatus.Approved, "PG-ISSF-PROP", "carrier approved (pg test)");
+
+        // Reset the policy sequence so the next issuance collides on NUMBER (a different
+        // unique constraint than the expected (TenantId, ProposalId) race).
+        var first = await proposals.IssuePolicyAsync(proposal.Id, "PG-ISSF-POL-1", DateTime.UtcNow, 12);
+        var suffix = int.Parse(first.Number.Split('-').Last());
+        await using (var db = await AdminDbAsync())
+        {
+            var seq = await db.TenantSequences.FirstAsync(s => s.TenantId == Ids.TenantA && s.SequenceName == NumberService.Policy);
+            seq.NextValue = suffix - 1;
+            await db.SaveChangesAsync();
+        }
+
+        // Second proposal (same quotation flow) whose issuance will hit the number collision.
+        var quotation2 = await quotations.CreateAsync(new QuotationCreate(
+            Ids.CustomerAId, Ids.ProductAId, BusinessLine.Motor, 1800000m, "BDT", "pg issuance failure setup 2", DateTime.UtcNow.AddDays(7), 14));
+        var option2 = await quotations.AddManualOptionAsync(quotation2.Id, new OptionManualInput(
+            Ids.CarrierAId, "PG-ISSF-QUOTE-2", 10000m, 0m, 500m, 0m, 1000m, 1800000m, "cover", "excl", DateTime.UtcNow.AddDays(14)));
+        await quotations.MarkPresentedAsync(quotation2.Id);
+        await quotations.AcceptAsync(quotation2.Id, option2.Id, "accepted 2");
+        var proposal2 = await proposals.CreateFromQuotationAsync(quotation2.Id, "checklist");
+        await proposals.TransitionAsync(proposal2.Id, ProposalStatus.Submitted, "PG-ISSF-PROP-2", "submitted");
+        await proposals.TransitionAsync(proposal2.Id, ProposalStatus.Approved, "PG-ISSF-PROP-2", "carrier approved (pg test)");
+
+        var s2 = TenantScope();
+        var proposals2 = s2.Provider.GetRequiredService<ProposalPolicyService>();
+        await Assert.ThrowsAsync<DbUpdateException>(() =>
+            proposals2.IssuePolicyAsync(proposal2.Id, "PG-ISSF-POL-2", DateTime.UtcNow, 12));
+
+        var verifyDb = await AdminDbAsync();
+        Assert.Equal(0, await verifyDb.Policies.CountAsync(p => p.ProposalId == proposal2.Id));
+        Assert.Equal(0, await verifyDb.AuditLogs.CountAsync(a => a.Action == "Policy.Issue" && a.EntityType == "Policy" && a.Description != null && a.Description.Contains(proposal2.Id.ToString())));
+        Assert.Equal(1, await verifyDb.Policies.CountAsync(p => p.ProposalId == proposal.Id));
     }
 }

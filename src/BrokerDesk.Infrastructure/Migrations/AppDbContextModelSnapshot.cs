@@ -701,6 +701,9 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("Id", "TenantId")
+                        .IsUnique();
+
                     b.HasIndex("TenantId", "Code")
                         .IsUnique();
 
@@ -776,7 +779,7 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("CarrierId");
+                    b.HasIndex("CarrierId", "TenantId");
 
                     b.HasIndex("TenantId", "CarrierId", "IsActive");
 
@@ -1854,7 +1857,8 @@ namespace BrokerDesk.Infrastructure.Migrations
                 {
                     b.HasOne("BrokerDesk.Domain.InsuranceCarrier", "Carrier")
                         .WithMany()
-                        .HasForeignKey("CarrierId")
+                        .HasForeignKey("CarrierId", "TenantId")
+                        .HasPrincipalKey("Id", "TenantId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 

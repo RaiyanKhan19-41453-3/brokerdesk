@@ -35,8 +35,8 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
         };
         db.Carriers.Add(carrier);
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Carrier.Create", nameof(InsuranceCarrier), carrier.Id.ToString(), carrier.Name, ct);
+        await tx.CommitAsync(ct);
         return carrier;
     }
 
@@ -52,8 +52,8 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
         carrier.Status = input.Status; carrier.SupportedBusinessLines = input.SupportedBusinessLines; carrier.Notes = input.Notes;
         carrier.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Carrier.Update", nameof(InsuranceCarrier), carrier.Id.ToString(), carrier.Name, ct);
+        await tx.CommitAsync(ct);
         return carrier;
     }
 
@@ -85,8 +85,8 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
         };
         db.Products.Add(product);
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Product.Create", nameof(InsuranceProduct), product.Id.ToString(), product.Name, ct);
+        await tx.CommitAsync(ct);
         return product;
     }
 
@@ -98,6 +98,7 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
         ValidateProduct(input);
         var product = await GetProductAsync(id, ct);
         await db.Entry(product).ReloadAsync(ct);
+        await GetCarrierAsync(input.CarrierId, ct); // tenant-scoped: foreign/missing carriers rejected before mutation
         product.CarrierId = input.CarrierId; product.Name = input.Name.Trim(); product.BusinessLine = input.BusinessLine;
         product.Description = input.Description; product.CoverageSummary = input.CoverageSummary; product.Exclusions = input.Exclusions;
         product.EligibilityNotes = input.EligibilityNotes; product.DefaultSumInsured = input.DefaultSumInsured;
@@ -106,8 +107,8 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
         product.PolicyFee = input.PolicyFee; product.DefaultCommissionPercent = input.DefaultCommissionPercent; product.IsActive = input.IsActive;
         product.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Product.Update", nameof(InsuranceProduct), product.Id.ToString(), product.Name, ct);
+        await tx.CommitAsync(ct);
         return product;
     }
 

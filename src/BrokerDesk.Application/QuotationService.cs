@@ -47,6 +47,8 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
         await EnsureStaffActorAsync(ct);
         var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == input.CustomerId, ct)
             ?? throw new BusinessException("Customer was not found.");
+        if (input.ProductId.HasValue)
+            await catalog.GetProductAsync(input.ProductId.Value, ct); // tenant-filtered: foreign/missing products rejected
         var tenantId = guard;
         var number = await numbers.NextAsync(NumberService.Quotation, "QT", () => numbers.MaxQuotationSuffixAsync(ct), ct);
         var quotation = new Quotation

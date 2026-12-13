@@ -1230,6 +1230,16 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.Contains("not found", crossEx.Message.ToLowerInvariant());
         await using var assertDb = await AdminDbAsync();
         Assert.False(await assertDb.Products.AnyAsync(p => p.Name == "Cross Product" || p.Name == "Foreign Product"));
+
+        // Update path: moving an own-tenant product to a foreign carrier is likewise rejected
+        // (tenant-filtered carrier lookup), leaving the product unchanged.
+        var originalCarrierId = carrier.Id;
+        var updateEx = await Assert.ThrowsAsync<BusinessException>(() => catalog.UpdateProductAsync(product.Id, new ProductUpsert(
+            foreignCarrierId, "Direct Product", BusinessLine.Motor, null, null, null, null,
+            1000000m, 100000m, 5000000m, 5000m, 10m, 1m, 250m, 15m, true)));
+        Assert.Contains("not found", updateEx.Message.ToLowerInvariant());
+        await using var assertDb2 = await AdminDbAsync();
+        Assert.Equal(originalCarrierId, (await assertDb2.Products.AsNoTracking().FirstAsync(p => p.Id == product.Id)).CarrierId);
     }
 
     [Fact]

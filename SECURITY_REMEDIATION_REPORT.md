@@ -413,6 +413,30 @@ Round 11/12 swallowed any `DbUpdateException` from issuance and returned any exi
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49126330906 on `c6f193d` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 24. Round-14 addendum — catalog lock ordering completed, issuance failure propagation proven, audit atomicity for catalog writes
+
+### 24.1 CatalogService ordering defect (the round-13 headline) — FIXED AND TESTED (PostgreSQL)
+Round 12's catalog patch inserted the transaction/tenant lock *after* the pre-existing guard line in `CreateCarrierAsync`, `UpdateCarrierAsync`, `CreateProductAsync`, and `UpdateProductAsync` (verified by inspection at round-14 start), leaving the demotion window the round was meant to close. All four now follow the established protocol exactly: begin transaction → tenant-row lock → actor revalidation from current DB state → reload target (updates) → validate → mutate → save → audit (inside the transaction, see §24.3) → commit. `CreateAgreementAsync` already had this ordering and is unchanged. Proven with held-tenant-lock PostgreSQL races for **all four methods**: the operation is proven blocked on the tenant lock (database-scoped `pg_locks` poll filtered to FOR UPDATE activity — the helper now proves the specific operation waits, not just any waiter), the actor is demoted/deactivated/locked via an independent committed DB operation, and on release the in-transaction revalidation rejects with the authorization `BusinessException`, leaving rows and audit unchanged (carrier create, carrier update, product create, product update).
+
+### 24.2 Product→carrier tenant consistency is now explicit in service + database — FIXED AND TESTED
+`UpdateProductAsync` previously assigned the client-supplied `CarrierId` without validating it (only the composite FK from round 13 caught it, as a raw persistence failure). It now validates the carrier through the tenant-filtered lookup before mutation (consistent with `CreateProductAsync`), and the composite FK `(CarrierId, TenantId) → Carriers(Id, TenantId)` remains the database backstop. `QuotationService.CreateAsync` likewise now validates a supplied `ProductId` through the tenant-filtered catalog lookup instead of storing an unchecked reference. Tests: cross-tenant carrier on product create *and* update rejected by the service with the product unchanged.
+
+### 24.3 Audit-after-commit gap closed for catalog writes — FIXED AND TESTED
+Catalog mutations audited by a separate `SaveChanges` *after* commit, so an audit failure could leave a committed mutation unaudited (and a crash in between loses the record silently). Restructured: audit records are written inside the business transaction (same context, before commit), making mutation+audit atomic — audit failure rolls the business change back instead of orphaning it. No deadlocks are introduced: the audit insert takes no additional locks beyond those already held, and ordering (tenant → entity) is unchanged. Other services retain the audit-after-commit pattern (documented remaining limitation in §22/§23; wholesale migration of every service was deliberately not undertaken in this focused round — the pattern is safe against inconsistency, only audit completeness under crash/failure in the milliseconds between commit and audit save is at risk there).
+
+### 24.4 Issuance unrelated-failure propagation proven end-to-end — FIXED AND TESTED (PostgreSQL)
+The round-13 classifier was unit-tested but its propagation path was not exercised end-to-end. New PostgreSQL test: after a first successful issuance, the policy sequence is reset so a second issuance collides on the `(TenantId, Number)` unique constraint — a *different* constraint than the expected race — and `IssuePolicyAsync` propagates the `DbUpdateException` untouched, creating no policy and no issuance audit for the second proposal. The expected-constraint path remains covered by the concurrent-issuance test (exactly one policy/history/audit, both callers receive the winner). No fault-injection seam was added to production code; the classifier seam stays the narrow internal helper.
+
+### Round-14 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 119 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 25) · E2E 5 ✅ — **143 unique tests**; PostgreSQL suites additionally re-run standalone (33 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
+- Fresh-DB migrations (suites) and existing-DB upgrades (dev stack restarts on historical data, incl. the composite-FK migration) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 14)
+Audit-after-commit pattern persists in non-catalog services (documented §24.3 — atomicity there awaits a separately scoped change); held-lock race proofs cover catalog + claims paths, other endpoints rely on the same structural protocol with stale-session evidence. No production-readiness/compliance claim.
+
 ### Remaining limitations (round 13)
 Catalog/demotion interleavings are proven with held tenant locks at the service layer; HTTP-level demotion racing (actor demoted between handler evaluation and controller action) remains covered by reload-after-lock in user administration and in-transaction revalidation for financial writes. No production-readiness/compliance claim.
 
