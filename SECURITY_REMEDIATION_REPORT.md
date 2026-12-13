@@ -374,7 +374,7 @@ Migration `ProposalPolicyUniqueness` adds tenant-scoped uniques on `Proposals.Qu
 ### Round-11 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 111 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 20) · E2E 5 ✅ — **135 unique tests**; PostgreSQL suites additionally repeated standalone (28 executions, not added to unique count); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49090642954 on `ca8cbeb` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 11)
 Authorization snapshots for read-only GETs remain request-scoped (handler cache); mid-request demotion interleavings for non-financial writes are closed by construction (tenant lock + reload) with deterministic held-lock proof for claims and sequential stale-session proofs elsewhere — a fully externally-forced interleaving for every endpoint would require instrumentation hooks (not added). No production-readiness/compliance claim.
