@@ -116,18 +116,31 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex, "IX_Policies_TenantId_ProposalId"))
         {
-            // Unique (TenantId, ProposalId) is the final safeguard: a concurrent issuance won.
-            // Roll back fully, then return the winner's policy (idempotent outcome, no audit dup).
+            // The expected uniqueness conflict only: a concurrent issuance won the
+            // (TenantId, ProposalId) race. Roll back fully, then return the winner ONLY after
+            // verifying it belongs to this tenant and proposal (and the same quotation).
+            // Every other database failure propagates untouched.
             await tx.DisposeAsync();
             db.DetachAll();
             var winner = await db.Policies.AsNoTracking().FirstOrDefaultAsync(p => p.ProposalId == proposalId, ct);
-            if (winner is not null) return winner;
+            if (winner is not null && winner.TenantId == tenantId && winner.QuotationId == proposal.QuotationId) return winner;
             throw;
         }
         await AuditWriter.WriteAsync(db, tenant, "Policy.Issue", nameof(Policy), policy.Id.ToString(), policy.Number, ct);
         return policy;
+    }
+
+
+    /// <summary>Provider-isolated unique-violation check (Npgsql PostgresException metadata read via reflection; no Npgsql reference in Application).</summary>
+    private static bool IsUniqueViolation(DbUpdateException ex, string constraintName)
+    {
+        var inner = ex.InnerException;
+        if (inner is null || inner.GetType().Name != "PostgresException") return false;
+        var sqlState = inner.GetType().GetProperty("SqlState")?.GetValue(inner) as string;
+        var actualConstraint = inner.GetType().GetProperty("ConstraintName")?.GetValue(inner) as string;
+        return sqlState == "23505" && actualConstraint == constraintName;
     }
 
     public async Task<List<Policy>> SearchPoliciesAsync(string? search, PolicyStatus? status, Guid? carrierId, Guid? agentId, CancellationToken ct = default)

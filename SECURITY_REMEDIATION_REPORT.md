@@ -376,6 +376,29 @@ Migration `ProposalPolicyUniqueness` adds tenant-scoped uniques on `Proposals.Qu
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49090642954 on `ca8cbeb` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 22. Round-12 addendum — tenant-lock-first authorization on remaining mutation services, narrowed issuance recovery, exact race outcomes
+
+### 22.1 Tenant-lock-first actor revalidation on quotation/customer/catalog mutations — FIXED AND TESTED
+Round 10 closed the check-to-commit window for money writes; round 11 covered claims/proposals/policies. Remaining mutation surfaces validated actors *before* any lock (or not at all in the service): `QuotationService.Create/AddCalculatedOption/AddManualOption/MarkPresented/Reject` (staff guard pre-transaction, no quotation lock), `CustomerService.Create/Update/AddNote/AddActivity`, and `CatalogService` carrier/product/agreement mutations. All now follow the single protocol: **begin transaction → lock tenant row → reload actor from DB (active, unlocked, tenant-owned or current PA, role intersection) → lock target row where one exists → reload target → validate → mutate → save → commit → audit**. `AcceptAsync` already had tenant+quotation locks and reload; it now also sits inside the same ordering. `ExpireOverdueAsync` is documented as a system sweep (no actor) and renewals' background scan likewise runs in system context, while HTTP-initiated scans revalidate staff under the tenant lock. Direct-service tests prove customer/inactive/locked/foreign-tenant actors are rejected by the services themselves with no mutations or audit records.
+
+### 22.2 Policy issuance conflict recovery narrowed to the expected constraint — FIXED AND TESTED
+Round 11's issuance catch accepted *any* `DbUpdateException` and returned whatever policy existed for the proposal. It now recovers only on the specific unique violation (`SqlState 23505` + constraint `IX_Policies_TenantId_ProposalId`, read via provider metadata without referencing Npgsql from the Application layer), verifies the winner belongs to the same tenant, proposal **and** quotation, and rethrows everything else untouched. Concurrent issuance still converges to exactly one policy/history/audit with both callers receiving it (proposal lock + existing-check primary path, unique index as final guard).
+
+### 22.3 Remaining masking patterns removed — FIXED AND TESTED (PostgreSQL)
+- `ConcurrentDoubleReversal`: loser outcome captured with type+message; asserted to be exactly the deterministic `BusinessException` ("already fully reversed") — a `DbUpdateConcurrencyException` now fails the test, since tenant+entry locks should serialise the pair.
+- `PartialReversalRacingRebalance_VoidConvergesExactlyOnce`: catch-and-retry removed; void must succeed in either serial order, manual reversal either succeeds or gets that same specific business rejection, exact totals (reversals Σ=15,000, net 0, earned 0, one premium reversal) asserted from fresh contexts before any repair (none exists in the test).
+- Audit of the remaining suites: the only broad catches left are typed outcome captures with assertions, the endorsement thread's error capture (asserted null), constraint-rejection layering (DB vs write-validation, both asserted to leave no row), and dispose-time cleanup.
+
+### 22.4 Round-12 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 112 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 20) · E2E 5 ✅ — **136 unique tests**; PostgreSQL suites additionally re-run standalone (28 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
+- Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified this round
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 12)
+Read-only and non-financial write authorization still relies on the request-scoped handler snapshot plus service guards where implemented (documented per-operation in §21/§22); mid-request demotion interleavings for those surfaces are proven by held-lock tests for claims and by stale-session HTTP tests elsewhere, not by forced interleaving at every endpoint. No exactly-once, production-readiness, or compliance claim.
+
 ### Remaining limitations (round 11)
 Authorization snapshots for read-only GETs remain request-scoped (handler cache); mid-request demotion interleavings for non-financial writes are closed by construction (tenant lock + reload) with deterministic held-lock proof for claims and sequential stale-session proofs elsewhere — a fully externally-forced interleaving for every endpoint would require instrumentation hooks (not added). No production-readiness/compliance claim.
 

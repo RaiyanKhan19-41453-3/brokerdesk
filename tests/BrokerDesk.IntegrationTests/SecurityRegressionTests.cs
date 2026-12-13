@@ -1,5 +1,6 @@
 using System.Net;
 using BrokerDesk.Application;
+using BrokerDesk.Web.Controllers;
 using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
 using Microsoft.AspNetCore.Identity;
@@ -1141,6 +1142,43 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
         await using var db = await AdminDbAsync();
         Assert.Equal(1, await db.Proposals.CountAsync(p => p.QuotationId == quotation.Id));
         Assert.Equal(0, await db.Policies.CountAsync(p => p.ProposalId == proposal.Id));
+    }
+
+    [Fact]
+    public async Task FinanceGuard_TenantOwnershipMatrix()
+    {
+        await using var db = await AdminDbAsync();
+        System.Security.Claims.ClaimsPrincipal Principal(Guid userId) =>
+            new(new System.Security.Claims.ClaimsIdentity(
+                new[] { new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, userId.ToString()) }, "test"));
+
+        // Valid finance user in the correct tenant.
+        Assert.True(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(_ids.FinanceAUserId), _ids.TenantA, default));
+        // Same actor against a foreign tenant context: rejected.
+        Assert.False(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(_ids.FinanceAUserId), _ids.TenantB, default));
+        // Finance user of tenant B against tenant A context: rejected.
+        Assert.False(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(_ids.FinanceBUserId), _ids.TenantA, default));
+        // Platform administrator exempt from tenant match (current DB role).
+        Assert.True(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(_ids.PlatformAdminUserId), _ids.TenantA, default));
+        // Unknown user id fails closed.
+        Assert.False(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(Guid.NewGuid()), _ids.TenantA, default));
+        // Demoted finance user (stale claim says FinanceOfficer, DB says Agent): rejected.
+        var demotedId = await CreateDbUserAsync("guard-demoted@test.local", RoleNames.FinanceOfficer, _ids.TenantA, null);
+        await SwapRoleWithoutStampBumpAsync(demotedId, RoleNames.FinanceOfficer, RoleNames.Agent);
+        Assert.False(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(demotedId), _ids.TenantA, default));
+        // Deactivated and locked finance users: rejected.
+        var inactiveId = await CreateDbUserAsync("guard-inactive@test.local", RoleNames.FinanceOfficer, _ids.TenantA, null);
+        var lockedId = await CreateDbUserAsync("guard-locked@test.local", RoleNames.FinanceOfficer, _ids.TenantA, null);
+        await using (var mutDb = await AdminDbAsync())
+        {
+            var inactive = await mutDb.Users.FirstAsync(u => u.Id == inactiveId);
+            inactive.IsActive = false;
+            var locked = await mutDb.Users.FirstAsync(u => u.Id == lockedId);
+            locked.LockoutEnd = DateTimeOffset.UtcNow.AddHours(1);
+            await mutDb.SaveChangesAsync();
+        }
+        Assert.False(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(inactiveId), _ids.TenantA, default));
+        Assert.False(await FinanceActorGuard.IsCurrentlyAuthorizedAsync(db, Principal(lockedId), _ids.TenantA, default));
     }
 
     [Fact]

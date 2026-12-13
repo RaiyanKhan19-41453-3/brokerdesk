@@ -37,10 +37,13 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
     public async Task<Customer> CreateAsync(CustomerUpsert input, CancellationToken ct = default)
     {
         Validate(input);
+        var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
         await EnsureStaffActorAsync(ct);
         var customer = new Customer
         {
-            TenantId = Guard.RequireTenant(tenant),
+            TenantId = tenantId,
             Type = input.Type, FirstName = input.FirstName.Trim(), LastName = input.LastName.Trim(),
             CompanyName = input.CompanyName, Email = input.Email.Trim().ToLower(),
             Phone = input.Phone, Mobile = input.Mobile, Address = input.Address, City = input.City,
@@ -50,6 +53,7 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
         db.Customers.Add(customer);
         db.CustomerActivities.Add(new CustomerActivity { TenantId = customer.TenantId, CustomerId = customer.Id, Type = "Created", Description = "Customer record created.", CreatedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Customer.Create", nameof(Customer), customer.Id.ToString(), customer.DisplayName, ct);
         return customer;
     }
@@ -57,8 +61,11 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
     public async Task<Customer> UpdateAsync(Guid id, CustomerUpsert input, CancellationToken ct = default)
     {
         Validate(input);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
         await EnsureStaffActorAsync(ct);
         var customer = await GetAsync(id, ct);
+        await db.Entry(customer).ReloadAsync(ct);
         customer.Type = input.Type; customer.FirstName = input.FirstName.Trim(); customer.LastName = input.LastName.Trim();
         customer.CompanyName = input.CompanyName; customer.Email = input.Email.Trim().ToLower();
         customer.Phone = input.Phone; customer.Mobile = input.Mobile; customer.Address = input.Address; customer.City = input.City;
@@ -67,6 +74,7 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
         customer.UpdatedAtUtc = DateTime.UtcNow;
         db.CustomerActivities.Add(new CustomerActivity { TenantId = customer.TenantId, CustomerId = customer.Id, Type = "Updated", Description = "Customer record updated.", CreatedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Customer.Update", nameof(Customer), customer.Id.ToString(), customer.DisplayName, ct);
         return customer;
     }
@@ -74,18 +82,27 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
     public async Task AddNoteAsync(Guid customerId, string body, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(body)) throw new BusinessException("Note text is required.");
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
         await EnsureStaffActorAsync(ct);
         var customer = await GetAsync(customerId, ct);
+        await db.Entry(customer).ReloadAsync(ct);
         db.CustomerNotes.Add(new CustomerNote { TenantId = customer.TenantId, CustomerId = customerId, AuthorUserId = tenant.UserId ?? Guid.Empty, Body = body.Trim() });
         db.CustomerActivities.Add(new CustomerActivity { TenantId = customer.TenantId, CustomerId = customerId, Type = "Note", Description = body.Trim(), CreatedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
     }
 
     public async Task AddActivityAsync(Guid customerId, string type, string description, CancellationToken ct = default)
     {
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
+        await EnsureStaffActorAsync(ct);
         var customer = await GetAsync(customerId, ct);
+        await db.Entry(customer).ReloadAsync(ct);
         db.CustomerActivities.Add(new CustomerActivity { TenantId = customer.TenantId, CustomerId = customerId, Type = type, Description = description, CreatedByUserId = tenant.UserId });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
     }
 
     public async Task<List<CustomerActivity>> GetActivitiesAsync(Guid customerId, CancellationToken ct = default)
