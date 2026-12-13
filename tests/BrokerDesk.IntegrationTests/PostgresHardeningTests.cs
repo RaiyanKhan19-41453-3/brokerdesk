@@ -996,23 +996,18 @@ public class PostgresHardeningTests : IDisposable
     }
 
     /// <summary>
-    /// Held-tenant-lock interleaving proof: the test transaction locks the tenant row; the catalog
-    /// operation (own scope/thread) must be observed waiting in PostgreSQL on a lock held by THAT
-    /// backend (pg_blocking_pids contains the holder pid) while executing the tenant FOR UPDATE
-    /// statement — not merely some unrelated ungranted lock in the database.
-    /// </summary>
-    /// <summary>
-    /// Held-tenant-lock interleaving with exact worker identification:
-    /// 1) the test transaction locks the tenant row (holder backend PID captured from its own connection);
-    /// 2) the catalog worker (own scope/thread) captures ITS backend PID from its actual DbContext connection
-    ///    before invoking the service;
-    /// 3) polling proves via PostgreSQL catalog views that THAT pid is blocked by the holder pid
-    ///    (pg_blocking_pids) on an ungranted lock against the Tenants relation while executing the
-    ///    tenant-lock statement — not merely that some waiter exists in the database;
-    /// 4) only then does the test mutate the actor's privilege state and release the lock.
-    /// Bounded polling (20s) with full diagnostics (pids, wait events, blocking pids, worker SQL) on timeout.
-    /// The worker thread is background and the holder transaction is disposed on any failure path,
-    /// so an assertion failure can never hang the test host.
+    /// Held-tenant-lock interleaving with exact worker identification. The holder transaction binds
+    /// the tenant row lock on its own connection (holderPid captured there). The worker thread opens
+    /// ITS scoped DbContext connection explicitly and holds it open, so EF Core must run the catalog
+    /// service transaction on that same physical connection; workerPid is captured from that held-open
+    /// connection (pg_backend_pid), never from a pooled connection that is returned and reselected.
+    /// Proof requires, for that exact workerPid: pg_stat_activity shows it executing the Tenants
+    /// FOR UPDATE statement, pg_blocking_pids(workerPid) contains holderPid, and pg_locks shows an
+    /// ungranted lock for workerPid (transactionid wait, or tuple lock on Tenants). Only then is the
+    /// actor mutated (whileBlocked) and the holder released. Bounded polling (20s) with diagnostics
+    /// on timeout. The worker is a background thread and the holder transaction is disposed on every
+    /// exit path, so a failed assertion releases the lock instead of hanging the test host; the
+    /// worker's explicitly opened connection is closed in its finally block.
     /// </summary>
     private async Task<(bool Completed, Exception? Error)> RunCatalogWhileTenantLockedAsync(
         Guid actorUserId, Func<CatalogService, Task> work, Func<CancellationToken, Task> whileBlocked)
@@ -1029,65 +1024,61 @@ public class PostgresHardeningTests : IDisposable
         Exception? error = null;
         var thread = new Thread(() =>
         {
+            AppDbContext? workerDb = null;
             try
             {
                 using var scope = Factory.Services.CreateScope();
                 var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
                 tenant.Set(Ids.TenantA, actorUserId, "pg-catalog-race");
-                // NOTE: no pid capture here — a pooled connection used for a standalone query can
-                // be returned and a different backend chosen for the service transaction. The
-                // waiter is instead identified below by the blocking-pids relation itself.
+                workerDb = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                // Pin the physical connection: an already-open connection is reused by EF Core for
+                // this scoped context (including its transaction) instead of being returned to the
+                // pool where the service transaction could silently select a different backend.
+                workerDb.Database.OpenConnectionAsync().GetAwaiter().GetResult();
+                workerPid = workerDb.Database.SqlQuery<int>(
+                    $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync().GetAwaiter().GetResult();
                 workerPidCaptured.Set();
                 var catalog = scope.ServiceProvider.GetRequiredService<CatalogService>();
                 work(catalog).GetAwaiter().GetResult();
             }
             catch (Exception ex) { error = ex; }
-            finally { workerPidCaptured.Set(); done.Set(); }
+            finally
+            {
+                try { workerDb?.Database.CloseConnectionAsync().GetAwaiter().GetResult(); }
+                catch { /* best-effort connection cleanup; scope disposal follows */ }
+                workerPidCaptured.Set();
+                done.Set();
+            }
         });
         thread.IsBackground = true;
         thread.Start();
-        Assert.True(workerPidCaptured.Wait(TimeSpan.FromSeconds(10)), "Catalog worker never captured its backend PID.");
+        Assert.True(workerPidCaptured.Wait(TimeSpan.FromSeconds(10)),
+            $"Catalog worker never pinned/captured its backend PID (error={error?.Message}).");
 
-        var assertDb = await AdminDbAsync();
-        var assertPid = await assertDb.Database.SqlQuery<int>(
-            $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
+        await using var assertDb = await AdminDbAsync();
         var deadline = DateTime.UtcNow.AddSeconds(20);
         var proven = 0;
         string? diagnostic = null;
-        int? waiterPid = null;
-        while (DateTime.UtcNow < deadline && !done.IsSet)
+        while (workerPid.HasValue && DateTime.UtcNow < deadline && !done.IsSet)
         {
-            // Identify the waiter as the session PostgreSQL itself reports as blocked BY the holder
-            // while executing the tenant-lock statement — pooled-connection pid switches make a
-            // pre-captured pid unreliable, so the relation is discovered, not assumed.
-            waiterPid = await assertDb.Database.SqlQuery<int>(
-                $"SELECT a.pid AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.pid <> {assertPid} AND pg_backend_pid() IS NOT NULL AND a.query LIKE '%FOR UPDATE%' AND {holderPid} = ANY(pg_blocking_pids(a.pid)) ORDER BY a.backend_start DESC LIMIT 1")
-                .FirstOrDefaultAsync();
-            if (waiterPid > 0)
-            {
-                // Corroborate: that exact session holds an ungranted lock on the Tenants relation.
-                // Tuple-lock waits carry the Tenants relation; transactionid waits (the common
-                // form when the holder tx is still in progress) legitimately have relation NULL.
-                proven = await assertDb.Database.SqlQuery<int>(
-                    $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks WHERE pid = {waiterPid} AND NOT granted AND (locktype = 'transactionid' OR relation = '\"Tenants\"'::regclass)")
-                    .FirstAsync();
-                if (proven >= 1) break;
-            }
+            proven = await assertDb.Database.SqlQuery<int>(
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid WHERE a.pid = {workerPid.Value} AND a.datname = {_databaseName} AND a.query LIKE '%\"Tenants\"%' AND a.query LIKE '%FOR UPDATE%' AND {holderPid} = ANY(pg_blocking_pids(a.pid)) AND NOT l.granted AND (l.locktype = 'transactionid' OR l.relation = '\"Tenants\"'::regclass)")
+                .FirstAsync();
+            if (proven >= 1) break;
             await Task.Delay(50);
         }
-        if (proven < 1)
+        if (proven < 1 && workerPid.HasValue)
         {
-            var rows = await assertDb.Database.SqlQuery<string>(
-                $"SELECT a.pid || '|' || COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || left(a.query, 100) AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> pg_backend_pid()")
-                .ToListAsync();
-            var blocking = waiterPid.HasValue && waiterPid.Value > 0
-                ? await assertDb.Database.SqlQuery<string>(
-                    $"SELECT pg_blocking_pids({waiterPid.Value})::text AS \"Value\"").FirstOrDefaultAsync()
-                : null;
-            diagnostic = $"holderPid={holderPid}, assertPid={assertPid}, waiterPid={waiterPid}, pg_blocking_pids(waiter)=[{blocking}], activity=[{string.Join(" ;; ", rows)}]";
+            var activity = await assertDb.Database.SqlQuery<string>(
+                $"SELECT COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || left(a.query, 100) AS \"Value\" FROM pg_stat_activity a WHERE a.pid = {workerPid.Value}")
+                .FirstOrDefaultAsync();
+            var blocking = await assertDb.Database.SqlQuery<string>(
+                $"SELECT pg_blocking_pids({workerPid.Value})::text AS \"Value\"")
+                .FirstOrDefaultAsync();
+            diagnostic = $"holderPid={holderPid}, workerPid={workerPid.Value}, workerActivity=[{activity}], pg_blocking_pids(worker)=[{blocking}]";
         }
         Assert.True(proven >= 1,
-            $"Catalog worker was not proven blocked by the holder's tenant lock (proven={proven}, done={done.IsSet}, error={error?.Message}, {diagnostic}).");
+            $"Exact catalog worker was not proven blocked by the holder's tenant lock (proven={proven}, workerPid={workerPid}, done={done.IsSet}, error={error?.Message}, {diagnostic}).");
 
         await whileBlocked(default);
         await holdTx.CommitAsync();
@@ -1263,14 +1254,51 @@ public class PostgresHardeningTests : IDisposable
         RequirePostgres();
         var db = await AdminDbAsync();
 
-        // Exactly one unique structure per composite key (the alternate-key constraint backing
-        // composite FKs) — the duplicate explicit IX_ uniques from round 6 are gone.
-        async Task<int> UniqueIndexCountAsync(string table) => await db.Database.SqlQuery<int>(
-            $"SELECT COUNT(*)::int AS \"Value\" FROM pg_indexes WHERE tablename = {table} AND indexdef LIKE '%UNIQUE%' AND indexdef LIKE '%(\"Id\", \"TenantId\")%'")
+        async Task<int> ConstraintCountAsync(string table, string def) => await db.Database.SqlQuery<int>(
+            $"SELECT COUNT(*)::int AS \"Value\" FROM pg_constraint c JOIN pg_class rel ON rel.oid = c.conrelid WHERE rel.relname = {table} AND pg_get_constraintdef(c.oid) = {def}")
             .FirstAsync();
-        Assert.Equal(1, await UniqueIndexCountAsync("Carriers"));
-        Assert.Equal(1, await UniqueIndexCountAsync("CommissionPayments"));
-        Assert.Equal(1, await UniqueIndexCountAsync("CommissionEntries"));
+
+        // Exact alternate-key constraints retained (they back the composite FK principal keys).
+        Assert.Equal(1, await ConstraintCountAsync("Carriers", "UNIQUE (\"Id\", \"TenantId\")"));
+        Assert.Equal(1, await ConstraintCountAsync("CommissionPayments", "UNIQUE (\"Id\", \"TenantId\")"));
+        Assert.Equal(1, await ConstraintCountAsync("CommissionEntries", "UNIQUE (\"Id\", \"TenantId\")"));
+        Assert.Equal(1, await ConstraintCountAsync("CommissionPaymentAllocations",
+            "UNIQUE (\"Id\", \"CommissionEntryId\", \"CommissionPaymentId\", \"TenantId\")"));
+
+        // The four redundant explicit unique indexes are absent (exact names; allocations truncated at 63 bytes).
+        var redundant = await db.Database.SqlQuery<int>(
+            $"SELECT COUNT(*)::int AS \"Value\" FROM pg_indexes WHERE indexname IN ('IX_Carriers_Id_TenantId','IX_CommissionPayments_Id_TenantId','IX_CommissionEntries_Id_TenantId') OR indexname LIKE 'IX_CommissionPaymentAllocations_Id%' AND indexdef LIKE '%UNIQUE%'")
+            .FirstAsync();
+        Assert.Equal(0, redundant);
+
+        // Composite foreign keys still defined exactly as required.
+        Assert.Equal(1, await ConstraintCountAsync("Products",
+            "FOREIGN KEY (\"CarrierId\", \"TenantId\") REFERENCES \"Carriers\"(\"Id\", \"TenantId\") ON DELETE RESTRICT"));
+        Assert.Equal(1, await ConstraintCountAsync("CommissionPaymentAllocations",
+            "FOREIGN KEY (\"CommissionEntryId\", \"TenantId\") REFERENCES \"CommissionEntries\"(\"Id\", \"TenantId\") ON DELETE RESTRICT"));
+        Assert.Equal(1, await ConstraintCountAsync("CommissionPaymentAllocations",
+            "FOREIGN KEY (\"CommissionPaymentId\", \"TenantId\") REFERENCES \"CommissionPayments\"(\"Id\", \"TenantId\") ON DELETE RESTRICT"));
+        Assert.Equal(1, await ConstraintCountAsync("CommissionAllocationReversals",
+            "FOREIGN KEY (\"AllocationId\", \"CommissionEntryId\", \"CommissionPaymentId\", \"TenantId\") REFERENCES \"CommissionPaymentAllocations\"(\"Id\", \"CommissionEntryId\", \"CommissionPaymentId\", \"TenantId\") ON DELETE RESTRICT"));
+
+        // Reversal-by-payment index added in round 15/16 is present.
+        Assert.Equal(1, await db.Database.SqlQuery<int>(
+            $"SELECT COUNT(*)::int AS \"Value\" FROM pg_indexes WHERE tablename = 'CommissionAllocationReversals' AND indexdef LIKE '%(\"CommissionPaymentId\")%'")
+            .FirstAsync());
+
+        // Positive-amount check constraints present on all four money tables.
+        foreach (var (table, name) in new[]
+        {
+            ("Payments", "CK_Payments_Amount_Positive"),
+            ("CommissionPayments", "CK_CommissionPayments_Amount_Positive"),
+            ("CommissionPaymentAllocations", "CK_Allocations_Amount_Positive"),
+            ("CommissionAllocationReversals", "CK_Reversals_Amount_Positive")
+        })
+        {
+            Assert.Equal(1, await db.Database.SqlQuery<int>(
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_constraint c JOIN pg_class rel ON rel.oid = c.conrelid WHERE rel.relname = {table} AND c.conname = {name} AND c.contype = 'c'")
+                .FirstAsync());
+        }
 
         // Composite FK tenant consistency at the database level: a product referencing another
         // tenant's carrier is rejected by PostgreSQL itself, bypassing service validation.
@@ -1283,7 +1311,7 @@ public class PostgresHardeningTests : IDisposable
         });
         await Assert.ThrowsAsync<DbUpdateException>(() => badScope.Db.SaveChangesAsync());
 
-        // Positive-amount check constraints.
+        // Positive-amount check constraints enforced at the database level.
         var negScope = TenantScope();
         negScope.Db.Payments.Add(new Payment
         {
@@ -1298,5 +1326,44 @@ public class PostgresHardeningTests : IDisposable
             TenantId = Ids.TenantA, CarrierId = Ids.CarrierAId, Amount = -1m, CurrencyCode = "BDT"
         });
         await Assert.ThrowsAsync<DbUpdateException>(() => negScope2.Db.SaveChangesAsync());
+
+        // Allocation composite FKs: a valid same-tenant allocation persists (positive control),
+        // while a raw cross-tenant tuple (TenantB allocation over TenantA entry/payment) and a
+        // negative allocation are rejected by PostgreSQL itself (raw SQL bypasses EF validation).
+        var probeEntry = new CommissionEntry
+        {
+            TenantId = Ids.TenantA, CarrierId = Ids.CarrierAId, Amount = 100m, RatePercent = 15m,
+            CurrencyCode = "BDT", Status = CommissionStatus.Pending,
+            IdempotencyKey = "schema-probe-" + Guid.NewGuid().ToString("N")
+        };
+        var probePayment = new CommissionPayment
+        {
+            TenantId = Ids.TenantA, CarrierId = Ids.CarrierAId, Amount = 1000m, CurrencyCode = "BDT"
+        };
+        db.CommissionEntries.Add(probeEntry);
+        db.CommissionPayments.Add(probePayment);
+        await db.SaveChangesAsync();
+        var probeAllocation = new CommissionPaymentAllocation
+        {
+            TenantId = Ids.TenantA, CommissionEntryId = probeEntry.Id, CommissionPaymentId = probePayment.Id,
+            Amount = 100m, CurrencyCode = "BDT"
+        };
+        db.CommissionPaymentAllocations.Add(probeAllocation);
+        await db.SaveChangesAsync();
+        Assert.True(await db.CommissionPaymentAllocations.AsNoTracking().AnyAsync(a => a.Id == probeAllocation.Id));
+
+        var fkError = await Assert.ThrowsAsync<PostgresException>(async () =>
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT INTO \"CommissionPaymentAllocations\" (\"Id\", \"TenantId\", \"CommissionEntryId\", \"CommissionPaymentId\", \"Amount\", \"CurrencyCode\", \"CreatedAtUtc\") VALUES ({Guid.NewGuid()}, {Ids.TenantB}, {probeEntry.Id}, {probePayment.Id}, {10m}, {"BDT"}, {DateTime.UtcNow})"));
+        Assert.Equal("23503", fkError.SqlState); // foreign_key_violation: composite FK rejects the cross-tenant tuple
+        var ckError = await Assert.ThrowsAsync<PostgresException>(async () =>
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT INTO \"CommissionPaymentAllocations\" (\"Id\", \"TenantId\", \"CommissionEntryId\", \"CommissionPaymentId\", \"Amount\", \"CurrencyCode\", \"CreatedAtUtc\") VALUES ({Guid.NewGuid()}, {Ids.TenantA}, {probeEntry.Id}, {probePayment.Id}, {-1m}, {"BDT"}, {DateTime.UtcNow})"));
+        Assert.Equal("23514", ckError.SqlState); // check_violation: positive-amount constraint
+
+        db.CommissionPaymentAllocations.Remove(probeAllocation);
+        db.CommissionEntries.Remove(probeEntry);
+        db.CommissionPayments.Remove(probePayment);
+        await db.SaveChangesAsync();
     }
 }
