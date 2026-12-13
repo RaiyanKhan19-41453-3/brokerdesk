@@ -432,7 +432,7 @@ The round-13 classifier was unit-tested but its propagation path was not exercis
 ### Round-14 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 119 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 25) · E2E 5 ✅ — **143 unique tests**; PostgreSQL suites additionally re-run standalone (33 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrades (dev stack restarts on historical data, incl. the composite-FK migration) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49129193127 on `ebd3ba6` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 14)
 Audit-after-commit pattern persists in non-catalog services (documented §24.3 — atomicity there awaits a separately scoped change); held-lock race proofs cover catalog + claims paths, other endpoints rely on the same structural protocol with stale-session evidence. No production-readiness/compliance claim.
