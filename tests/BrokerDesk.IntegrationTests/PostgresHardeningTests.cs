@@ -995,14 +995,20 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(0, await db.AuditLogs.CountAsync(a => a.Action == "Claim.Transition" && a.EntityId == Ids.ClaimAId.ToString()));
     }
 
+    /// <summary>
+    /// Held-tenant-lock interleaving proof: the test transaction locks the tenant row; the catalog
+    /// operation (own scope/thread) must be observed waiting in PostgreSQL on a lock held by THAT
+    /// backend (pg_blocking_pids contains the holder pid) while executing the tenant FOR UPDATE
+    /// statement — not merely some unrelated ungranted lock in the database.
+    /// </summary>
     private async Task<(bool Completed, Exception? Error)> RunCatalogWhileTenantLockedAsync(
         Guid actorUserId, Func<CatalogService, Task> work, Func<CancellationToken, Task> whileBlocked)
     {
-        // Held tenant lock in a test transaction; the catalog operation (own scope/thread) must
-        // block on it, proving it participates in tenant-lock-first ordering.
         var holdScope = TenantScope();
         await using var holdTx = holdScope.Db.BeginTransaction();
         await holdScope.Db.LockTenantRowAsync(Ids.TenantA);
+        var holderPid = await holdScope.Db.Database.SqlQuery<int>(
+            $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
 
         using var done = new ManualResetEventSlim(false);
         Exception? error = null;
@@ -1019,20 +1025,30 @@ public class PostgresHardeningTests : IDisposable
             catch (Exception ex) { error = ex; }
             finally { done.Set(); }
         });
+        thread.IsBackground = true;
         thread.Start();
 
         var assertDb = await AdminDbAsync();
         var deadline = DateTime.UtcNow.AddSeconds(20);
-        var waiting = 0;
+        var proven = 0;
+        var diagnostic = string.Empty;
         while (DateTime.UtcNow < deadline && !done.IsSet)
         {
-            waiting = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName} AND a.query LIKE '%FOR UPDATE%'")
+            proven = await assertDb.Database.SqlQuery<int>(
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.query LIKE '%\"Tenants\"%' AND a.query LIKE '%FOR UPDATE%' AND {holderPid} = ANY(pg_blocking_pids(a.pid))")
                 .FirstAsync();
-            if (waiting >= 1) break;
+            if (proven >= 1) break;
             await Task.Delay(50);
         }
-        Assert.True(waiting >= 1, $"Catalog operation did not block on the held tenant lock (waiting={waiting}, done={done.IsSet}, error={error?.Message}).");
+        if (proven < 1)
+        {
+            var rows = await assertDb.Database.SqlQuery<string>(
+                $"SELECT a.pid || '|' || COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || left(a.query, 80) AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> pg_backend_pid()")
+                .ToListAsync();
+            diagnostic = $"holderPid={holderPid}, activity=[{string.Join(" ;; ", rows)}]";
+        }
+        Assert.True(proven >= 1,
+            $"Catalog operation was not proven blocked on the held tenant lock (proven={proven}, done={done.IsSet}, error={error?.Message}, {diagnostic}).");
 
         await whileBlocked(default);
         await holdTx.CommitAsync();
@@ -1200,5 +1216,48 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(0, await verifyDb.Policies.CountAsync(p => p.ProposalId == proposal2.Id));
         Assert.Equal(0, await verifyDb.AuditLogs.CountAsync(a => a.Action == "Policy.Issue" && a.EntityType == "Policy" && a.Description != null && a.Description.Contains(proposal2.Id.ToString())));
         Assert.Equal(1, await verifyDb.Policies.CountAsync(p => p.ProposalId == proposal.Id));
+    }
+
+    [Fact]
+    public async Task SchemaIntegrity_NoDuplicateUniquesAndConstraintsEnforced()
+    {
+        RequirePostgres();
+        var db = await AdminDbAsync();
+
+        // Exactly one unique structure per composite key (the alternate-key constraint backing
+        // composite FKs) — the duplicate explicit IX_ uniques from round 6 are gone.
+        async Task<int> UniqueIndexCountAsync(string table) => await db.Database.SqlQuery<int>(
+            $"SELECT COUNT(*)::int AS \"Value\" FROM pg_indexes WHERE tablename = {table} AND indexdef LIKE '%UNIQUE%' AND indexdef LIKE '%(\"Id\", \"TenantId\")%'")
+            .FirstAsync();
+        Assert.Equal(1, await UniqueIndexCountAsync("Carriers"));
+        Assert.Equal(1, await UniqueIndexCountAsync("CommissionPayments"));
+        Assert.Equal(1, await UniqueIndexCountAsync("CommissionEntries"));
+
+        // Composite FK tenant consistency at the database level: a product referencing another
+        // tenant's carrier is rejected by PostgreSQL itself, bypassing service validation.
+        var foreignCarrierId = (await db.Carriers.AsNoTracking().FirstAsync(c => c.TenantId == Ids.TenantB)).Id;
+        var badScope = TenantScope();
+        badScope.Db.Products.Add(new InsuranceProduct
+        {
+            TenantId = Ids.TenantA, CarrierId = foreignCarrierId, Name = "FK Probe", BusinessLine = BusinessLine.Motor,
+            DefaultSumInsured = 1000m, BasePremiumFlat = 100m, RatePerThousandOfSumInsured = 1m
+        });
+        await Assert.ThrowsAsync<DbUpdateException>(() => badScope.Db.SaveChangesAsync());
+
+        // Positive-amount check constraints.
+        var negScope = TenantScope();
+        negScope.Db.Payments.Add(new Payment
+        {
+            TenantId = Ids.TenantA, ReceiptNumber = "RC-NEG-PROBE", CustomerId = Ids.CustomerAId,
+            Amount = -5m, CurrencyCode = "BDT", Method = PaymentMethod.Cash, Status = PaymentStatus.Recorded
+        });
+        await Assert.ThrowsAsync<DbUpdateException>(() => negScope.Db.SaveChangesAsync());
+
+        var negScope2 = TenantScope();
+        negScope2.Db.CommissionPayments.Add(new CommissionPayment
+        {
+            TenantId = Ids.TenantA, CarrierId = Ids.CarrierAId, Amount = -1m, CurrencyCode = "BDT"
+        });
+        await Assert.ThrowsAsync<DbUpdateException>(() => negScope2.Db.SaveChangesAsync());
     }
 }

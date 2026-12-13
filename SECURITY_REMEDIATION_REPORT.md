@@ -434,6 +434,27 @@ The round-13 classifier was unit-tested but its propagation path was not exercis
 - Fresh-DB migrations (suites) and existing-DB upgrades (dev stack restarts on historical data, incl. the composite-FK migration) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49129193127 on `ebd3ba6` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 25. Round-15 addendum — proven lock-wait synchronization and duplicate-index removal
+
+### 25.1 Lock-wait helper now proves the specific blocking relationship — FIXED AND TESTED (PostgreSQL)
+`RunCatalogWhileTenantLockedAsync` previously counted *any* ungranted lock in the database with `FOR UPDATE` activity — an unrelated waiter could satisfy it. It now captures the **holder transaction's backend PID** (from its own connection), identifies the operation's backend by its tenant-lock statement, and requires `holderPid = ANY(pg_blocking_pids(waiterPid))` — i.e. PostgreSQL itself reports the held test transaction as blocking the catalog operation. Polling is bounded (20s) with a diagnostic snapshot (`pg_stat_activity` rows) on timeout, the worker thread is now background (a failed assertion cannot hang the test host), and lock release is guaranteed by transaction disposal. All four catalog held-lock tests (carrier create demotion, carrier update demotion, product create lockout, product update deactivation) pass under the stricter helper, with organizations' no-mutation/no-audit assertions unchanged. The older endorsement/demotion polls in other tests use the same activity-join pattern minus the blocking-pids proof (documented there); the catalog helper is the reference implementation.
+
+### 25.2 Duplicate unique indexes removed — FIXED AND TESTED (schema-verified)
+Live schema inspection (`pg_indexes`) proved the suspicion: on `Carriers`, `CommissionPayments`, `CommissionEntries`, and `CommissionPaymentAllocations` there were **two** unique structures over identical columns — the alternate-key constraint created for the composite-FK principal key (`AK_…`) and my explicit `HasIndex(…).IsUnique()` from round 6 (`IX_…`). Dropping either breaks nothing *provided the AK remains* (it is the FK principal). Migration `DeduplicateUniqueIndexesAndAmountChecks` drops exactly the four redundant `IX_` uniques, keeps every AK/PK/business-unique, adds the missing `CommissionAllocationReversals.CommissionPaymentId` index (serves per-payment net-allocation queries), and adds positive-amount check constraints (`Payments.Amount > 0`, `CommissionPayments.Amount > 0`; allocations/reversals already had them). Verified: applied cleanly to the existing development database with history (post-migration `pg_indexes` shows exactly one unique structure per composite key), fresh databases via the suites, and PostgreSQL rejects cross-tenant product→carrier inserts and negative payment amounts at the database level (new schema-integrity test). Indexes deliberately retained: composite FK indexes (leftmost-prefix coverage for single-column FK lookups is provided by them, which is why the round-7 single-column removals were safe), `Reversals.CommissionEntryId` (no composite covers it as leading column), and all query indexes.
+
+### 25.3 Schema audit notes (no further changes justified)
+Decimal precision remains money `18,2` / rates `9,4` (round 3); FK indexes exist on all relationship columns except where a composite index's leftmost prefix covers them (verified against `pg_indexes`); check constraints now cover the monetary amount columns where negativity is never legitimate (ledger entries intentionally allow signed reversals). No other duplicates or missing FK indexes were found in the audited tables.
+
+### Round-15 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**; PostgreSQL suites additionally re-run standalone (34 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
+- Fresh-DB migrations (suites) and existing-DB upgrade with allocation/reversal history (dev stack restart; index list inspected in `pg_indexes`) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 15)
+Lock-wait proof is exact for the catalog helper; the endorsement/demotion polls in older tests use the activity-join form without `pg_blocking_pids` (documented, lower risk because their holders are also test transactions on the same database). No production-readiness/compliance claim.
+
 ### Remaining limitations (round 14)
 Audit-after-commit pattern persists in non-catalog services (documented §24.3 — atomicity there awaits a separately scoped change); held-lock race proofs cover catalog + claims paths, other endpoints rely on the same structural protocol with stale-session evidence. No production-readiness/compliance claim.
 

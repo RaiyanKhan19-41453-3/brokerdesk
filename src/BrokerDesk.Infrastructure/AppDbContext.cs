@@ -150,7 +150,6 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(c => c.AssignedAgentUserId);
         });
         builder.Entity<InsuranceCarrier>(b => b.HasIndex(c => new { c.TenantId, c.Code }).IsUnique());
-        builder.Entity<InsuranceCarrier>(b => b.HasIndex(c => new { c.Id, c.TenantId }).IsUnique());
         builder.Entity<InsuranceProduct>(b =>
         {
             b.HasIndex(p => new { p.TenantId, p.CarrierId, p.IsActive });
@@ -192,6 +191,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         });
         builder.Entity<Payment>(b =>
         {
+            b.ToTable(t => t.HasCheckConstraint("CK_Payments_Amount_Positive", "\"Amount\" > 0"));
             b.HasIndex(p => new { p.TenantId, p.ReceiptNumber }).IsUnique();
             b.HasIndex(p => new { p.TenantId, p.IdempotencyKey }).IsUnique();
             if (IsPostgreSql) b.Property<uint>("xmin").IsRowVersion(); // PostgreSQL system column; SQLite has none (locks/tx still apply in tests)
@@ -209,11 +209,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(c => new { c.TenantId, c.Status });
             b.HasMany(c => c.History).WithOne().HasForeignKey(h => h.ClaimId);
         });
-        builder.Entity<CommissionPayment>(b => b.HasIndex(p => new { p.Id, p.TenantId }).IsUnique());
-        builder.Entity<CommissionEntry>(b => b.HasIndex(c => new { c.Id, c.TenantId }).IsUnique());
+        builder.Entity<CommissionPayment>(b => b.ToTable(t => t.HasCheckConstraint("CK_CommissionPayments_Amount_Positive", "\"Amount\" > 0")));
         builder.Entity<CommissionPaymentAllocation>(b =>
         {
-            b.HasIndex(a => new { a.Id, a.CommissionEntryId, a.CommissionPaymentId, a.TenantId }).IsUnique();
             b.ToTable(t => t.HasCheckConstraint("CK_Allocations_Amount_Positive", "\"Amount\" > 0"));
             b.HasOne(a => a.CommissionPayment).WithMany(p => p.Allocations)
                 .HasForeignKey(a => new { a.CommissionPaymentId, a.TenantId })
@@ -226,6 +224,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         builder.Entity<CommissionAllocationReversal>(b =>
         {
             b.HasIndex(r => r.CommissionEntryId);
+            b.HasIndex(r => r.CommissionPaymentId);
             // The reversal's denormalised entry/payment/tenant identifiers must agree with the
             // referenced allocation — enforced by the database, not just application logic.
             b.ToTable(t => t.HasCheckConstraint("CK_Reversals_Amount_Positive", "\"Amount\" > 0"));

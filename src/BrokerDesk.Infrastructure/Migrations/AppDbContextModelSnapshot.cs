@@ -270,6 +270,8 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasIndex("CommissionEntryId");
 
+                    b.HasIndex("CommissionPaymentId");
+
                     b.HasIndex("AllocationId", "CommissionEntryId", "CommissionPaymentId", "TenantId");
 
                     b.ToTable("CommissionAllocationReversals", t =>
@@ -357,9 +359,6 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasIndex("ReversesEntryId");
 
-                    b.HasIndex("Id", "TenantId")
-                        .IsUnique();
-
                     b.HasIndex("TenantId", "Status", "CarrierId");
 
                     b.ToTable("CommissionEntries");
@@ -404,10 +403,10 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("Id", "TenantId")
-                        .IsUnique();
-
-                    b.ToTable("CommissionPayments");
+                    b.ToTable("CommissionPayments", t =>
+                        {
+                            t.HasCheckConstraint("CK_CommissionPayments_Amount_Positive", "\"Amount\" > 0");
+                        });
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.CommissionPaymentAllocation", b =>
@@ -452,9 +451,6 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.HasIndex("CommissionEntryId", "TenantId");
 
                     b.HasIndex("CommissionPaymentId", "TenantId");
-
-                    b.HasIndex("Id", "CommissionEntryId", "CommissionPaymentId", "TenantId")
-                        .IsUnique();
 
                     b.ToTable("CommissionPaymentAllocations", t =>
                         {
@@ -701,9 +697,6 @@ namespace BrokerDesk.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("Id", "TenantId")
-                        .IsUnique();
-
                     b.HasIndex("TenantId", "Code")
                         .IsUnique();
 
@@ -937,7 +930,10 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.HasIndex("TenantId", "ReceiptNumber")
                         .IsUnique();
 
-                    b.ToTable("Payments");
+                    b.ToTable("Payments", t =>
+                        {
+                            t.HasCheckConstraint("CK_Payments_Amount_Positive", "\"Amount\" > 0");
+                        });
                 });
 
             modelBuilder.Entity("BrokerDesk.Domain.Policy", b =>
