@@ -195,17 +195,14 @@ public class PostgresConcurrencyTests : IDisposable
         var policyA = await FreshPolicyAsync(100000m);
         var policyB = await FreshPolicyAsync(100000m);
         var policies = new[] { policyA, policyB };
+        // No exception tolerance: any failure here fails the test with its full stack.
         var outcomes = await RunConcurrent(2, async i =>
         {
             var s = TenantScope();
-            try
-            {
-                await s.Payments.RecordAsync(new PaymentRecordInput(
-                    policies[i].CustomerId, policies[i].Id, 60000m, "BDT", PaymentMethod.BankTransfer,
-                    $"PG-DIFF-{i}", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
-                return true;
-            }
-            catch { return false; }
+            await s.Payments.RecordAsync(new PaymentRecordInput(
+                policies[i].CustomerId, policies[i].Id, 60000m, "BDT", PaymentMethod.BankTransfer,
+                $"PG-DIFF-{i}", DateTime.UtcNow, null, Guid.NewGuid().ToString("N")));
+            return true;
         });
         Assert.All(outcomes, ok => Assert.True(ok));
     }

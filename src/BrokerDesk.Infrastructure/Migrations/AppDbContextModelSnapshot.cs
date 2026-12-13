@@ -1027,6 +1027,9 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.HasIndex("TenantId", "Number")
                         .IsUnique();
 
+                    b.HasIndex("TenantId", "ProposalId")
+                        .IsUnique();
+
                     b.HasIndex("TenantId", "Status", "EndDateUtc");
 
                     b.ToTable("Policies");
@@ -1227,6 +1230,9 @@ namespace BrokerDesk.Infrastructure.Migrations
                     b.HasIndex("CustomerId");
 
                     b.HasIndex("TenantId", "Number")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId", "QuotationId")
                         .IsUnique();
 
                     b.ToTable("Proposals");

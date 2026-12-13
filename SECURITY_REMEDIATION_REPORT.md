@@ -351,6 +351,34 @@ All eight policies now have HTTP coverage for valid, unauthorized, DB-demoted st
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data incl. allocation/reversal history) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49086525693 on `aafa71d` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 22. Round-11 addendum — authorization race closure on non-financial mutations & exact-outcome concurrency proofs
+
+### 22.1 Actor revalidation inside transactions for claims/proposals/policies/quotations/documents/renewals — FIXED AND TESTED
+Round 10 closed the check-to-commit window for financial writes; the same pattern now covers the remaining sensitive mutations. Every operation below begins (or joins) a transaction, takes the **tenant-row lock first**, reloads the acting user from current DB state (`EnsureActorInCurrentTenantAsync` / `EnsureActorWithRolesAsync`: active, unlocked, tenant-owned or current platform administrator), then locks the target row, reloads it, and only then validates and mutates:
+- `ClaimService.TransitionAsync` (tenant → claim; claims-role actor + assignee eligibility re-checked after reload) and `ReportAsync` (tenant lock; portal reporters must be the policy's customer actor, staff reporters need a claims role) — previously the transition guard ran after the claim lock only, and reporting had no transaction at all.
+- `ProposalPolicyService.CreateFromQuotationAsync` (tenant → quotation; accepted-only + status-machine checks on reloaded state; DB unique `(TenantId, QuotationId)` now backs single-proposal-per-quotation), `IssuePolicyAsync` (tenant → proposal; approval rechecked on reloaded proposal; concurrent duplicate issuance converges via proposal lock + unique `(TenantId, ProposalId)` with the loser returning the winner's policy and producing no duplicate history/audit), proposal/policy transitions and endorsements (tenant lock added ahead of existing row locks).
+- `QuotationService` accept (tenant → quotation; owning-customer or staff actor), create/options/present/reject (staff actor).
+- `CustomerService` create/update/notes and `CatalogService` carrier/product/agreement mutations (staff actor revalidation at the service boundary — controllers are no longer the only enforcement point).
+- `DocumentService.UploadAsync` (tenant lock + actor-tenant validation before entity checks; blob cleanup on metadata failure retained).
+- `RenewalService.UpdateStatusAsync` (tenant lock + staff guard) and `RunScanAsync` (tenant lock; actor guard when HTTP-initiated, system context for the background job — documented boundary).
+Direct-service tests prove unauthorized callers fail even with controller authorization bypassed: customer invoking claim transition, foreign-tenant finance actor recording a payment (no mutation), duplicate proposal creation, issuance without carrier approval. The demotion-vs-claim-transition race is proven on PostgreSQL with a held tenant lock: the transition blocks, the demotion commits, and on release the revalidation refuses — claim, history and audit all unchanged.
+
+### 22.2 Masking-test audit completed — FIXED AND TESTED (PostgreSQL)
+Remaining broad-catch patterns were removed: concurrent double reversal now asserts the deterministic loser outcome (`BusinessException` "already fully reversed"; a concurrency exception fails the test); manual-reversal-vs-void asserts the void always succeeds and the manual outcome is exactly success-or-that-specific-rejection, with exact persisted totals and **no post-race retry**; the different-policies test no longer swallows exceptions. Remaining catches in the suites are typed outcome captures with assertions, the endorsement-thread error capture (asserted null), and dispose-time best-effort cleanup. New: concurrent double-rebalance records the partial reversal exactly once (Σ=5,000, one reversal row).
+
+### 22.3 Uniqueness now database-enforced for lifecycle pivots — FIXED AND TESTED
+Migration `ProposalPolicyUniqueness` adds tenant-scoped uniques on `Proposals.QuotationId` and `Policies.ProposalId` (multiple NULLs remain legal on PostgreSQL/SQLite); application pre-checks remain as the friendly path, the indexes are the final guard proven by the concurrent-issuance test (exactly one policy, one Issued history, one audit record, both callers receive that policy).
+
+### Round-11 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 111 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 20) · E2E 5 ✅ — **135 unique tests**; PostgreSQL suites additionally repeated standalone (28 executions, not added to unique count); **0 warnings** verified from build output
+- Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 11)
+Authorization snapshots for read-only GETs remain request-scoped (handler cache); mid-request demotion interleavings for non-financial writes are closed by construction (tenant lock + reload) with deterministic held-lock proof for claims and sequential stale-session proofs elsewhere — a fully externally-forced interleaving for every endpoint would require instrumentation hooks (not added). No production-readiness/compliance claim.
+
 ### Remaining limitations (round 10)
 In-transaction authorization still has a theoretical commit-window for non-financial writes (user-admin reload-after-lock covers its own surface); recognition has no independent actor guard by design (§21.1 boundary). No production-readiness/compliance claim.
 

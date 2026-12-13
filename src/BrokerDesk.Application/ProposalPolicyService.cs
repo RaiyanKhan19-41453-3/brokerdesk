@@ -31,11 +31,15 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
 
     public async Task<Proposal> CreateFromQuotationAsync(Guid quotationId, string? checklist, CancellationToken ct = default)
     {
+        var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        await EnsureStaffActorAsync(ct);
+        await db.LockQuotationRowAsync(quotationId, ct);
         var quotation = await quotations.GetAsync(quotationId, ct);
         if (quotation.Status != QuotationStatus.Accepted || quotation.SelectedOptionId is null)
             throw new BusinessException("Only an accepted quotation with a selected offer can become a proposal.");
         var option = quotation.Options.First(o => o.Id == quotation.SelectedOptionId);
-        var tenantId = Guard.RequireTenant(tenant);
         var number = await numbers.NextAsync(NumberService.Proposal, "PR", () => numbers.MaxProposalSuffixAsync(ct), ct);
         var proposal = new Proposal
         {
@@ -50,6 +54,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         WorkflowRules.EnsureQuotationCanTransition(quotation.Status, QuotationStatus.Converted);
         quotation.Status = QuotationStatus.Converted;
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Proposal.Create", nameof(Proposal), proposal.Id.ToString(), proposal.Number, ct);
         return proposal;
     }
@@ -57,6 +62,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
     public async Task TransitionAsync(Guid id, ProposalStatus to, string? carrierReference, string? notes, CancellationToken ct = default)
     {
         using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
         await db.LockProposalRowAsync(id, ct);
         var proposal = await GetAsync(id, ct);
         await EnsureStaffActorAsync(ct);
@@ -76,17 +82,20 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
     /// <summary>Issue a policy only after the carrier has approved the proposal. A customer clicking "Accept" never issues cover.</summary>
     public async Task<Policy> IssuePolicyAsync(Guid proposalId, string carrierPolicyNumber, DateTime startDateUtc, int termMonths, CancellationToken ct = default)
     {
+        var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        await db.LockProposalRowAsync(proposalId, ct);
         var proposal = await GetAsync(proposalId, ct);
         await EnsureStaffActorAsync(ct);
         if (proposal.Status != ProposalStatus.Approved)
             throw new BusinessException("A policy can only be issued after the carrier approves the proposal.");
         if (string.IsNullOrWhiteSpace(carrierPolicyNumber)) throw new BusinessException("Carrier policy number is required.");
         var existing = await db.Policies.FirstOrDefaultAsync(p => p.ProposalId == proposalId, ct);
-        if (existing is not null) return existing;
+        if (existing is not null) return existing; // tx disposed without changes
 
         var quotation = await db.Quotations.Include(q => q.Options).FirstAsync(q => q.Id == proposal.QuotationId, ct);
         var option = quotation.Options.First(o => o.Id == proposal.QuotationOptionId);
-        var tenantId = Guard.RequireTenant(tenant);
         var number = await numbers.NextAsync(NumberService.Policy, "PO", () => numbers.MaxPolicySuffixAsync(ct), ct);
         var start = DateTime.SpecifyKind(startDateUtc, DateTimeKind.Utc);
         var end = start.AddMonths(Math.Max(1, termMonths));
@@ -102,7 +111,21 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
             History = new List<PolicyHistory> { new() { TenantId = tenantId, Action = "Issued", Description = $"Issued after carrier approval. Carrier policy no. {carrierPolicyNumber}", ChangedByUserId = tenant.UserId } }
         };
         db.Policies.Add(policy);
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            // Unique (TenantId, ProposalId) is the final safeguard: a concurrent issuance won.
+            // Roll back fully, then return the winner's policy (idempotent outcome, no audit dup).
+            await tx.DisposeAsync();
+            db.DetachAll();
+            var winner = await db.Policies.AsNoTracking().FirstOrDefaultAsync(p => p.ProposalId == proposalId, ct);
+            if (winner is not null) return winner;
+            throw;
+        }
         await AuditWriter.WriteAsync(db, tenant, "Policy.Issue", nameof(Policy), policy.Id.ToString(), policy.Number, ct);
         return policy;
     }
@@ -132,6 +155,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         MoneyRules.ValidateCurrency(currencyCode);
         MoneyRules.EnsureNotNegative(additionalPremium, "Additional premium");
         using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
         await db.LockPolicyRowAsync(policyId, ct);
         var policy = await GetPolicyAsync(policyId, ct);
         await EnsureStaffActorAsync(ct);
@@ -154,6 +178,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
     public async Task TransitionPolicyAsync(Guid policyId, PolicyStatus to, string? description, CancellationToken ct = default)
     {
         using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
         await db.LockPolicyRowAsync(policyId, ct);
         var policy = await GetPolicyAsync(policyId, ct);
         await EnsureStaffActorAsync(ct);

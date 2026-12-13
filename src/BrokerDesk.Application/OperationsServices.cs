@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Application;
 
-public sealed class RenewalService(IApplicationDbContext db, ITenantContext tenant, NotificationService notifications)
+public sealed class RenewalService(IApplicationDbContext db, ITenantContext tenant, NotificationService notifications, ITenantUserDirectory userDirectory)
 {
     /// <summary>
     /// Idempotent renewal scan for the current tenant (tenant context must be set by caller —
@@ -14,6 +14,13 @@ public sealed class RenewalService(IApplicationDbContext db, ITenantContext tena
     public async Task<int> RunScanAsync(CancellationToken ct = default)
     {
         var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        // HTTP-initiated scans revalidate the actor; the background job runs with no user
+        // identity (system context) and is guarded by its tenant-scoped execution instead.
+        if (tenant.UserId.HasValue)
+            await FinanceActorGuardCore.EnsureActorWithRolesAsync(userDirectory, tenant,
+                RoleNames.Staff.Append(RoleNames.PlatformAdministrator).ToArray(), ct);
         var tenantEntity = await db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tenantId, ct);
         var reminderDays = ParseReminderDays(tenantEntity?.RenewalReminderDays);
         var now = DateTime.UtcNow;
@@ -56,6 +63,7 @@ public sealed class RenewalService(IApplicationDbContext db, ITenantContext tena
             }
         }
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         return created;
     }
 
@@ -76,11 +84,16 @@ public sealed class RenewalService(IApplicationDbContext db, ITenantContext tena
 
     public async Task UpdateStatusAsync(Guid renewalId, RenewalStatus status, string? notes, CancellationToken ct = default)
     {
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
+        await FinanceActorGuardCore.EnsureActorWithRolesAsync(userDirectory, tenant,
+            RoleNames.Staff.Append(RoleNames.PlatformAdministrator).ToArray(), ct);
         var renewal = await Guard.RequireFound(db.PolicyRenewals.FirstOrDefaultAsync(r => r.Id == renewalId, ct), "Renewal");
         renewal.Status = status;
         if (!string.IsNullOrWhiteSpace(notes)) renewal.Notes = notes;
         renewal.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
     }
 }
 
@@ -110,19 +123,29 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
     {
         MoneyRules.ValidateCurrency(input.CurrencyCode);
         MoneyRules.ValidateAmount(input.EstimatedAmount, "Estimated amount");
+        var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        // Actor revalidated from current DB state inside the transaction (tenant lock held):
+        // portal reporters must be the policy's own customer; staff reporters need a claims role.
+        var reportingActor = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
         var policy = await db.Policies.FirstOrDefaultAsync(p => p.Id == input.PolicyId, ct)
             ?? throw new BusinessException("Policy was not found.");
-        if (reportedByCustomerId.HasValue && policy.CustomerId != reportedByCustomerId)
-            throw new BusinessException("You can only report a claim against your own policy.");
+        if (policy.TenantId != tenantId)
+            throw new BusinessException("Policy was not found.");
+        if (reportedByCustomerId.HasValue)
+        {
+            if (policy.CustomerId != reportedByCustomerId || reportingActor.CustomerId != reportedByCustomerId)
+                throw new BusinessException("You can only report a claim against your own policy.");
+        }
+        else if (!reportingActor.Roles.Intersect(new[] { RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.ClaimsOfficer, RoleNames.Agent }).Any())
+        {
+            throw new BusinessException("The acting user is no longer authorized to report claims.");
+        }
         if (policy.Status is PolicyStatus.Cancelled or PolicyStatus.Lapsed)
             throw new BusinessException("Claims cannot be reported against a cancelled or lapsed policy.");
-        // Actor must currently belong to this agency; portal reporters must be the policy's customer.
-        var reportingActor = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
-        if (reportedByCustomerId.HasValue && reportingActor.CustomerId != reportedByCustomerId)
-            throw new BusinessException("You can only report a claim against your own policy.");
         if (!string.Equals(policy.CurrencyCode, input.CurrencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
             throw new BusinessException("Claim currency must match the policy currency.");
-        var tenantId = Guard.RequireTenant(tenant);
         var number = await numbers.NextAsync(NumberService.Claim, "CL", () => numbers.MaxClaimSuffixAsync(ct), ct);
         var claim = new Claim
         {
@@ -134,6 +157,7 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
         };
         db.Claims.Add(claim);
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Claim.Report", nameof(Claim), claim.Id.ToString(), claim.Number, ct);
         return claim;
     }
@@ -142,6 +166,7 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
     public async Task TransitionAsync(Guid claimId, ClaimStatus to, string? insurerReference, decimal? approvedAmount, decimal? paidAmount, string? notes, Guid? assignOfficerId, CancellationToken ct = default)
     {
         using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
         await db.LockClaimRowAsync(claimId, ct);
         var claim = await GetAsync(claimId, ct);
         var actingClaims = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
@@ -314,7 +339,7 @@ public sealed class NotificationService(IApplicationDbContext db, IEmailSender e
         await db.Notifications.AsNoTracking().OrderByDescending(n => n.CreatedAtUtc).Take(take).ToListAsync(ct);
 }
 
-public sealed class DocumentService(IApplicationDbContext db, ITenantContext tenant, IDocumentStorage storage)
+public sealed class DocumentService(IApplicationDbContext db, ITenantContext tenant, IDocumentStorage storage, ITenantUserDirectory userDirectory)
 {
     private static readonly string[] AllowedExtensions = [".pdf", ".png", ".jpg", ".jpeg", ".txt", ".doc", ".docx"];
     public const long MaxBytes = 10 * 1024 * 1024;
@@ -330,6 +355,9 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
         var ext = Path.GetExtension(fileName).ToLowerInvariant();
         if (!AllowedExtensions.Contains(ext)) throw new BusinessException("File type is not allowed. Allowed: pdf, png, jpg, jpeg, txt, doc, docx.");
         var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
         await EnsureEntityAccessibleAsync(entityType, entityId, ct);
 
         // Bounded read: never materialise more than the limit from an untrusted stream.
@@ -376,6 +404,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
         {
             db.Documents.Add(doc);
             await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
         }
         catch
         {

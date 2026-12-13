@@ -9,8 +9,13 @@ public sealed record OptionCalculateInput(Guid CarrierId, Guid? ProductId, decim
 
 public sealed record OptionManualInput(Guid CarrierId, string? CarrierQuoteReference, decimal BasePremium, decimal AddOnPremium, decimal PolicyFee, decimal TaxRatePercent, decimal DeductibleAmount, decimal CoverageLimit, string? CoverageNotes, string? ExclusionsNotes, DateTime ValidUntilUtc);
 
-public sealed class QuotationService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog, NumberService numbers)
+public sealed class QuotationService(IApplicationDbContext db, ITenantContext tenant, CatalogService catalog, NumberService numbers, ITenantUserDirectory userDirectory)
 {
+
+    private async Task EnsureStaffActorAsync(CancellationToken ct) =>
+        await FinanceActorGuardCore.EnsureActorWithRolesAsync(userDirectory, tenant,
+            RoleNames.Staff.Append(RoleNames.PlatformAdministrator).ToArray(), ct);
+
     public async Task<List<Quotation>> SearchAsync(string? search, QuotationStatus? status, CancellationToken ct = default)
     {
         var q = db.Quotations.Include(x => x.Customer).Include(x => x.Product).AsQueryable();
@@ -37,6 +42,7 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
         MoneyRules.ValidateCurrency(input.CurrencyCode);
         if (input.SumInsured <= 0) throw new BusinessException("Sum insured must be greater than zero.");
         var guard = Guard.RequireTenant(tenant);
+        await EnsureStaffActorAsync(ct);
         var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == input.CustomerId, ct)
             ?? throw new BusinessException("Customer was not found.");
         var tenantId = guard;
@@ -60,6 +66,7 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
     /// <summary>Illustrative calculation from the configured product rating. The breakdown is stored and shown to the customer.</summary>
     public async Task<QuotationOption> AddCalculatedOptionAsync(Guid quotationId, OptionCalculateInput input, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         var quotation = await GetAsync(quotationId, ct);
         var productId = input.ProductId ?? quotation.ProductId;
         if (productId is null) throw new BusinessException("Select a product before calculating an illustrative premium.");
@@ -92,6 +99,7 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
     /// <summary>Record a manually received insurer quotation. Tax and total are recomputed transparently, never trusted from input.</summary>
     public async Task<QuotationOption> AddManualOptionAsync(Guid quotationId, OptionManualInput input, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         var quotation = await GetAsync(quotationId, ct);
         await catalog.GetCarrierAsync(input.CarrierId, ct);
         MoneyRules.EnsureNotNegative(input.BasePremium, "Base premium");
@@ -119,6 +127,7 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
 
     public async Task MarkPresentedAsync(Guid quotationId, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         var q = await GetAsync(quotationId, ct);
         if (!q.Options.Any()) throw new BusinessException("Add at least one carrier option before presenting the quotation.");
         WorkflowRules.EnsureQuotationCanTransition(q.Status, QuotationStatus.Presented);
@@ -128,7 +137,16 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
 
     public async Task AcceptAsync(Guid quotationId, Guid optionId, string? notes, CancellationToken ct = default)
     {
+        var tenantId = Guard.RequireTenant(tenant);
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
+        await db.LockQuotationRowAsync(quotationId, ct);
         var q = await GetAsync(quotationId, ct);
+        var actor = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
+        var isOwningCustomer = actor.CustomerId.HasValue && actor.CustomerId.Value == q.CustomerId;
+        var isStaff = actor.Roles.Intersect(RoleNames.Staff.Append(RoleNames.PlatformAdministrator)).Any();
+        if (!isOwningCustomer && !isStaff)
+            throw new BusinessException("Only the customer who owns this quotation or authorized staff can accept an offer.");
         var option = q.Options.FirstOrDefault(o => o.Id == optionId)
             ?? throw new BusinessException("The selected offer was not found on this quotation.");
         if (!WorkflowRules.CanCustomerAcceptQuotation(q, option, DateTime.UtcNow))
@@ -139,11 +157,13 @@ public sealed class QuotationService(IApplicationDbContext db, ITenantContext te
         WorkflowRules.EnsureQuotationCanTransition(q.Status, QuotationStatus.Accepted);
         q.Status = QuotationStatus.Accepted;
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         await AuditWriter.WriteAsync(db, tenant, "Quotation.Accept", nameof(Quotation), q.Id.ToString(), q.Number, ct);
     }
 
     public async Task RejectAsync(Guid quotationId, string? notes, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         var q = await GetAsync(quotationId, ct);
         WorkflowRules.EnsureQuotationCanTransition(q.Status, QuotationStatus.Rejected);
         q.Status = QuotationStatus.Rejected; q.CustomerDecisionNotes = notes;

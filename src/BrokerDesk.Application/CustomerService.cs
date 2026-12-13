@@ -9,8 +9,13 @@ public sealed record CustomerUpsert(
     string? Occupation, string? NationalId, CustomerStatus Status, string? Source,
     Guid? AssignedAgentUserId, string? Notes);
 
-public sealed class CustomerService(IApplicationDbContext db, ITenantContext tenant)
+public sealed class CustomerService(IApplicationDbContext db, ITenantContext tenant, ITenantUserDirectory userDirectory)
 {
+
+    private async Task EnsureStaffActorAsync(CancellationToken ct) =>
+        await FinanceActorGuardCore.EnsureActorWithRolesAsync(userDirectory, tenant,
+            RoleNames.Staff.Append(RoleNames.PlatformAdministrator).ToArray(), ct);
+
     public async Task<List<Customer>> SearchAsync(string? search, CustomerStatus? status, Guid? agentId, CancellationToken ct = default)
     {
         var q = db.Customers.AsQueryable();
@@ -32,6 +37,7 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
     public async Task<Customer> CreateAsync(CustomerUpsert input, CancellationToken ct = default)
     {
         Validate(input);
+        await EnsureStaffActorAsync(ct);
         var customer = new Customer
         {
             TenantId = Guard.RequireTenant(tenant),
@@ -51,6 +57,7 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
     public async Task<Customer> UpdateAsync(Guid id, CustomerUpsert input, CancellationToken ct = default)
     {
         Validate(input);
+        await EnsureStaffActorAsync(ct);
         var customer = await GetAsync(id, ct);
         customer.Type = input.Type; customer.FirstName = input.FirstName.Trim(); customer.LastName = input.LastName.Trim();
         customer.CompanyName = input.CompanyName; customer.Email = input.Email.Trim().ToLower();
@@ -67,6 +74,7 @@ public sealed class CustomerService(IApplicationDbContext db, ITenantContext ten
     public async Task AddNoteAsync(Guid customerId, string body, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(body)) throw new BusinessException("Note text is required.");
+        await EnsureStaffActorAsync(ct);
         var customer = await GetAsync(customerId, ct);
         db.CustomerNotes.Add(new CustomerNote { TenantId = customer.TenantId, CustomerId = customerId, AuthorUserId = tenant.UserId ?? Guid.Empty, Body = body.Trim() });
         db.CustomerActivities.Add(new CustomerActivity { TenantId = customer.TenantId, CustomerId = customerId, Type = "Note", Description = body.Trim(), CreatedByUserId = tenant.UserId });

@@ -1081,6 +1081,68 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.True(loc.Contains("/Account/Login") || loc.Contains("/Account/AccessDenied"), loc);
     }
 
+    private (IServiceProvider Provider, ITenantContext Tenant) ActorScope(Guid userId, bool isCustomer = false, Guid? customerId = null)
+    {
+        var scope = _factory.Services.CreateScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(_ids.TenantA, userId, "direct-service", isCustomer: isCustomer, customerId: customerId);
+        return (scope.ServiceProvider, tenant);
+    }
+
+    [Fact]
+    public async Task CustomerActor_CannotTransitionClaimDirectService()
+    {
+        var (provider, _) = ActorScope(_ids.CustomerAUserId, isCustomer: true, customerId: _ids.CustomerAId);
+        var claims = provider.GetRequiredService<ClaimService>();
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            claims.TransitionAsync(_ids.ClaimAId, ClaimStatus.SubmittedToInsurer, "DIRECT-1", null, null, "customer attempt", null));
+        Assert.Contains("no longer authorized", ex.Message);
+        await using var db = await AdminDbAsync();
+        Assert.Equal(ClaimStatus.Reported, (await db.Claims.AsNoTracking().FirstAsync(c => c.Id == _ids.ClaimAId)).Status);
+        Assert.Equal(0, await db.ClaimHistories.CountAsync(h => h.ClaimId == _ids.ClaimAId));
+    }
+
+    [Fact]
+    public async Task ForeignTenantFinanceActor_PaymentRejectedNoMutation()
+    {
+        var (provider, _) = ActorScope(_ids.FinanceBUserId);
+        var payments = provider.GetRequiredService<PaymentService>();
+        var before = 0;
+        await using (var db = await AdminDbAsync()) before = await db.Payments.CountAsync(p => p.TenantId == _ids.TenantA);
+        var ex = await Assert.ThrowsAsync<BusinessException>(() => payments.RecordAsync(new PaymentRecordInput(
+            _ids.CustomerAId, _ids.PolicyAId, 1000m, "BDT", PaymentMethod.BankTransfer, "FOREIGN-ACTOR-1", DateTime.UtcNow, null, Guid.NewGuid().ToString("N"))));
+        Assert.Contains("does not belong to the active agency", ex.Message);
+        await using var assertDb = await AdminDbAsync();
+        Assert.Equal(before, await assertDb.Payments.CountAsync(p => p.TenantId == _ids.TenantA));
+    }
+
+    [Fact]
+    public async Task ProposalLifecycle_DuplicateCreationAndUnapprovedIssuanceRejected()
+    {
+        var (provider, _) = ActorScope(_ids.AgentAUserId);
+        var quotations = provider.GetRequiredService<QuotationService>();
+        var proposals = provider.GetRequiredService<ProposalPolicyService>();
+
+        var quotation = await quotations.CreateAsync(new QuotationCreate(
+            _ids.CustomerAId, _ids.ProductAId, BusinessLine.Motor, 1800000m, "BDT", "direct service lifecycle", DateTime.UtcNow.AddDays(7), 14));
+        var option = await quotations.AddManualOptionAsync(quotation.Id, new OptionManualInput(
+            _ids.CarrierAId, "DIRECT-QUOTE-1", 10000m, 0m, 500m, 0m, 1000m, 1800000m, "cover", "excl", DateTime.UtcNow.AddDays(14)));
+        await quotations.MarkPresentedAsync(quotation.Id);
+        await quotations.AcceptAsync(quotation.Id, option.Id, "accepted");
+
+        var proposal = await proposals.CreateFromQuotationAsync(quotation.Id, "checklist");
+        // Second creation from the same quotation must fail (status Converted + DB unique index).
+        await Assert.ThrowsAsync<BusinessException>(() => proposals.CreateFromQuotationAsync(quotation.Id, "again"));
+
+        // Issuance without carrier approval must fail and create nothing.
+        await Assert.ThrowsAsync<BusinessException>(() =>
+            proposals.IssuePolicyAsync(proposal.Id, "DIRECT-POL-1", DateTime.UtcNow, 12));
+
+        await using var db = await AdminDbAsync();
+        Assert.Equal(1, await db.Proposals.CountAsync(p => p.QuotationId == quotation.Id));
+        Assert.Equal(0, await db.Policies.CountAsync(p => p.ProposalId == proposal.Id));
+    }
+
     [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {

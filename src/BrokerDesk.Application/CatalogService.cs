@@ -7,8 +7,13 @@ public sealed record CarrierUpsert(string Name, string Code, string? Email, stri
 
 public sealed record ProductUpsert(Guid CarrierId, string Name, BusinessLine BusinessLine, string? Description, string? CoverageSummary, string? Exclusions, string? EligibilityNotes, decimal DefaultSumInsured, decimal MinSumInsured, decimal MaxSumInsured, decimal BasePremiumFlat, decimal RatePerThousandOfSumInsured, decimal DeductiblePercent, decimal PolicyFee, decimal DefaultCommissionPercent, bool IsActive);
 
-public sealed class CatalogService(IApplicationDbContext db, ITenantContext tenant)
+public sealed class CatalogService(IApplicationDbContext db, ITenantContext tenant, ITenantUserDirectory userDirectory)
 {
+
+    private async Task EnsureStaffActorAsync(CancellationToken ct) =>
+        await FinanceActorGuardCore.EnsureActorWithRolesAsync(userDirectory, tenant,
+            RoleNames.Staff.Append(RoleNames.PlatformAdministrator).ToArray(), ct);
+
     public async Task<List<InsuranceCarrier>> ListCarriersAsync(CancellationToken ct = default) =>
         await db.Carriers.OrderBy(c => c.Name).ToListAsync(ct);
 
@@ -17,6 +22,7 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceCarrier> CreateCarrierAsync(CarrierUpsert input, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         if (string.IsNullOrWhiteSpace(input.Name)) throw new BusinessException("Carrier name is required.");
         if (string.IsNullOrWhiteSpace(input.Code)) throw new BusinessException("Carrier code is required.");
         var carrier = new InsuranceCarrier
@@ -33,6 +39,7 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceCarrier> UpdateCarrierAsync(Guid id, CarrierUpsert input, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         var carrier = await GetCarrierAsync(id, ct);
         carrier.Name = input.Name.Trim(); carrier.Code = input.Code.Trim().ToUpperInvariant();
         carrier.Email = input.Email; carrier.Phone = input.Phone; carrier.Website = input.Website; carrier.Address = input.Address;
@@ -55,6 +62,7 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceProduct> CreateProductAsync(ProductUpsert input, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         ValidateProduct(input);
         await GetCarrierAsync(input.CarrierId, ct);
         var product = new InsuranceProduct
@@ -74,6 +82,7 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceProduct> UpdateProductAsync(Guid id, ProductUpsert input, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         ValidateProduct(input);
         var product = await GetProductAsync(id, ct);
         product.CarrierId = input.CarrierId; product.Name = input.Name.Trim(); product.BusinessLine = input.BusinessLine;
@@ -108,6 +117,7 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<CommissionAgreement> CreateAgreementAsync(CommissionAgreement agreement, CancellationToken ct = default)
     {
+        await EnsureStaffActorAsync(ct);
         agreement.TenantId = Guard.RequireTenant(tenant);
         if (agreement.Type == CommissionType.Percentage && (agreement.Percent < 0 || agreement.Percent > 100))
             throw new BusinessException("Commission percent must be between 0 and 100.");

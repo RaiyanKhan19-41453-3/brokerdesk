@@ -86,6 +86,7 @@ public interface IApplicationDbContext
     Task LockPaymentRowAsync(Guid paymentId, CancellationToken ct = default);
     Task LockClaimRowAsync(Guid claimId, CancellationToken ct = default);
     Task LockProposalRowAsync(Guid proposalId, CancellationToken ct = default);
+    Task LockQuotationRowAsync(Guid quotationId, CancellationToken ct = default);
     Task LockCommissionEntryRowAsync(Guid entryId, CancellationToken ct = default);
     /// <summary>Detach all tracked entities (used to reset state after a rolled-back transaction).</summary>
     void DetachAll();
@@ -138,6 +139,15 @@ public static class FinanceActorGuardCore
         var actor = await EnsureActorInCurrentTenantAsync(directory, tenant, ct);
         if (!actor.Roles.Intersect(FinanceRoles).Any())
             throw new BusinessException("The acting user is no longer authorized for financial operations.");
+    }
+
+    /// <summary>Actor must belong to the active tenant (or be a current platform administrator) and hold any of <paramref name="roles"/> in current DB state.</summary>
+    public static async Task<TenantUserInfo> EnsureActorWithRolesAsync(ITenantUserDirectory directory, ITenantContext tenant, string[] roles, CancellationToken ct)
+    {
+        var actor = await EnsureActorInCurrentTenantAsync(directory, tenant, ct);
+        if (!actor.Roles.Intersect(roles).Any())
+            throw new BusinessException("The acting user is no longer authorized for this operation.");
+        return actor;
     }
 }
 

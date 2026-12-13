@@ -91,6 +91,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Proposals\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { proposalId }, ct);
     }
 
+    public async Task LockQuotationRowAsync(Guid quotationId, CancellationToken ct = default)
+    {
+        if (!IsPostgreSql) return;
+        await Database.ExecuteSqlRawAsync("SELECT \"Id\" FROM \"Quotations\" WHERE \"Id\" = {0} FOR UPDATE", new object[] { quotationId }, ct);
+    }
+
     public async Task LockCommissionEntryRowAsync(Guid entryId, CancellationToken ct = default)
     {
         if (!IsPostgreSql) return;
@@ -157,6 +163,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
         builder.Entity<Proposal>(b =>
         {
             b.HasIndex(p => new { p.TenantId, p.Number }).IsUnique();
+            b.HasIndex(p => new { p.TenantId, p.QuotationId }).IsUnique();
             b.HasMany(p => p.History).WithOne().HasForeignKey(h => h.ProposalId);
         });
         builder.Entity<Policy>(b =>
@@ -164,6 +171,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext
             b.HasIndex(p => new { p.TenantId, p.Number }).IsUnique();
             b.HasIndex(p => new { p.TenantId, p.Status, p.EndDateUtc });
             b.HasIndex(p => new { p.TenantId, p.CarrierPolicyNumber });
+            b.HasIndex(p => new { p.TenantId, p.ProposalId }).IsUnique();
             if (IsPostgreSql) b.Property<uint>("xmin").IsRowVersion(); // PostgreSQL system column; SQLite has none (locks/tx still apply in tests)
             b.HasMany(p => p.Endorsements).WithOne().HasForeignKey(e => e.PolicyId);
             b.HasMany(p => p.History).WithOne().HasForeignKey(h => h.PolicyId);

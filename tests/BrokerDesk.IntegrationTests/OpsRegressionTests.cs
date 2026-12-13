@@ -40,7 +40,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         var scope = _factory.Services.CreateScope();
         var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-        tenant.Set(_ids.TenantA, null, "ops-test");
+        tenant.Set(_ids.TenantA, _ids.AgentAUserId, "ops-test");
         return (scope.ServiceProvider.GetRequiredService<AppDbContext>(), tenant);
     }
 
@@ -216,7 +216,8 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     // ---------- Documents ----------
 
     private DocumentService DocService(AppDbContext db, ITenantContext tenant) =>
-        new((IApplicationDbContext)db, tenant, new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })));
+        new((IApplicationDbContext)db, tenant, new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })),
+            _factory.Services.GetRequiredService<ITenantUserDirectory>());
 
     [Fact]
     public async Task Upload_SpoofedContentRejected_NoRowNoFile()

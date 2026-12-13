@@ -879,4 +879,119 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(10000m, await db.CommissionEntries.AsNoTracking().Where(c => c.PolicyId == policy.Id).SumAsync(c => c.Amount));
         Assert.Equal(1, await db.CommissionEntries.CountAsync(c => c.PolicyId == policy.Id && c.ReversesEntryId != null));
     }
+
+    [Fact]
+    public async Task ConcurrentIssuance_ExactlyOnePolicyAndHistory()
+    {
+        RequirePostgres();
+        // Setup through services: quotation -> manual offer -> present -> accept -> proposal -> approved.
+        var s0 = TenantScope();
+        var quotations = s0.Provider.GetRequiredService<QuotationService>();
+        var proposals = s0.Provider.GetRequiredService<ProposalPolicyService>();
+        var quotation = await quotations.CreateAsync(new QuotationCreate(
+            Ids.CustomerAId, Ids.ProductAId, BusinessLine.Motor, 1800000m, "BDT", "pg issuance setup", DateTime.UtcNow.AddDays(7), 14));
+        var option = await quotations.AddManualOptionAsync(quotation.Id, new OptionManualInput(
+            Ids.CarrierAId, "PG-ISS-QUOTE", 10000m, 0m, 500m, 0m, 1000m, 1800000m, "cover", "excl", DateTime.UtcNow.AddDays(14)));
+        await quotations.MarkPresentedAsync(quotation.Id);
+        await quotations.AcceptAsync(quotation.Id, option.Id, "pg issuance accept");
+        var proposal = await proposals.CreateFromQuotationAsync(quotation.Id, "checklist");
+        await proposals.TransitionAsync(proposal.Id, ProposalStatus.Submitted, "PG-ISS-PROP", "submitted");
+        await proposals.TransitionAsync(proposal.Id, ProposalStatus.Approved, "PG-ISS-PROP", "carrier approved (pg test)");
+
+        var policies = await RunConcurrent(2, async _ =>
+        {
+            var s = TenantScope();
+            var svc = s.Provider.GetRequiredService<ProposalPolicyService>();
+            return await svc.IssuePolicyAsync(proposal.Id, "PG-ISS-POL-1", DateTime.UtcNow, 12);
+        });
+        Assert.Equal(policies[0].Id, policies[1].Id);
+
+        var db = await AdminDbAsync();
+        var stored = await db.Policies.AsNoTracking().Where(p => p.ProposalId == proposal.Id).ToListAsync();
+        Assert.Single(stored);
+        Assert.Equal(10500m, stored[0].Premium);
+        Assert.Equal(quotation.Id, stored[0].QuotationId);
+        Assert.Equal(1, await db.PolicyHistories.CountAsync(h => h.PolicyId == stored[0].Id && h.Action == "Issued"));
+        Assert.Equal(1, await db.AuditLogs.CountAsync(a => a.Action == "Policy.Issue" && a.EntityId == stored[0].Id.ToString()));
+    }
+
+    [Fact]
+    public async Task DemotionRacingClaimTransition_RevalidatesAfterTenantLock()
+    {
+        RequirePostgres();
+        // Dedicated claims officer whose session predates the demotion.
+        Guid officerId;
+        var officerEmail = "race-claims-" + Guid.NewGuid().ToString("N")[..6] + "@test.local";
+        using (var scope = Factory.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = new ApplicationUser { UserName = officerEmail, Email = officerEmail, EmailConfirmed = true, FullName = "Race Claims", TenantId = Ids.TenantA, IsActive = true };
+            Assert.True((await users.CreateAsync(user, "Test123!")).Succeeded);
+            await users.AddToRoleAsync(user, RoleNames.ClaimsOfficer);
+            officerId = user.Id;
+        }
+        var officerClient = await HttpTestHelpers.LoginAsync(Factory, officerEmail, "Test123!");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(officerClient, $"/Claims/Details/{Ids.ClaimAId}");
+        Assert.Equal(System.Net.HttpStatusCode.OK, (await officerClient.GetAsync($"/Claims/Details/{Ids.ClaimAId}")).StatusCode);
+
+        // Hold the tenant lock in a test transaction; the transition request must block on it.
+        var lockScope = TenantScope();
+        await using var lockTx = lockScope.Db.BeginTransaction();
+        await lockScope.Db.LockTenantRowAsync(Ids.TenantA);
+
+        using var transitionDone = new ManualResetEventSlim(false);
+        System.Net.HttpStatusCode? transitionStatus = null;
+        Exception? transitionError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var content = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["status"] = "SubmittedToInsurer", ["insurerReference"] = "PG-RACE-CL", ["notes"] = "racing transition",
+                    ["__RequestVerificationToken"] = token
+                });
+                var response = officerClient.PostAsync($"/Claims/Transition/{Ids.ClaimAId}", content).GetAwaiter().GetResult();
+                transitionStatus = response.StatusCode;
+            }
+            catch (Exception ex) { transitionError = ex; }
+            finally { transitionDone.Set(); }
+        });
+        thread.Start();
+
+        // Wait until the transition transaction is provably waiting (any ungranted lock in our DB).
+        var assertDb = await AdminDbAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var waiting = 0;
+        while (DateTime.UtcNow < deadline && !transitionDone.IsSet)
+        {
+            waiting = await assertDb.Database.SqlQuery<int>(
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName}")
+                .FirstAsync();
+            if (waiting >= 1) break;
+            await Task.Delay(50);
+        }
+        Assert.True(waiting >= 1, $"Transition did not block on the held tenant lock (waiting={waiting}, done={transitionDone.IsSet}, error={transitionError?.Message}).");
+
+        // Demote the officer in the database (commits independently; role rows are not tenant-locked).
+        using (var scope = Factory.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var officer = await users.FindByIdAsync(officerId.ToString());
+            Assert.NotNull(officer);
+            await users.RemoveFromRoleAsync(officer!, RoleNames.ClaimsOfficer);
+            await users.AddToRoleAsync(officer!, RoleNames.FinanceOfficer);
+        }
+
+        await lockTx.CommitAsync(); // release: transition revalidates actor roles NOW and must refuse
+        Assert.True(transitionDone.Wait(TimeSpan.FromSeconds(30)), "Transition did not complete after lock release.");
+        Assert.Null(transitionError);
+        Assert.Equal(System.Net.HttpStatusCode.Redirect, transitionStatus);
+
+        var db = await AdminDbAsync();
+        var claim = await db.Claims.AsNoTracking().FirstAsync(c => c.Id == Ids.ClaimAId);
+        Assert.Equal(ClaimStatus.Reported, claim.Status);
+        Assert.Equal(0, await db.ClaimHistories.CountAsync(h => h.ClaimId == Ids.ClaimAId));
+        Assert.Equal(0, await db.AuditLogs.CountAsync(a => a.Action == "Claim.Transition" && a.EntityId == Ids.ClaimAId.ToString()));
+    }
 }

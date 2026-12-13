@@ -286,6 +286,8 @@ public class FinancialRegressionTests : IClassFixture<BrokerDeskTestFactory>
             s.Policies.AddEndorsementAsync(policy.Id, "USD offence", "test", 100m, "USD", DateTime.UtcNow));
         Assert.Contains("must match the policy currency", endorsementEx.Message);
 
+        // Claim reporting requires a claims-authorized actor at the service layer.
+        s.Provider.GetRequiredService<ITenantContext>().Set(_ids.TenantA, _ids.ClaimsAUserId, "fin-test-claims");
         var claimEx = await Assert.ThrowsAsync<BusinessException>(() =>
             s.Claims.ReportAsync(new ClaimCreate(policy.Id, DateTime.UtcNow, "test", 1000m, "USD"), null));
         Assert.Contains("must match the policy currency", claimEx.Message);
