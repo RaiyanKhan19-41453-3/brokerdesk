@@ -396,6 +396,26 @@ Round 11's issuance catch accepted *any* `DbUpdateException` and returned whatev
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified this round
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49110418445 on `f8866ea` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 23. Round-13 addendum — catalog lock ordering corrected, issuance recovery narrowed, held-lock demotion races proven
+
+### 23.1 CatalogService authorization-before-lock defect — FIXED AND TESTED (PostgreSQL)
+Round 12's catalog patch inserted the transaction/tenant lock *after* the pre-existing `EnsureStaffActorAsync` line in `CreateCarrierAsync`, `UpdateCarrierAsync`, `CreateProductAsync`, and `UpdateProductAsync` (verified by inspection — the brief's diagnosis was exact). A demotion/deactivation committing between that check and lock acquisition would still mutate. All four now follow the established protocol: begin transaction → tenant-row lock → actor revalidation from current DB state → (reload target for updates) → validate → mutate → save → commit → audit. `CreateAgreementAsync` already had this ordering (kept, with caller-transaction joining preserved). No other service called its guard before its lock (audited: quotation/customer/document/renewal guards are all post-lock).
+
+**Proof (real PostgreSQL, held tenant lock):** a test transaction holds the tenant lock; the catalog operation on a dedicated thread is proven blocked in `pg_locks` (database-scoped waiter poll, no sleeps as proof); the actor is then demoted (carrier), deactivated (product update), or locked out (product creation) via direct DB writes that commit independently; releasing the lock lets the operation revalidate and fail with the specific authorization `BusinessException` — carrier/product rows and audit records verifiably unchanged. Direct-service tests additionally cover authorized create/update, demoted/foreign actors, cross-tenant carrier references, and no-orphan failures on SQLite.
+
+### 23.2 Issuance conflict recovery narrowed — FIXED AND TESTED
+Round 11/12 swallowed any `DbUpdateException` from issuance and returned any existing policy. Recovery now triggers only on the expected unique violation (SQLSTATE `23505` + constraint `IX_Policies_TenantId_ProposalId`, read from provider metadata via a reflection-isolated classifier with no Npgsql reference in the Application layer), and the winner is returned only after verifying tenant, proposal, and quotation all match; every other persistence failure propagates after rollback/detach. The classifier is unit-tested directly (expected constraint true; FK violation, wrong constraint, wrong provider, connection failure, and nulls all false); concurrent issuance on PostgreSQL still converges to exactly one policy/history/audit with both callers receiving it. Honest limitation: forcing a genuine unrelated `DbUpdateException` through `IssuePolicyAsync` end-to-end would require a fault-injection seam; the classifier seam + concurrent test cover the classification and the happy-path recovery, and all other paths now rethrow by construction.
+
+### 23.3 Round-13 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 117 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 23) · E2E 5 ✅ — **141 unique tests**; PostgreSQL suites additionally re-run standalone (31 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
+- Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 13)
+Catalog/demotion interleavings are proven with held tenant locks at the service layer; HTTP-level demotion racing (actor demoted between handler evaluation and controller action) remains covered by reload-after-lock in user administration and in-transaction revalidation for financial writes. No production-readiness/compliance claim.
+
 ### Remaining limitations (round 12)
 Read-only and non-financial write authorization still relies on the request-scoped handler snapshot plus service guards where implemented (documented per-operation in §21/§22); mid-request demotion interleavings for those surfaces are proven by held-lock tests for claims and by stale-session HTTP tests elsewhere, not by forced interleaving at every endpoint. No exactly-once, production-readiness, or compliance claim.
 

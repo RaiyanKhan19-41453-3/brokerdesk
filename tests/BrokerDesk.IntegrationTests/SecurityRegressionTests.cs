@@ -1182,6 +1182,69 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
+    public async Task CatalogService_DirectAuthorizationEnforced()
+    {
+        // Authorized staff (agent) can create carrier + product through the service directly.
+        var (provider, _) = ActorScope(_ids.AgentAUserId);
+        var catalog = provider.GetRequiredService<CatalogService>();
+        var carrier = await catalog.CreateCarrierAsync(new CarrierUpsert(
+            "Direct Carrier " + Guid.NewGuid().ToString("N")[..6], "DIR" + Guid.NewGuid().ToString("N")[..4].ToUpperInvariant(),
+            null, null, null, null, CarrierStatus.Active, "Motor", null));
+        var product = await catalog.CreateProductAsync(new ProductUpsert(
+            carrier.Id, "Direct Product", BusinessLine.Motor, null, null, null, null,
+            1000000m, 100000m, 5000000m, 5000m, 10m, 1m, 250m, 15m, true));
+        Assert.Equal(_ids.TenantA, carrier.TenantId);
+        Assert.Equal(_ids.TenantA, product.TenantId);
+
+        // Demoted actor (DB role now Customer, stale claims irrelevant at the service layer).
+        var demotedId = await CreateDbUserAsync("catalog-demoted@test.local", RoleNames.Agent, _ids.TenantA, null);
+        await SwapRoleWithoutStampBumpAsync(demotedId, RoleNames.Agent, RoleNames.Customer);
+        var (demotedProvider, _) = ActorScope(demotedId);
+        var demotedCatalog = demotedProvider.GetRequiredService<CatalogService>();
+        var carrierName = "Demoted Carrier " + Guid.NewGuid().ToString("N")[..6];
+        var demoteEx = await Assert.ThrowsAsync<BusinessException>(() => demotedCatalog.CreateCarrierAsync(new CarrierUpsert(
+            carrierName, "DEM" + Guid.NewGuid().ToString("N")[..4].ToUpperInvariant(), null, null, null, null, CarrierStatus.Active, null, null)));
+        Assert.Contains("no longer authorized", demoteEx.Message);
+        await using (var db = await AdminDbAsync())
+        {
+            Assert.False(await db.Carriers.AnyAsync(c => c.Name == carrierName));
+        }
+
+        // Foreign-tenant actor (tenant B finance user operating in tenant A context).
+        var (foreignProvider, _) = ActorScope(_ids.FinanceBUserId);
+        var foreignCatalog = foreignProvider.GetRequiredService<CatalogService>();
+        var foreignEx = await Assert.ThrowsAsync<BusinessException>(() => foreignCatalog.CreateProductAsync(new ProductUpsert(
+            carrier.Id, "Foreign Product", BusinessLine.Motor, null, null, null, null,
+            1000000m, 100000m, 5000000m, 5000m, 10m, 1m, 250m, 15m, true)));
+        Assert.Contains("does not belong to the active agency", foreignEx.Message);
+
+        // Cross-tenant carrier reference rejected (carrier lookup is tenant-scoped).
+        Guid foreignCarrierId;
+        await using (var db = await AdminDbAsync())
+        {
+            foreignCarrierId = (await db.Carriers.AsNoTracking().FirstAsync(c => c.TenantId == _ids.TenantB)).Id;
+        }
+        var crossEx = await Assert.ThrowsAsync<BusinessException>(() => catalog.CreateProductAsync(new ProductUpsert(
+            foreignCarrierId, "Cross Product", BusinessLine.Motor, null, null, null, null,
+            1000000m, 100000m, 5000000m, 5000m, 10m, 1m, 250m, 15m, true)));
+        Assert.Contains("not found", crossEx.Message.ToLowerInvariant());
+        await using var assertDb = await AdminDbAsync();
+        Assert.False(await assertDb.Products.AnyAsync(p => p.Name == "Cross Product" || p.Name == "Foreign Product"));
+    }
+
+    [Fact]
+    public void IssuanceUniqueViolationClassifier_OnlyExpectedConstraintMatches()
+    {
+        const string constraint = "IX_Policies_TenantId_ProposalId";
+        Assert.True(ProposalPolicyService.IsExpectedUniqueViolation("PostgresException", "23505", constraint, constraint));
+        Assert.False(ProposalPolicyService.IsExpectedUniqueViolation("PostgresException", "23503", constraint, constraint)); // FK violation
+        Assert.False(ProposalPolicyService.IsExpectedUniqueViolation("PostgresException", "23505", "IX_Other", constraint));
+        Assert.False(ProposalPolicyService.IsExpectedUniqueViolation("SqliteException", "23505", constraint, constraint));
+        Assert.False(ProposalPolicyService.IsExpectedUniqueViolation(null, null, null, constraint));
+        Assert.False(ProposalPolicyService.IsExpectedUniqueViolation("PostgresException", "08006", constraint, constraint)); // connection failure
+    }
+
+    [Fact]
     public async Task ProductionProvisioning_OneTimeOnlyAndNoDefaultPassword()
     {
         using var factory = new BrokerDeskTestFactory();

@@ -994,4 +994,133 @@ public class PostgresHardeningTests : IDisposable
         Assert.Equal(0, await db.ClaimHistories.CountAsync(h => h.ClaimId == Ids.ClaimAId));
         Assert.Equal(0, await db.AuditLogs.CountAsync(a => a.Action == "Claim.Transition" && a.EntityId == Ids.ClaimAId.ToString()));
     }
+
+    private async Task<(bool Completed, Exception? Error)> RunCatalogWhileTenantLockedAsync(
+        Guid actorUserId, Func<CatalogService, Task> work, Func<CancellationToken, Task> whileBlocked)
+    {
+        // Held tenant lock in a test transaction; the catalog operation (own scope/thread) must
+        // block on it, proving it participates in tenant-lock-first ordering.
+        var holdScope = TenantScope();
+        await using var holdTx = holdScope.Db.BeginTransaction();
+        await holdScope.Db.LockTenantRowAsync(Ids.TenantA);
+
+        using var done = new ManualResetEventSlim(false);
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var scope = Factory.Services.CreateScope();
+                var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+                tenant.Set(Ids.TenantA, actorUserId, "pg-catalog-race");
+                var catalog = scope.ServiceProvider.GetRequiredService<CatalogService>();
+                work(catalog).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) { error = ex; }
+            finally { done.Set(); }
+        });
+        thread.Start();
+
+        var assertDb = await AdminDbAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var waiting = 0;
+        while (DateTime.UtcNow < deadline && !done.IsSet)
+        {
+            waiting = await assertDb.Database.SqlQuery<int>(
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName}")
+                .FirstAsync();
+            if (waiting >= 1) break;
+            await Task.Delay(50);
+        }
+        Assert.True(waiting >= 1, $"Catalog operation did not block on the held tenant lock (waiting={waiting}, done={done.IsSet}, error={error?.Message}).");
+
+        await whileBlocked(default);
+        await holdTx.CommitAsync();
+        Assert.True(done.Wait(TimeSpan.FromSeconds(30)), "Catalog operation did not complete after lock release.");
+        return (error is null, error);
+    }
+
+    private async Task<Guid> CreateActorUserAsync(string email, string role)
+    {
+        using var scope = Factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = new ApplicationUser { UserName = email, Email = email, EmailConfirmed = true, FullName = email, TenantId = Ids.TenantA, IsActive = true };
+        Assert.True((await users.CreateAsync(user, "Test123!")).Succeeded);
+        await users.AddToRoleAsync(user, role);
+        return user.Id;
+    }
+
+    [Fact]
+    public async Task CatalogCreateCarrier_DemotedWhileWaitingForTenantLock_RejectedNoRow()
+    {
+        RequirePostgres();
+        var actorId = await CreateActorUserAsync("cat-race-demote@test.local", RoleNames.Agent);
+        var carrierName = "Race Carrier " + Guid.NewGuid().ToString("N")[..6];
+        var (ok, error) = await RunCatalogWhileTenantLockedAsync(actorId,
+            catalog => catalog.CreateCarrierAsync(new CarrierUpsert(carrierName, "RACE" + Guid.NewGuid().ToString("N")[..4].ToUpperInvariant(), null, null, null, null, CarrierStatus.Active, null, null)),
+            async _ =>
+            {
+                using var scope = Factory.Services.CreateScope();
+                var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var user = await users.FindByIdAsync(actorId.ToString());
+                await users.RemoveFromRoleAsync(user!, RoleNames.Agent);
+                await users.AddToRoleAsync(user!, RoleNames.Customer);
+            });
+        Assert.False(ok);
+        Assert.IsType<BusinessException>(error);
+        Assert.Contains("no longer authorized", error!.Message);
+        var db = await AdminDbAsync();
+        Assert.False(await db.Carriers.AnyAsync(c => c.Name == carrierName));
+        Assert.Equal(0, await db.AuditLogs.CountAsync(a => a.Action == "Carrier.Create" && a.Description == carrierName));
+    }
+
+    [Fact]
+    public async Task CatalogUpdateProduct_DeactivatedWhileWaiting_RejectedUnchanged()
+    {
+        RequirePostgres();
+        var actorId = await CreateActorUserAsync("cat-race-deact@test.local", RoleNames.Agent);
+        var originalName = (await (await AdminDbAsync()).Products.AsNoTracking().FirstAsync(p => p.Id == Ids.ProductAId)).Name;
+        Guid productId;
+        await using (var db = await AdminDbAsync()) productId = (await db.Products.AsNoTracking().FirstAsync(p => p.Id == Ids.ProductAId)).Id;
+
+        var (ok, error) = await RunCatalogWhileTenantLockedAsync(actorId,
+            catalog => catalog.UpdateProductAsync(productId, new ProductUpsert(
+                Ids.CarrierAId, "Should Not Persist", BusinessLine.Motor, null, null, null, null,
+                1800000m, 100000m, 10000000m, 8500m, 14m, 1m, 500m, 15m, true)),
+            async _ =>
+            {
+                var db = await AdminDbAsync();
+                var user = await db.Users.FirstAsync(u => u.Id == actorId);
+                user.IsActive = false;
+                await db.SaveChangesAsync();
+            });
+        Assert.False(ok);
+        Assert.IsType<BusinessException>(error);
+        var db2 = await AdminDbAsync();
+        Assert.Equal(originalName, (await db2.Products.AsNoTracking().FirstAsync(p => p.Id == productId)).Name);
+        Assert.Equal(0, await db2.AuditLogs.CountAsync(a => a.Action == "Product.Update" && a.EntityId == productId.ToString()));
+    }
+
+    [Fact]
+    public async Task CatalogCreateProduct_LockedWhileWaiting_RejectedNoRow()
+    {
+        RequirePostgres();
+        var actorId = await CreateActorUserAsync("cat-race-lock@test.local", RoleNames.Agent);
+        var productName = "Race Product " + Guid.NewGuid().ToString("N")[..6];
+        var (ok, error) = await RunCatalogWhileTenantLockedAsync(actorId,
+            catalog => catalog.CreateProductAsync(new ProductUpsert(
+                Ids.CarrierAId, productName, BusinessLine.Motor, null, null, null, null,
+                1000000m, 100000m, 5000000m, 5000m, 10m, 1m, 250m, 15m, true)),
+            async _ =>
+            {
+                var db = await AdminDbAsync();
+                var user = await db.Users.FirstAsync(u => u.Id == actorId);
+                user.LockoutEnd = DateTimeOffset.UtcNow.AddHours(1);
+                await db.SaveChangesAsync();
+            });
+        Assert.False(ok);
+        Assert.IsType<BusinessException>(error);
+        var db = await AdminDbAsync();
+        Assert.False(await db.Products.AnyAsync(p => p.Name == productName));
+    }
 }

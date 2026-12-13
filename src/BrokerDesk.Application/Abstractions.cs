@@ -1,5 +1,7 @@
+using System.Runtime.CompilerServices;
 using BrokerDesk.Domain;
 using Microsoft.EntityFrameworkCore;
+[assembly: InternalsVisibleTo("BrokerDesk.IntegrationTests")]
 
 namespace BrokerDesk.Application;
 

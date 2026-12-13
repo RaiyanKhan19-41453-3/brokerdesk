@@ -137,11 +137,17 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
     private static bool IsUniqueViolation(DbUpdateException ex, string constraintName)
     {
         var inner = ex.InnerException;
-        if (inner is null || inner.GetType().Name != "PostgresException") return false;
-        var sqlState = inner.GetType().GetProperty("SqlState")?.GetValue(inner) as string;
-        var actualConstraint = inner.GetType().GetProperty("ConstraintName")?.GetValue(inner) as string;
-        return sqlState == "23505" && actualConstraint == constraintName;
+        if (inner is null) return false;
+        return IsExpectedUniqueViolation(
+            inner.GetType().Name,
+            inner.GetType().GetProperty("SqlState")?.GetValue(inner) as string,
+            inner.GetType().GetProperty("ConstraintName")?.GetValue(inner) as string,
+            constraintName);
     }
+
+    /// <summary>Pure classification seam (unit-testable): only SQLSTATE 23505 on the exact expected constraint from a Postgres provider exception counts as the issuance race.</summary>
+    internal static bool IsExpectedUniqueViolation(string? exceptionTypeName, string? sqlState, string? constraintName, string expectedConstraintName) =>
+        exceptionTypeName == "PostgresException" && sqlState == "23505" && constraintName == expectedConstraintName;
 
     public async Task<List<Policy>> SearchPoliciesAsync(string? search, PolicyStatus? status, Guid? carrierId, Guid? agentId, CancellationToken ct = default)
     {

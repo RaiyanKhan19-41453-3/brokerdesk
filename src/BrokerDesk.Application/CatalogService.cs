@@ -22,9 +22,9 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceCarrier> CreateCarrierAsync(CarrierUpsert input, CancellationToken ct = default)
     {
-        await EnsureStaffActorAsync(ct);
         using var tx = db.BeginTransaction();
         await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
+        await EnsureStaffActorAsync(ct);
         if (string.IsNullOrWhiteSpace(input.Name)) throw new BusinessException("Carrier name is required.");
         if (string.IsNullOrWhiteSpace(input.Code)) throw new BusinessException("Carrier code is required.");
         var carrier = new InsuranceCarrier
@@ -42,9 +42,9 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceCarrier> UpdateCarrierAsync(Guid id, CarrierUpsert input, CancellationToken ct = default)
     {
-        await EnsureStaffActorAsync(ct);
         using var tx = db.BeginTransaction();
         await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
+        await EnsureStaffActorAsync(ct);
         var carrier = await GetCarrierAsync(id, ct);
         await db.Entry(carrier).ReloadAsync(ct);
         carrier.Name = input.Name.Trim(); carrier.Code = input.Code.Trim().ToUpperInvariant();
@@ -69,9 +69,9 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceProduct> CreateProductAsync(ProductUpsert input, CancellationToken ct = default)
     {
-        await EnsureStaffActorAsync(ct);
         using var tx = db.BeginTransaction();
         await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
+        await EnsureStaffActorAsync(ct);
         ValidateProduct(input);
         await GetCarrierAsync(input.CarrierId, ct);
         var product = new InsuranceProduct
@@ -92,9 +92,9 @@ public sealed class CatalogService(IApplicationDbContext db, ITenantContext tena
 
     public async Task<InsuranceProduct> UpdateProductAsync(Guid id, ProductUpsert input, CancellationToken ct = default)
     {
-        await EnsureStaffActorAsync(ct);
         using var tx = db.BeginTransaction();
         await db.LockTenantRowAsync(Guard.RequireTenant(tenant), ct);
+        await EnsureStaffActorAsync(ct);
         ValidateProduct(input);
         var product = await GetProductAsync(id, ct);
         await db.Entry(product).ReloadAsync(ct);
