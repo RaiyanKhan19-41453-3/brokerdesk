@@ -116,6 +116,10 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
             throw new BusinessException("You can only report a claim against your own policy.");
         if (policy.Status is PolicyStatus.Cancelled or PolicyStatus.Lapsed)
             throw new BusinessException("Claims cannot be reported against a cancelled or lapsed policy.");
+        // Actor must currently belong to this agency; portal reporters must be the policy's customer.
+        var reportingActor = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
+        if (reportedByCustomerId.HasValue && reportingActor.CustomerId != reportedByCustomerId)
+            throw new BusinessException("You can only report a claim against your own policy.");
         if (!string.Equals(policy.CurrencyCode, input.CurrencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
             throw new BusinessException("Claim currency must match the policy currency.");
         var tenantId = Guard.RequireTenant(tenant);
@@ -140,6 +144,9 @@ public sealed class ClaimService(IApplicationDbContext db, ITenantContext tenant
         using var tx = db.BeginTransaction();
         await db.LockClaimRowAsync(claimId, ct);
         var claim = await GetAsync(claimId, ct);
+        var actingClaims = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
+        if (!actingClaims.Roles.Intersect(new[] { RoleNames.PlatformAdministrator, RoleNames.AgencyOwner, RoleNames.AgencyAdministrator, RoleNames.ClaimsOfficer, RoleNames.Agent }).Any())
+            throw new BusinessException("The acting user is no longer authorized to manage claims.");
         WorkflowRules.EnsureClaimCanTransition(claim.Status, to);
         claim.Status = to;
         if (!string.IsNullOrWhiteSpace(insurerReference)) claim.InsurerReference = insurerReference.Trim();

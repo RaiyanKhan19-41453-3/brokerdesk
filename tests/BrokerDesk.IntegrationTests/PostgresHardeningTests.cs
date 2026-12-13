@@ -773,14 +773,20 @@ public class PostgresHardeningTests : IDisposable
         var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-DREV-C1", null);
         var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
 
+        // Original outcomes captured with types: tenant+entry locks serialise the two reversals,
+        // so the loser deterministically sees remaining net 0 and gets the business rejection.
+        // A DbUpdateConcurrencyException here would be a defect (locks should prevent it).
         var outcomes = await RunConcurrent(2, async _ =>
         {
             var s = TenantScope();
-            try { await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg double reversal race"); return true; }
-            catch (BusinessException) { return false; }
-            catch (DbUpdateConcurrencyException) { return false; }
+            try { await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg double reversal race"); return (true, (string?)null, (string?)null); }
+            catch (BusinessException ex) { return (false, nameof(BusinessException), ex.Message); }
+            catch (DbUpdateConcurrencyException ex) { return (false, nameof(DbUpdateConcurrencyException), ex.Message); }
         });
-        Assert.Single(outcomes, o => o);
+        Assert.Single(outcomes, o => o.Item1);
+        var loser = Assert.Single(outcomes, o => !o.Item1);
+        Assert.Equal(nameof(BusinessException), loser.Item2);
+        Assert.Contains("fully reversed", loser.Item3!);
 
         var db = await AdminDbAsync();
         var reversals = await db.CommissionAllocationReversals.AsNoTracking().Where(r => r.AllocationId == allocation.Id).ToListAsync();
@@ -802,29 +808,31 @@ public class PostgresHardeningTests : IDisposable
         var carrierPayment = await s0.Commissions.RecordCarrierPaymentAsync(policy.CarrierId, 15000m, "BDT", DateTime.UtcNow, "PG-PRR-C1", null);
         var allocation = await s0.Db.CommissionPaymentAllocations.AsNoTracking().FirstAsync(a => a.CommissionPaymentId == carrierPayment.Id);
 
-        // Manual full reversal races the void-triggered rebalance (which also reverses the allocation).
-        // Entry lock serialises them; total reversal records must sum to exactly the allocation once.
-        await RunConcurrent(2, async i =>
+        // Manual full reversal races the void-triggered rebalance. Lock protocol: void takes
+        // tenant->policy->payment, then rebalance takes tenant(same tx)->entries; manual reversal
+        // takes tenant->entry. Tenant lock serialises the two transactions entirely, and BOTH
+        // operations must succeed in either order:
+        //  - manual first: reverses 15,000; void's rebalance then finds no excess to reverse.
+        //  - void first: rebalance reverses 15,000; manual then sees remaining net 0.
+        // The second branch is the ONLY acceptable manual outcome other than success, and it is
+        // asserted explicitly below — no retry is performed before the primary assertions.
+        var outcomes = await RunConcurrent(2, async i =>
         {
             var s = TenantScope();
             try
             {
                 if (i == 0) await s.Commissions.ReverseAllocationAsync(allocation.Id, "pg manual reversal race");
                 else await s.Payments.VoidAsync(payment.Id, "pg void race");
-                return true;
+                return (true, (string?)null, (string?)null);
             }
-            catch (Exception ex) when (ex is BusinessException or DbUpdateConcurrencyException)
-            {
-                return false;
-            }
+            catch (BusinessException ex) { return (false, nameof(BusinessException), ex.Message); }
+            catch (DbUpdateConcurrencyException ex) { return (false, nameof(DbUpdateConcurrencyException), ex.Message); }
         });
-
-        // Converge: void must eventually apply (retry once if it lost the race legitimately).
-        var db1 = await AdminDbAsync();
-        if ((await db1.Payments.AsNoTracking().FirstAsync(p => p.Id == payment.Id)).Status == PaymentStatus.Recorded)
+        Assert.True(outcomes[1].Item1, $"Void must succeed in either serial order (got {outcomes[1].Item2}: {outcomes[1].Item3})");
+        if (!outcomes[0].Item1)
         {
-            var sRetry = TenantScope();
-            await sRetry.Payments.VoidAsync(payment.Id, "pg void race retry");
+            Assert.Equal(nameof(BusinessException), outcomes[0].Item2);
+            Assert.Contains("fully reversed", outcomes[0].Item3!);
         }
 
         var db = await AdminDbAsync();

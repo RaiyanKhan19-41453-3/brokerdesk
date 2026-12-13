@@ -18,7 +18,7 @@ public sealed class TenantUserDirectory(AppDbContext db) : ITenantUserDirectory
         var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId, ct);
         if (user is null) return null;
         var roles = await RolesForAsync(user.Id, ct);
-        return new TenantUserInfo(user.Id, user.FullName, user.Email ?? string.Empty, user.TenantId, user.CustomerId, user.IsActive, roles);
+        return new TenantUserInfo(user.Id, user.FullName, user.Email ?? string.Empty, user.TenantId, user.CustomerId, user.IsActive, roles, user.LockoutEnd is not null && user.LockoutEnd > DateTimeOffset.UtcNow);
     }
 
     public async Task<List<TenantUserInfo>> ListTenantUsersAsync(Guid tenantId, bool activeOnly = true, string[]? roles = null, CancellationToken ct = default)
@@ -31,7 +31,7 @@ public sealed class TenantUserDirectory(AppDbContext db) : ITenantUserDirectory
         {
             var userRoles = await RolesForAsync(user.Id, ct);
             if (roles is not null && roles.Length > 0 && !userRoles.Intersect(roles).Any()) continue;
-            result.Add(new TenantUserInfo(user.Id, user.FullName, user.Email ?? string.Empty, user.TenantId, user.CustomerId, user.IsActive, userRoles));
+            result.Add(new TenantUserInfo(user.Id, user.FullName, user.Email ?? string.Empty, user.TenantId, user.CustomerId, user.IsActive, userRoles, user.LockoutEnd is not null && user.LockoutEnd > DateTimeOffset.UtcNow));
         }
         return result;
     }

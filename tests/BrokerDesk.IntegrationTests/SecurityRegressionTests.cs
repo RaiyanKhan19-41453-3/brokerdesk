@@ -192,7 +192,7 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         using var scope = _factory.Services.CreateScope();
         var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-        tenant.Set(_ids.TenantA, null, "sec-test");
+        tenant.Set(_ids.TenantA, _ids.ClaimsAUserId, "sec-test");
         var claimService = scope.ServiceProvider.GetRequiredService<ClaimService>();
         var ex = await Assert.ThrowsAsync<BusinessException>(() =>
             claimService.TransitionAsync(_ids.ClaimAId, ClaimStatus.SubmittedToInsurer, "SEC-CL-2", null, null, "direct", _ids.AgentBUserId));

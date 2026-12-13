@@ -99,6 +99,9 @@ public sealed class CommissionService(IApplicationDbContext db, ITenantContext t
         await db.Entry(policy).ReloadAsync(ct);
         if (policy.Product is not null) await db.Entry(policy.Product).ReloadAsync(ct);
 
+        // No actor guard here by design: recognition is an internal consequence of guarded
+        // payment recording (FinanceActorGuardCore checked in PaymentService) or of voiding
+        // (likewise guarded); it has no direct HTTP surface.
         var principals = await RebalancePolicyAsync(policy, null, ct);
         if (ownsTx)
         {

@@ -91,6 +91,7 @@ public sealed class SeededIds
     public Guid TenantB { get; set; }
     public Guid AgentAUserId { get; set; }
     public Guid FinanceAUserId { get; set; }
+    public Guid ClaimsAUserId { get; set; }
     public Guid FinanceBUserId { get; set; }
     public Guid AgentBUserId { get; set; }
     public Guid AdminAUserId { get; set; }
@@ -150,7 +151,7 @@ public static class TestSeed
             : null;
         var agentA = await MkUser("agent-a@test.local", "Test Agent A", tenantA.Id, null, RoleNames.Agent);
         var financeA = await MkUser("finance-a@test.local", "Test Finance A", tenantA.Id, null, RoleNames.FinanceOfficer);
-        await MkUser("claims-a@test.local", "Test Claims A", tenantA.Id, null, RoleNames.ClaimsOfficer);
+        var claimsA = await MkUser("claims-a@test.local", "Test Claims A", tenantA.Id, null, RoleNames.ClaimsOfficer);
         var ownerA = await MkUser("owner-a@test.local", "Test Owner A", tenantA.Id, null, RoleNames.AgencyOwner);
         var adminA = await MkUser("admin-a@test.local", "Test Admin A", tenantA.Id, null, RoleNames.AgencyAdministrator);
         var victim = await MkUser("victim@test.local", "Test Victim", tenantA.Id, null, RoleNames.Agent);
@@ -209,7 +210,7 @@ public static class TestSeed
 
         return new SeededIds
         {
-            TenantA = tenantA.Id, TenantB = tenantB.Id, AgentAUserId = agentA.Id, FinanceAUserId = financeA.Id,
+            TenantA = tenantA.Id, TenantB = tenantB.Id, AgentAUserId = agentA.Id, FinanceAUserId = financeA.Id, ClaimsAUserId = claimsA.Id,
             AgentBUserId = agentB.Id, AdminAUserId = adminA.Id, OwnerBUserId = ownerB.Id,
             VictimUserId = victim.Id, DemoteAdminUserId = demoteAdmin.Id,
             CustomerAUserId = customerAUser.Id, CustomerA2UserId = customerA2User.Id,

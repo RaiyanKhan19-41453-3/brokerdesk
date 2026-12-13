@@ -3,8 +3,16 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BrokerDesk.Application;
 
-public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantContext tenant, QuotationService quotations, NumberService numbers)
+public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantContext tenant, QuotationService quotations, NumberService numbers, ITenantUserDirectory userDirectory)
 {
+    /// <summary>Staff-actor revalidation from current DB state (tenant ownership + staff/PA role), invoked inside the operation's transaction after locks where present.</summary>
+    private async Task EnsureStaffActorAsync(CancellationToken ct)
+    {
+        var actor = await FinanceActorGuardCore.EnsureActorInCurrentTenantAsync(userDirectory, tenant, ct);
+        if (!actor.Roles.Intersect(RoleNames.Staff.Append(RoleNames.PlatformAdministrator)).Any())
+            throw new BusinessException("The acting user is no longer authorized for policy servicing operations.");
+    }
+
     public async Task<List<Proposal>> SearchAsync(string? search, ProposalStatus? status, CancellationToken ct = default)
     {
         var q = db.Proposals.Include(p => p.Customer).Include(p => p.Carrier).AsQueryable();
@@ -51,6 +59,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         using var tx = db.BeginTransaction();
         await db.LockProposalRowAsync(id, ct);
         var proposal = await GetAsync(id, ct);
+        await EnsureStaffActorAsync(ct);
         WorkflowRules.EnsureProposalCanTransition(proposal.Status, to);
         proposal.Status = to;
         if (!string.IsNullOrWhiteSpace(carrierReference)) proposal.CarrierReference = carrierReference.Trim();
@@ -68,6 +77,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
     public async Task<Policy> IssuePolicyAsync(Guid proposalId, string carrierPolicyNumber, DateTime startDateUtc, int termMonths, CancellationToken ct = default)
     {
         var proposal = await GetAsync(proposalId, ct);
+        await EnsureStaffActorAsync(ct);
         if (proposal.Status != ProposalStatus.Approved)
             throw new BusinessException("A policy can only be issued after the carrier approves the proposal.");
         if (string.IsNullOrWhiteSpace(carrierPolicyNumber)) throw new BusinessException("Carrier policy number is required.");
@@ -124,6 +134,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         using var tx = db.BeginTransaction();
         await db.LockPolicyRowAsync(policyId, ct);
         var policy = await GetPolicyAsync(policyId, ct);
+        await EnsureStaffActorAsync(ct);
         if (!string.Equals(policy.CurrencyCode, currencyCode.Trim(), StringComparison.OrdinalIgnoreCase))
             throw new BusinessException("Endorsement currency must match the policy currency.");
         db.PolicyEndorsements.Add(new PolicyEndorsement
@@ -145,6 +156,7 @@ public sealed class ProposalPolicyService(IApplicationDbContext db, ITenantConte
         using var tx = db.BeginTransaction();
         await db.LockPolicyRowAsync(policyId, ct);
         var policy = await GetPolicyAsync(policyId, ct);
+        await EnsureStaffActorAsync(ct);
         WorkflowRules.EnsurePolicyCanTransition(policy.Status, to);
         policy.Status = to; policy.UpdatedAtUtc = DateTime.UtcNow;
         db.PolicyHistories.Add(new PolicyHistory { TenantId = policy.TenantId, PolicyId = policy.Id, Action = to.ToString(), Description = description, ChangedByUserId = tenant.UserId });

@@ -94,7 +94,7 @@ public interface IApplicationDbContext
 
 /// <summary>Tenant-aware read model over Identity users. The Application layer never queries Identity tables directly;
 /// agency-scoped user lookups go through this port so tenant filtering cannot be forgotten.</summary>
-public sealed record TenantUserInfo(Guid Id, string FullName, string Email, Guid? TenantId, Guid? CustomerId, bool IsActive, IReadOnlyList<string> Roles);
+public sealed record TenantUserInfo(Guid Id, string FullName, string Email, Guid? TenantId, Guid? CustomerId, bool IsActive, IReadOnlyList<string> Roles, bool IsLockedOut = false);
 
 public interface ITenantUserDirectory
 {
@@ -116,11 +116,27 @@ public static class FinanceActorGuardCore
     public static readonly string[] FinanceRoles =
         [Domain.RoleNames.PlatformAdministrator, Domain.RoleNames.AgencyOwner, Domain.RoleNames.AgencyAdministrator, Domain.RoleNames.FinanceOfficer];
 
-    public static async Task EnsureCurrentlyAuthorizedAsync(ITenantUserDirectory directory, ITenantContext tenant, CancellationToken ct)
+    /// <summary>
+    /// Resolve the acting user from current database state and verify tenant ownership:
+    /// ordinary agency actors must belong to the active tenant; only a current database
+    /// PlatformAdministrator is exempt from the tenant match. Fails closed on any doubt.
+    /// </summary>
+    public static async Task<TenantUserInfo> EnsureActorInCurrentTenantAsync(ITenantUserDirectory directory, ITenantContext tenant, CancellationToken ct)
     {
         if (tenant.UserId is null) throw new BusinessException("Financial operations require an authenticated finance actor.");
         var actor = await directory.GetByIdAsync(tenant.UserId.Value, ct);
-        if (actor is null || !actor.IsActive || !actor.Roles.Intersect(FinanceRoles).Any())
+        if (actor is null || !actor.IsActive || actor.IsLockedOut)
+            throw new BusinessException("The acting user is no longer authorized for financial operations.");
+        if (actor.Roles.Contains(Domain.RoleNames.PlatformAdministrator)) return actor;
+        if (!actor.TenantId.HasValue || !tenant.TenantId.HasValue || actor.TenantId.Value != tenant.TenantId.Value)
+            throw new BusinessException("The acting user does not belong to the active agency.");
+        return actor;
+    }
+
+    public static async Task EnsureCurrentlyAuthorizedAsync(ITenantUserDirectory directory, ITenantContext tenant, CancellationToken ct)
+    {
+        var actor = await EnsureActorInCurrentTenantAsync(directory, tenant, ct);
+        if (!actor.Roles.Intersect(FinanceRoles).Any())
             throw new BusinessException("The acting user is no longer authorized for financial operations.");
     }
 }
