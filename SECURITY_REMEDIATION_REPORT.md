@@ -411,7 +411,7 @@ Round 11/12 swallowed any `DbUpdateException` from issuance and returned any exi
 ### 23.3 Round-13 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 117 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 23) · E2E 5 ✅ — **141 unique tests**; PostgreSQL suites additionally re-run standalone (31 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49126330906 on `c6f193d` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 13)
 Catalog/demotion interleavings are proven with held tenant locks at the service layer; HTTP-level demotion racing (actor demoted between handler evaluation and controller action) remains covered by reload-after-lock in user administration and in-transaction revalidation for financial writes. No production-readiness/compliance claim.
