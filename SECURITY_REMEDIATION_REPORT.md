@@ -349,7 +349,7 @@ All eight policies now have HTTP coverage for valid, unauthorized, DB-demoted st
 ### Round-10 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 106 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 18) · E2E 5 ✅ — **130 unique tests**; PostgreSQL suites additionally re-run standalone (26 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data incl. allocation/reversal history) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49086525693 on `aafa71d` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 10)
 In-transaction authorization still has a theoretical commit-window for non-financial writes (user-admin reload-after-lock covers its own surface); recognition has no independent actor guard by design (§21.1 boundary). No production-readiness/compliance claim.
