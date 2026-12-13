@@ -468,7 +468,7 @@ Verified via the GitHub API: implementation workflow `49140401900` ↔ `e827586b
 ### Round-16 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**; PostgreSQL suites additionally re-run standalone (34 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrade with allocation/reversal history (dev stack restart; `pg_indexes` inspected) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49145391902 on `89846bc` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 16)
 The specific-waiter proof is applied to the catalog helper; the older endorsement/demotion polls retain the activity-join form (§26.1). No production-readiness/compliance claim.
