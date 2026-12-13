@@ -489,6 +489,31 @@ Round 16's helper discovered *a* waiter session via `pg_blocking_pids` + SQL tex
 - Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**; PostgreSQL suites additionally re-run standalone (34 executions, reported separately and never added to the unique total); **0 compiler warnings** verified from full build output and CI logs
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart, healthy) verified; production image/provisioning/DataProtection green in CI
 
+---
+
+## 28. Round-18 addendum — legacy interleavings audited and upgraded
+
+### 28.1 Inventory and classification (complete `tests/BrokerDesk.IntegrationTests` search)
+Searched for `pg_stat_activity`, `pg_locks`, `pg_blocking_pids`, `FOR UPDATE`, `ManualResetEventSlim`, `Task.Delay`, broad catches. Held-lock interleavings found: catalog ×4 (`RunCatalogWhileTenantLockedAsync`), recognition-after-endorsement, demotion-racing-claim-transition (HTTP). Classification:
+- **Exact pinned-PID proof:** catalog ×4 (round 17) and recognition-after-endorsement (this round).
+- **Exclusion-exact proof:** claim transition (this round) — see §28.2.
+- **Simultaneous-start race tests** (`RunConcurrent` gate in both PostgreSQL suites): no lock is held across a state change; they assert final-state invariants (single winner, exact sums, no orphans). The gate is harmless start coordination, not lock proof, and no held-lock claim is made — left unchanged deliberately.
+- **State-visibility poll** (promotion-visible-before-deactivation test, `Task.Delay(50)` inside a bounded DB-state poll): polls actual committed role state, sequential HTTP calls; adequate for its claim — unchanged.
+- Diagnostics/teardown uses of `pg_stat_activity` (`pg_terminate_backend` in fixture Dispose): not synchronization.
+
+### 28.2 The two legacy polls upgraded — FIXED AND TESTED (PostgreSQL)
+- **RecognitionAfterEndorsementCommit_UsesPostEndorsementPolicyState:** previously counted *any* ungranted `FOR UPDATE` waiter in the database. Now the worker opens and holds its scoped connection, captures `workerPid` from it, and the proof requires that exact PID executing `Policies … FOR UPDATE`, `holderPid ∈ pg_blocking_pids(workerPid)`, and an ungranted lock for the PID. Business assertions unchanged (post-endorsement premium 200,000 / amount 7,500, no stale read). First failure during development of the claim test (below) established that tuple waits are not reliably surfaced by `pg_blocking_pids` — the recognition wait is a policy tuple/transactionid wait and passed under the blocking-pids form; the claim test needed the tuple correlation.
+- **DemotionRacingClaimTransition_RevalidatesAfterTenantLock:** the transition executes inside the test server, so its backend cannot be pinned from the test thread without a production hook (deliberately not added). Proof is exact exclusion in the test's isolated per-test database: the poller connection is pinned (stable `assertPid`), and the proof requires **exactly one** candidate session — excluding holder and poller — executing `Tenants … FOR UPDATE` with an ungranted lock that is either a transactionid wait blocked by `holderPid` (`pg_blocking_pids`) or a tuple wait on `Tenants` correlated with the holder's granted lock. No other operation runs in the proof window (login/details completed before the lock; demotion occurs only after proof), so the unique candidate is the transition backend. Initial version requiring `pg_blocking_pids` for tuple waits failed live (candidates=0 while the tuple waiter was visible in activity) — that failure is what produced the tuple-correlation form. Assertions unchanged: redirect after revalidation refusal, claim still `Reported`, zero histories/audits.
+- Both: background worker threads, bounded 20s polling with PID/wait-event/blocking diagnostics, holder transactions disposed on every path, worker connections closed in `finally`.
+
+### 28.3 CI associations and evidence
+- Round 17: implementation `49147706356 ↔ 2a883945786b6dd7850800608350f4a4dfc9282e`; documentation `49148264118 ↔ 61fa4d16a31652f78493f459a2aaf039db2a8443` (both API-verified; §27).
+- Round 18: implementation `7f55c25f899b984bbce48a850064ba56be640881` → workflow **49154944963 ✅** (logs inspected: zero `warning CS` lines). Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final verification report (a commit cannot embed its own hash) and completion is claimed only on that green run.
+- Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**; PostgreSQL suites additionally re-run standalone (34 executions, reported separately, never added to the unique total); **0 compiler warnings** verified from complete local build output **and** complete CI log inspection (not a filtered local grep). Skipped: 0. Fresh-DB migrations (suites) and existing-DB upgrade (dev stack) verified; production build/provisioning/health/login/DataProtection green in CI.
+
+### Remaining limitations (round 18)
+Exact-PID proof now covers every in-process held-lock interleaving; the one HTTP interleaving uses exclusion-exact proof (unique candidate in an isolated database) because its backend is server-owned — stated plainly rather than overstated as pinned-PID. Simultaneous-start races prove final-state invariants, not specific interleavings (by design; no held-lock claim). Not tested: load/throughput contention, multi-instance deployment. No production-readiness/compliance claim.
+
 ### Remaining limitations (round 17)
 The exact-PID proof applies to the catalog helper; the older endorsement/demotion polls (rounds 11/14) still use activity-join waits without pinned-PID proof (documented lower-risk remainder). Concurrency is proven functionally on PostgreSQL, not load-tested. No production-readiness/compliance claim.
 
