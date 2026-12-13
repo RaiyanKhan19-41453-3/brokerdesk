@@ -1003,11 +1003,16 @@ public class PostgresHardeningTests : IDisposable
         while (DateTime.UtcNow < deadline && !transitionDone.IsSet)
         {
             // Candidate = session executing the Tenants FOR UPDATE with an ungranted lock that is
-            // either (a) a transactionid wait PostgreSQL reports as blocked by holderPid, or
-            // (b) a tuple wait on Tenants while the holder holds a granted Tenants/transactionid
-            // lock (tuple waits are not reliably surfaced by pg_blocking_pids).
+            // either (a) a transactionid wait PostgreSQL reports as blocked by holderPid
+            // (pg_blocking_pids — the operative branch; an instrumented run dumped the waiter's
+            // ungranted transactionid lock with xid = holder backend_xid and
+            // pg_blocking_pids(waiter) = {holderPid}), or (b) an ungranted tuple lock on Tenants
+            // whose exact lock identity (relation, page, tuple) matches a GRANTED tuple lock held
+            // by holderPid — same lock object, not merely any granted holder lock. Branch (b) is
+            // retained for the tuple-wait form observed once under load, where pg_blocking_pids
+            // does not surface the blocker; it never counts without the identity match.
             candidates = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(DISTINCT a.pid)::int AS \"Value\" FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.pid <> {assertPid} AND a.query LIKE '%\"Tenants\"%' AND a.query LIKE '%FOR UPDATE%' AND NOT l.granted AND ((l.locktype = 'transactionid' AND {holderPid} = ANY(pg_blocking_pids(a.pid))) OR (l.locktype = 'tuple' AND l.relation = '\"Tenants\"'::regclass AND EXISTS (SELECT 1 FROM pg_locks h WHERE h.pid = {holderPid} AND h.granted AND (h.locktype = 'transactionid' OR h.relation = '\"Tenants\"'::regclass))))")
+                $"SELECT COUNT(DISTINCT a.pid)::int AS \"Value\" FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.pid <> {assertPid} AND a.query LIKE '%\"Tenants\"%' AND a.query LIKE '%FOR UPDATE%' AND NOT l.granted AND ((l.locktype = 'transactionid' AND {holderPid} = ANY(pg_blocking_pids(a.pid))) OR (l.locktype = 'tuple' AND l.relation = '\"Tenants\"'::regclass AND EXISTS (SELECT 1 FROM pg_locks h WHERE h.pid = {holderPid} AND h.granted AND h.locktype = 'tuple' AND h.relation = l.relation AND h.page = l.page AND h.tuple = l.tuple)))")
                 .FirstAsync();
             if (candidates == 1) break;
             await Task.Delay(50);
