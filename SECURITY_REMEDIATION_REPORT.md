@@ -394,7 +394,7 @@ Round 11's issuance catch accepted *any* `DbUpdateException` and returned whatev
 ### 22.4 Round-12 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 112 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 20) · E2E 5 ✅ — **136 unique tests**; PostgreSQL suites additionally re-run standalone (28 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrade (dev stack restart on historical data) both verified this round
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49110418445 on `f8866ea` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 12)
 Read-only and non-financial write authorization still relies on the request-scoped handler snapshot plus service guards where implemented (documented per-operation in §21/§22); mid-request demotion interleavings for those surfaces are proven by held-lock tests for claims and by stale-session HTTP tests elsewhere, not by forced interleaving at every endpoint. No exactly-once, production-readiness, or compliance claim.
