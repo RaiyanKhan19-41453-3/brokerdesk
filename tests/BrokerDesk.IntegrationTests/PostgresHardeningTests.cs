@@ -462,47 +462,70 @@ public class PostgresHardeningTests : IDisposable
             EffectiveDateUtc = DateTime.UtcNow, CreatedByUserId = Ids.AgentAUserId
         });
         await endorseScope.Db.SaveChangesAsync();
+        var holderPid = await endorseScope.Db.Database.SqlQuery<int>(
+            $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
 
         // Recognition on a dedicated thread (no sync-context capture): must block on the policy lock.
+        // The worker pins its connection (opened and held on its scoped context) so recognition runs
+        // on that exact backend; workerPid is captured from the held-open connection.
         using var recognitionDone = new ManualResetEventSlim(false);
+        using var recognitionPidCaptured = new ManualResetEventSlim(false);
+        int? workerPid = null;
         CommissionEntry? principal = null;
         Exception? recognitionError = null;
         var recognitionThread = new Thread(() =>
         {
+            AppDbContext? workerDb = null;
             try
             {
                 var s = TenantScope();
+                workerDb = s.Db;
+                workerDb.Database.OpenConnectionAsync().GetAwaiter().GetResult();
+                workerPid = workerDb.Database.SqlQuery<int>(
+                    $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync().GetAwaiter().GetResult();
+                recognitionPidCaptured.Set();
                 var payment = s.Db.Payments.FirstAsync(p => p.Id == p1.Id).GetAwaiter().GetResult();
                 principal = s.Commissions.RecognizeForPaymentAsync(payment).GetAwaiter().GetResult();
             }
             catch (Exception ex) { recognitionError = ex; }
-            finally { recognitionDone.Set(); }
+            finally
+            {
+                try { workerDb?.Database.CloseConnectionAsync().GetAwaiter().GetResult(); }
+                catch { /* best-effort connection cleanup */ }
+                recognitionPidCaptured.Set();
+                recognitionDone.Set();
+            }
         });
+        recognitionThread.IsBackground = true;
         recognitionThread.Start();
+        Assert.True(recognitionPidCaptured.Wait(TimeSpan.FromSeconds(10)),
+            $"Recognition worker never pinned/captured its backend PID (error={recognitionError?.Message}).");
 
-        // Deterministic coordination: wait until PostgreSQL reports OUR database's tuple-lock waiter.
-        var assertDb = await AdminDbAsync();
+        // Exact proof for THAT worker backend: executing the Policies FOR UPDATE, blocked by the
+        // endorsement holder, holding an ungranted policy/transactionid lock.
+        await using var assertDb = await AdminDbAsync();
         var deadline = DateTime.UtcNow.AddSeconds(20);
         var waiting = 0;
-        while (DateTime.UtcNow < deadline)
+        string? diagnostic = null;
+        while (workerPid.HasValue && DateTime.UtcNow < deadline && !recognitionDone.IsSet)
         {
-            if (recognitionDone.IsSet) break;
             waiting = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName} AND a.query LIKE '%FOR UPDATE%'")
+                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid WHERE a.pid = {workerPid.Value} AND a.datname = {_databaseName} AND a.query LIKE '%\"Policies\"%' AND a.query LIKE '%FOR UPDATE%' AND {holderPid} = ANY(pg_blocking_pids(a.pid)) AND NOT l.granted AND (l.locktype = 'transactionid' OR l.relation = '\"Policies\"'::regclass)")
                 .FirstAsync();
             if (waiting >= 1) break;
             await Task.Delay(50);
         }
-        var activity = string.Empty;
-        if (waiting < 1)
+        if (waiting < 1 && workerPid.HasValue)
         {
-            var rows = await assertDb.Database.SqlQuery<string>(
-                $"SELECT COALESCE(state,'') || '|' || COALESCE(wait_event_type,'') || '|' || COALESCE(wait_event,'') || '|' || left(query, 60) AS \"Value\" FROM pg_stat_activity WHERE datname = {_databaseName} AND pid <> pg_backend_pid()")
-                .ToListAsync();
-            activity = string.Join(" ;; ", rows);
+            var activity = await assertDb.Database.SqlQuery<string>(
+                $"SELECT COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || left(a.query, 100) AS \"Value\" FROM pg_stat_activity a WHERE a.pid = {workerPid.Value}")
+                .FirstOrDefaultAsync();
+            var blocking = await assertDb.Database.SqlQuery<string>(
+                $"SELECT pg_blocking_pids({workerPid.Value})::text AS \"Value\"").FirstOrDefaultAsync();
+            diagnostic = $"holderPid={holderPid}, workerPid={workerPid.Value}, workerActivity=[{activity}], pg_blocking_pids(worker)=[{blocking}]";
         }
         Assert.True(waiting >= 1,
-            $"Recognition did not block on the policy lock held by the endorsement transaction (waiting={waiting}, done={recognitionDone.IsSet}, error={recognitionError?.Message}, activity=[{activity}]).");
+            $"Exact recognition worker was not proven blocked by the endorsement holder (waiting={waiting}, workerPid={workerPid}, done={recognitionDone.IsSet}, error={recognitionError?.Message}, {diagnostic}).");
 
         await endorseTx.CommitAsync(); // endorsement commits first; recognition now reads new state
         Assert.True(recognitionDone.Wait(TimeSpan.FromSeconds(30)), "Recognition did not complete after endorsement commit.");
@@ -938,6 +961,8 @@ public class PostgresHardeningTests : IDisposable
         var lockScope = TenantScope();
         await using var lockTx = lockScope.Db.BeginTransaction();
         await lockScope.Db.LockTenantRowAsync(Ids.TenantA);
+        var holderPid = await lockScope.Db.Database.SqlQuery<int>(
+            $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
 
         using var transitionDone = new ManualResetEventSlim(false);
         System.Net.HttpStatusCode? transitionStatus = null;
@@ -957,21 +982,45 @@ public class PostgresHardeningTests : IDisposable
             catch (Exception ex) { transitionError = ex; }
             finally { transitionDone.Set(); }
         });
+        thread.IsBackground = true;
         thread.Start();
 
-        // Wait until the transition transaction is provably waiting (any ungranted lock in our DB).
-        var assertDb = await AdminDbAsync();
+        // The transition runs inside the test server, so its backend cannot be pinned from here
+        // (and no production test hook will be added for this). Proof is by exact exclusion in this
+        // test's isolated database: poll until there is EXACTLY ONE session — excluding holder and
+        // poller backends — that PostgreSQL reports as blocked by holderPid while executing the
+        // Tenants FOR UPDATE with an ungranted lock. No other operation is started in the window
+        // (login/details completed before the lock; demotion happens only after this proof), so
+        // that unique candidate can only be the transition request's backend.
+        await using var assertDb = await AdminDbAsync();
+        // Pin the poller connection so assertPid stays the excluded backend for every poll query.
+        await assertDb.Database.OpenConnectionAsync();
+        var assertPid = await assertDb.Database.SqlQuery<int>(
+            $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
         var deadline = DateTime.UtcNow.AddSeconds(20);
-        var waiting = 0;
+        var candidates = 0;
+        string? diagnostic = null;
         while (DateTime.UtcNow < deadline && !transitionDone.IsSet)
         {
-            waiting = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = {_databaseName} AND a.query LIKE '%FOR UPDATE%'")
+            // Candidate = session executing the Tenants FOR UPDATE with an ungranted lock that is
+            // either (a) a transactionid wait PostgreSQL reports as blocked by holderPid, or
+            // (b) a tuple wait on Tenants while the holder holds a granted Tenants/transactionid
+            // lock (tuple waits are not reliably surfaced by pg_blocking_pids).
+            candidates = await assertDb.Database.SqlQuery<int>(
+                $"SELECT COUNT(DISTINCT a.pid)::int AS \"Value\" FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.pid <> {assertPid} AND a.query LIKE '%\"Tenants\"%' AND a.query LIKE '%FOR UPDATE%' AND NOT l.granted AND ((l.locktype = 'transactionid' AND {holderPid} = ANY(pg_blocking_pids(a.pid))) OR (l.locktype = 'tuple' AND l.relation = '\"Tenants\"'::regclass AND EXISTS (SELECT 1 FROM pg_locks h WHERE h.pid = {holderPid} AND h.granted AND (h.locktype = 'transactionid' OR h.relation = '\"Tenants\"'::regclass))))")
                 .FirstAsync();
-            if (waiting >= 1) break;
+            if (candidates == 1) break;
             await Task.Delay(50);
         }
-        Assert.True(waiting >= 1, $"Transition did not block on the held tenant lock (waiting={waiting}, done={transitionDone.IsSet}, error={transitionError?.Message}).");
+        if (candidates != 1)
+        {
+            var rows = await assertDb.Database.SqlQuery<string>(
+                $"SELECT a.pid || '|' || COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || pg_blocking_pids(a.pid)::text || '|' || left(a.query, 100) AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> {assertPid}")
+                .ToListAsync();
+            diagnostic = $"holderPid={holderPid}, assertPid={assertPid}, activity=[{string.Join(" ;; ", rows)}]";
+        }
+        Assert.True(candidates == 1,
+            $"Transition was not proven as the unique session blocked by the held tenant lock (candidates={candidates}, done={transitionDone.IsSet}, error={transitionError?.Message}, {diagnostic}).");
 
         // Demote the officer in the database (commits independently; role rows are not tenant-locked).
         using (var scope = Factory.Services.CreateScope())
