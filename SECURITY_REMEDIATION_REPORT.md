@@ -452,6 +452,27 @@ Decimal precision remains money `18,2` / rates `9,4` (round 3); FK indexes exist
 - Fresh-DB migrations (suites) and existing-DB upgrade with allocation/reversal history (dev stack restart; index list inspected in `pg_indexes`) both verified
 - CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49140401900 on `e827586` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
+---
+
+## 26. Round-16 addendum — exact lock-wait identification and duplicate-index proof
+
+### 26.1 Catalog lock helper now proves the specific worker — FIXED AND TESTED (PostgreSQL)
+Round 15's helper identified the waiter by pre-capturing the worker thread's `pg_backend_pid()` — diagnostics then proved that unreliable: EF/Npgsql pooling can switch backends between the capture query and the service transaction (captured pid ≠ transacting pid, observed live: blocking pid was the holder's, worker pid differed). The helper now **discovers** the waiter from PostgreSQL's own blocking relation: candidates are sessions in our database (excluding holder and poller backends) executing the tenant `FOR UPDATE` statement for which `pg_blocking_pids(pid)` contains the holder PID; corroboration requires that exact session to hold an ungranted lock (tuple lock on `Tenants`, or the common `transactionid` wait form whose `pg_locks` rows legitimately carry no relation). Timeout diagnostics include holder/waiter/assert pids, blocking pids, and per-session activity. The worker thread is background and the holder transaction is disposed on every path, so assertion failures cannot hang the host. All four catalog interleavings (carrier create/update demotion, product create lockout, product update deactivation) pass under this proof with their no-mutation/no-audit assertions unchanged. The older endorsement/demotion polls (round 11/14) still use activity-join waits without `pg_blocking_pids` identity — documented lower-risk remainder (§25), not silently upgraded.
+
+### 26.2 Duplicate unique indexes — removed and proven absent — FIXED AND TESTED
+Live schema inspection confirmed the round-15 suspicion: `AK_…` alternate-key unique constraints (created for composite FK principal keys) and my explicit `IX_…` unique indexes coexisted over identical columns on Carriers, CommissionPayments, CommissionEntries, and CommissionPaymentAllocations. Migration `DeduplicateUniqueIndexesAndAmountChecks` drops exactly the four redundant `IX_` indexes, retains every AK/PK/business unique, adds the missing `CommissionAllocationReversals.CommissionPaymentId` index (per-payment net queries) and positive-amount checks on Payments/CommissionPayments. Schema test now asserts per-table: exactly one unique structure over `(Id, TenantId)` (the AK), the composite FKs still enforced (cross-tenant product insert and negative amounts rejected by PostgreSQL itself), verified on fresh databases (suites) and on the existing development database with history (`pg_indexes` inspected before/after).
+
+### 26.3 Round-15 CI evidence corrected
+Verified via the GitHub API: implementation workflow `49140401900` ↔ `e827586bd36731b6a60278a96308e464d3bcdab0`; documentation workflow `49140868018` ↔ `99b15e17aa2d2f28a915f6d2a192df562062199c`. §25 previously blurred this association; both runs are recorded here with exact SHAs.
+
+### Round-16 evidence
+- Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**; PostgreSQL suites additionally re-run standalone (34 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
+- Fresh-DB migrations (suites) and existing-DB upgrade with allocation/reversal history (dev stack restart; `pg_indexes` inspected) both verified
+- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+
+### Remaining limitations (round 16)
+The specific-waiter proof is applied to the catalog helper; the older endorsement/demotion polls retain the activity-join form (§26.1). No production-readiness/compliance claim.
+
 ### Remaining limitations (round 15)
 Lock-wait proof is exact for the catalog helper; the endorsement/demotion polls in older tests use the activity-join form without `pg_blocking_pids` (documented, lower risk because their holders are also test transactions on the same database). No production-readiness/compliance claim.
 

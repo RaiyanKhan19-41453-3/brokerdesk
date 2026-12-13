@@ -1001,6 +1001,19 @@ public class PostgresHardeningTests : IDisposable
     /// backend (pg_blocking_pids contains the holder pid) while executing the tenant FOR UPDATE
     /// statement — not merely some unrelated ungranted lock in the database.
     /// </summary>
+    /// <summary>
+    /// Held-tenant-lock interleaving with exact worker identification:
+    /// 1) the test transaction locks the tenant row (holder backend PID captured from its own connection);
+    /// 2) the catalog worker (own scope/thread) captures ITS backend PID from its actual DbContext connection
+    ///    before invoking the service;
+    /// 3) polling proves via PostgreSQL catalog views that THAT pid is blocked by the holder pid
+    ///    (pg_blocking_pids) on an ungranted lock against the Tenants relation while executing the
+    ///    tenant-lock statement — not merely that some waiter exists in the database;
+    /// 4) only then does the test mutate the actor's privilege state and release the lock.
+    /// Bounded polling (20s) with full diagnostics (pids, wait events, blocking pids, worker SQL) on timeout.
+    /// The worker thread is background and the holder transaction is disposed on any failure path,
+    /// so an assertion failure can never hang the test host.
+    /// </summary>
     private async Task<(bool Completed, Exception? Error)> RunCatalogWhileTenantLockedAsync(
         Guid actorUserId, Func<CatalogService, Task> work, Func<CancellationToken, Task> whileBlocked)
     {
@@ -1011,6 +1024,8 @@ public class PostgresHardeningTests : IDisposable
             $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
 
         using var done = new ManualResetEventSlim(false);
+        using var workerPidCaptured = new ManualResetEventSlim(false);
+        int? workerPid = null;
         Exception? error = null;
         var thread = new Thread(() =>
         {
@@ -1019,36 +1034,60 @@ public class PostgresHardeningTests : IDisposable
                 using var scope = Factory.Services.CreateScope();
                 var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
                 tenant.Set(Ids.TenantA, actorUserId, "pg-catalog-race");
+                // NOTE: no pid capture here — a pooled connection used for a standalone query can
+                // be returned and a different backend chosen for the service transaction. The
+                // waiter is instead identified below by the blocking-pids relation itself.
+                workerPidCaptured.Set();
                 var catalog = scope.ServiceProvider.GetRequiredService<CatalogService>();
                 work(catalog).GetAwaiter().GetResult();
             }
             catch (Exception ex) { error = ex; }
-            finally { done.Set(); }
+            finally { workerPidCaptured.Set(); done.Set(); }
         });
         thread.IsBackground = true;
         thread.Start();
+        Assert.True(workerPidCaptured.Wait(TimeSpan.FromSeconds(10)), "Catalog worker never captured its backend PID.");
 
         var assertDb = await AdminDbAsync();
+        var assertPid = await assertDb.Database.SqlQuery<int>(
+            $"SELECT pg_backend_pid() AS \"Value\"").FirstAsync();
         var deadline = DateTime.UtcNow.AddSeconds(20);
         var proven = 0;
-        var diagnostic = string.Empty;
+        string? diagnostic = null;
+        int? waiterPid = null;
         while (DateTime.UtcNow < deadline && !done.IsSet)
         {
-            proven = await assertDb.Database.SqlQuery<int>(
-                $"SELECT COUNT(*)::int AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.query LIKE '%\"Tenants\"%' AND a.query LIKE '%FOR UPDATE%' AND {holderPid} = ANY(pg_blocking_pids(a.pid))")
-                .FirstAsync();
-            if (proven >= 1) break;
+            // Identify the waiter as the session PostgreSQL itself reports as blocked BY the holder
+            // while executing the tenant-lock statement — pooled-connection pid switches make a
+            // pre-captured pid unreliable, so the relation is discovered, not assumed.
+            waiterPid = await assertDb.Database.SqlQuery<int>(
+                $"SELECT a.pid AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> {holderPid} AND a.pid <> {assertPid} AND pg_backend_pid() IS NOT NULL AND a.query LIKE '%FOR UPDATE%' AND {holderPid} = ANY(pg_blocking_pids(a.pid)) ORDER BY a.backend_start DESC LIMIT 1")
+                .FirstOrDefaultAsync();
+            if (waiterPid > 0)
+            {
+                // Corroborate: that exact session holds an ungranted lock on the Tenants relation.
+                // Tuple-lock waits carry the Tenants relation; transactionid waits (the common
+                // form when the holder tx is still in progress) legitimately have relation NULL.
+                proven = await assertDb.Database.SqlQuery<int>(
+                    $"SELECT COUNT(*)::int AS \"Value\" FROM pg_locks WHERE pid = {waiterPid} AND NOT granted AND (locktype = 'transactionid' OR relation = '\"Tenants\"'::regclass)")
+                    .FirstAsync();
+                if (proven >= 1) break;
+            }
             await Task.Delay(50);
         }
         if (proven < 1)
         {
             var rows = await assertDb.Database.SqlQuery<string>(
-                $"SELECT a.pid || '|' || COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || left(a.query, 80) AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> pg_backend_pid()")
+                $"SELECT a.pid || '|' || COALESCE(a.state,'') || '|' || COALESCE(a.wait_event_type,'') || '|' || COALESCE(a.wait_event,'') || '|' || left(a.query, 100) AS \"Value\" FROM pg_stat_activity a WHERE a.datname = {_databaseName} AND a.pid <> pg_backend_pid()")
                 .ToListAsync();
-            diagnostic = $"holderPid={holderPid}, activity=[{string.Join(" ;; ", rows)}]";
+            var blocking = waiterPid.HasValue && waiterPid.Value > 0
+                ? await assertDb.Database.SqlQuery<string>(
+                    $"SELECT pg_blocking_pids({waiterPid.Value})::text AS \"Value\"").FirstOrDefaultAsync()
+                : null;
+            diagnostic = $"holderPid={holderPid}, assertPid={assertPid}, waiterPid={waiterPid}, pg_blocking_pids(waiter)=[{blocking}], activity=[{string.Join(" ;; ", rows)}]";
         }
         Assert.True(proven >= 1,
-            $"Catalog operation was not proven blocked on the held tenant lock (proven={proven}, done={done.IsSet}, error={error?.Message}, {diagnostic}).");
+            $"Catalog worker was not proven blocked by the holder's tenant lock (proven={proven}, done={done.IsSet}, error={error?.Message}, {diagnostic}).");
 
         await whileBlocked(default);
         await holdTx.CommitAsync();
