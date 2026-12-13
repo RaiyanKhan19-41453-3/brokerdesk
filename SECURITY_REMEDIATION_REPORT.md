@@ -450,7 +450,7 @@ Decimal precision remains money `18,2` / rates `9,4` (round 3); FK indexes exist
 ### Round-15 evidence
 - Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**; PostgreSQL suites additionally re-run standalone (34 executions, reported separately, not added to unique counts); **0 warnings** verified from build output
 - Fresh-DB migrations (suites) and existing-DB upgrade with allocation/reversal history (dev stack restart; index list inspected in `pg_indexes`) both verified
-- CI: see §10 update in the follow-up documentation commit (must be green on the exact final SHA)
+- CI: **GREEN** — https://github.com/RaiyanKhan19-41453-3/brokerdesk/actions/runs/49140401900 on `e827586` (all steps incl. PostgreSQL smoke/concurrency/hardening and production provisioning smoke). This documentation commit re-runs the workflow; completion is claimed only on that final green run.
 
 ### Remaining limitations (round 15)
 Lock-wait proof is exact for the catalog helper; the endorsement/demotion polls in older tests use the activity-join form without `pg_blocking_pids` (documented, lower risk because their holders are also test transactions on the same database). No production-readiness/compliance claim.
