@@ -615,6 +615,26 @@ No sleeps-as-proof: a `sha256sum` stub parks the backup process deterministicall
 - Platform assumptions (documented, fail-closed): Linux x86_64/aarch64, `perl` present, staging and destination on the same filesystem (true by construction). Application-level recovery remains unproven by archive verification (§32), unchanged.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 34. Round-24 addendum — end-to-end disaster recovery proven; production-only retry defect found and fixed
+
+Baseline verified: HEAD `b5988c5262f524de9562c2fe8000786904c9f089`, clean tree.
+
+### 34.1 P1 defect discovered by the recovery audit — FIXED AND TESTED
+The first real end-to-end drill (production image, real UI flows) failed at customer creation with HTTP 500: `NpgsqlRetryingExecutionStrategy does not support user-initiated transactions`, thrown from `FinanceActorGuardCore`'s actor-reload query inside `CustomerService.CreateAsync`'s explicit transaction. Root cause: `Program.cs` registered `EnableRetryOnFailure(5)`; EF Core's retrying strategy refuses user-initiated transactions, and the service layer uses explicit transactions (tenant lock → actor revalidation → mutation) throughout — so in Production every such flow (customer/catalog/financial mutations) would 500 on first query. All test factories register Npgsql **without** retry, which is exactly why rounds of green suites never caught it. Fix: registration removed with an in-code rationale (safe retry requires wrapping units of work in `CreateExecutionStrategy().ExecuteAsync` — a deliberate future refactor; a flag flip is not equivalent). Regression test `ProdRegistration_ExplicitTransactionQuery_DoesNotThrowRetryStrategy` uses the **real production registration** against fresh PostgreSQL (explicit transaction + query); mutation-checked: restoring the flag makes it fail with the exact production exception, the fix makes it pass.
+
+### 34.2 End-to-end recovery drill — VERIFIED (local + CI)
+New `scripts/e2e-recovery-verify.sh` (disposable compose stacks, trap-cleaned): fresh prod stack → provision platform admin via CLI → create agency/owner and customer through the real UI → upload a document through the app and download it back byte-identical → real `prod-backup.sh` → `prod-restore-verify.sh` → **destroy stack A including volumes** → fresh empty stack B (control: pre-disaster auth cookie correctly rejected with redirect) → restore DB + documents + DataProtection volumes (root extraction preserving UID-1000 ownership) → **same pre-disaster cookie accepted** (DataProtection keys genuinely transplant-restored into a fresh container), fresh login works, customer page lists the document, download is byte-identical, DB rows present (`Tenants=1, Documents=1`). The drill runs in CI as its own step and passed there (run 49272010915). Harness notes: Secure auth cookies are replayed via explicit Cookie headers over loopback http (documented in-script); registration parity (test factories vs production) is now covered by the §34.1 regression test. Audit findings otherwise: no custom PostgreSQL extensions are used (fresh `postgres:16-alpine` restore needs none); external state that must be supplied on recovery is exactly the host `.env` (DB credentials must match the fresh cluster's bootstrap user/password), proxy/TLS and SMTP configuration — all documented in the runbook.
+
+### 34.3 Evidence
+- Implementation commit `2611ac2e4f67f48140b112ef7c733d703e9c2da8` ↔ workflow **49272010915 ✅** (CI logs inspected: E2E recovery step verified line present; zero `warning CS` lines).
+- Local (Docker): unit 19 ✅ · integration/regression 155 ✅ · E2E 5 ✅ — **179 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions, separately reported; **0 compiler warnings**. Backup/restore failure-injection suites (25) and production-hardening suites pass within the totals above; prod image build + provisioning smoke green in CI.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 24)
+Recovery is proven for the documented single-instance topology with operator-supplied `.env`/proxy/SMTP configuration; DB role passwords are not restored by dumps (fresh cluster bootstrap must align with the supplied connection string — runbook §10). Volume extraction must preserve ownership (root tar, documented). Backups remain near-atomic in capture time across artifacts. No HA/multi-instance recovery is claimed.
+
 ### Remaining limitations (round 23)
 `renameat2` availability is platform-dependent (documented fail-closed behaviour rather than silent fallback to racy `mv`); `kill -9` may orphan hidden staging directories; backups remain on-host unless the operator wires replication. No production-readiness or application-recovery claim is made.
 

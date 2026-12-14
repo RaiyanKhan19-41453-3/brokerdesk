@@ -201,14 +201,25 @@ verify. Prune old `brokerdesk-*` set directories only after a newer set has pass
    directories older than your longest plausible backup window.
 3. **Real restore:** stop the web service, drop/recreate the production database, restore the
    dump with `pg_restore`, restore the `documents` and `dataprotection` volume contents from the
-   same backup set, then start the web service and check `/health` + sign-in.
-4. **Consistency:** artifacts in one set are captured minutes apart, not atomically. A document
+   same backup set, then start the web service and check `/health` + sign-in. Extract the volume
+   archives **as root preserving ownership** (e.g. `docker run --rm -v <vol>:/dst -v <setdir>:/src:ro
+   alpine sh -c 'tar xzf /src/documents-*.tgz -C /dst'`): the app runs as UID 1000, and archives
+   extracted as an unprivileged user can leave DataProtection key files unreadable by the app
+   (600, wrong owner), which breaks sessions/antiforgery after restart.
+4. **End-to-end drill (automated):** `scripts/e2e-recovery-verify.sh` performs the whole
+   disaster scenario against disposable stacks — fresh stack, provisioned admin, agency/customer
+   created through the UI, document uploaded through the app, real backup + archive verification,
+   complete destruction (containers + volumes), fresh empty stack (pre-disaster cookie correctly
+   rejected), restore, then acceptance of the *same* pre-disaster cookie, fresh login, and a
+   byte-identical document download. It runs in CI on every push. This is the application-level
+   recovery evidence; archive-level checks alone (step 1) do not prove it.
+5. **Consistency:** artifacts in one set are captured minutes apart, not atomically. A document
    uploaded mid-backup may exist as a file without a DB row (orphan, harmless) or a DB row without
    a file (download fails for that document). Prefer restoring all artifacts from the same set;
    reconcile orphans manually if needed. Accidental-deletion recovery depends solely on backup
    age — there is no soft-delete/recycle bin for documents beyond financial-record retention in
    the DB.
-5. After restore, rotate nothing by default, but re-check SMTP and proxy settings, then run the
+6. After restore, rotate nothing by default, but re-check SMTP and proxy settings, then run the
    full test suites against the restored stack if it is staging.
 
 ## 11. Upgrade procedure
