@@ -136,6 +136,13 @@ Logs go to stdout (`docker compose logs` / orchestrator log collection). Operato
 - Request failures generally surface as 5xx + framework logs; EF command logging is Warning-level
   in Production (no SQL values at Information).
 
+Restrict `/health` at the proxy to your monitoring source IPs — it is unauthenticated and
+reports database/storage readiness to anyone who can reach it. Log lines emitted during a request
+carry a scope with `RequestId` (ASP.NET trace id) and `TenantId` (agency GUID, `-` when anonymous);
+the exception handler's own log line sits outside that scope but still carries ASP.NET's built-in
+RequestId scope. No passwords, tokens, cookies, connection strings or document contents are logged
+(EF sensitive-data logging is off; parameters render redacted).
+
 Alert on: `/health` non-200 for >2 minutes, repeated background-cycle failures, notification
 failures trending up, container restarts (`docker inspect` restart count), disk usage of the
 three volumes. No metrics/tracing platform is bundled; scrape logs + health externally.
@@ -258,6 +265,10 @@ verify. Prune old `brokerdesk-*` set directories only after a newer set has pass
 - Backup/restore across artifacts is near-atomic, not transactional (§10.3).
 - No jurisdiction-specific tax/compliance rules are implemented or claimed; demo rating/tax
   defaults must be legally configured before handling real customer data.
+- No EF transient-retry is applied to database commands (Round 24): EF's retrying execution
+  strategy cannot wrap the explicit transactions the services use, so transient DB failures
+  surface as errors/5xx for restart-and-retry at the infrastructure level. Do not re-add
+  `EnableRetryOnFailure` without wrapping units of work in an execution strategy.
 - `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
   passwords) must never be used in a Production deployment; startup now refuses demo seeding in
   Production, but `ASPNETCORE_ENVIRONMENT=Development` in production would bypass several

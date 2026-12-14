@@ -632,6 +632,37 @@ New `scripts/e2e-recovery-verify.sh` (disposable compose stacks, trap-cleaned): 
 - Local (Docker): unit 19 ✅ · integration/regression 155 ✅ · E2E 5 ✅ — **179 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions, separately reported; **0 compiler warnings**. Backup/restore failure-injection suites (25) and production-hardening suites pass within the totals above; prod image build + provisioning smoke green in CI.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 35. Round-25 addendum — final production audit: classifications and evidence
+
+Baseline verified: HEAD `6cf010472b72279077d7394ebb166fe577ea923c` = remote `main`, clean tree. All findings below were verified against code or exercised live against the dev/production images; nothing here is inferred from configuration alone where a probe was practical.
+
+### 35.1 Classified findings
+**P0 (critical; deployment must not proceed): none verified.** No exploitable tenant-isolation, authentication-bypass, or data-loss defect was demonstrated in this round's probes or the existing regression suites.
+
+**P1 (high; resolve before real customer data): no remaining code defects; deployment prerequisites remain.** The Round-24 retry-strategy defect is fixed with a production-registration regression test. What still gates real data is operational, documented in runbook §2 as mandatory: TLS-terminating proxy with forwarded headers correctly configured and verified, upload malware scanning (explicitly absent — signature checks are not AV), scheduled + restore-verified backups with off-host copies, restrictive `/health` exposure at the proxy, and legally reviewed tax/rating configuration (demo defaults are placeholders). These are prerequisites an operator must evidence in their environment; the codebase cannot supply them.
+
+**P2 (medium; fix before general availability):**
+- *Log correlation (fixed this round):* request logs carried ASP.NET's built-in RequestId scope but no tenant correlation, and scoped console output was off. `Program.cs` now opens a `RequestId`+`TenantId` log scope after tenant resolution and console scopes are included; verified by capturing-provider test (EF command logs inside an authenticated request carry `TenantId=<agency>`) and in container logs. The exception handler's own line sits outside the custom scope (still carrying the built-in RequestId) — stated in runbook §8.
+- *Concurrent migrations:* startup auto-migration is safe only under the documented single-instance constraint (a second replica could race EF's migrator). Mitigation is topological (runbook §1/§4), not code — classified P2 deployment constraint.
+- *`.env.example` footgun (fixed):* the example file shipped a known DB password value and omitted required production variables (`ALLOWED_HOSTS`, forwarded-proxy settings). It now warns explicitly and lists them.
+
+**P3 (low / documented limitations, verified present, no code change justified this round):** unbounded list endpoints (customer search, commission entry/statement lists, dashboard in-memory aggregation over tenant-sized sets — `NumberService` max-suffix scans are one-time initialisations only); document download materialises the (≤10 MB-capped) file in memory; floating base-image tags (`postgres:16-alpine`, `aspnet:10.0` — patch movement on rebuild is intentional but should be pinned by digest for change-controlled deployments); one DB role serves app + provisioning CLI; per-instance auth rate limiting; `/health` unauthenticated (restrict at proxy — documented); no metrics/tracing beyond logs + health.
+
+### 35.2 Live audit evidence (this round)
+- Inspected: Dockerfile/compose, startup + provisioning, auth/authorization (all controllers/services/background job paths), document lifecycle, financial services, backup/restore scripts, CI workflow (incl. the new E2E recovery step).
+- Probes on the running stack: anonymous protected route → 302 to login; customer portal policy belonging to another customer → **404** (both directions tried); staff policy route as customer → redirect; auth rate limiting → **429** after the fixed window (live, dev stack); password-reset anti-enumeration message verified in code and behaviour; `/health` = `Healthy` with DB+storage checks.
+- Dependencies: `dotnet list package --vulnerable --include-transitive` — **no vulnerable packages** in all 8 projects.
+
+### 35.3 Evidence
+- Implementation commit `ef4da09af9be458e0e1179cb633acd71af737623` ↔ workflow **49277352484 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 156 ✅ · E2E 5 ✅ — **180 unique tests**, 0 skipped; PostgreSQL suites additionally re-run standalone (34 executions, separately reported); **0 compiler warnings**; production image build + provisioning smoke + E2E recovery drill green in CI (verified in run logs).
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 25)
+As classified in §35.1: deployment prerequisites (TLS/proxy operations, malware scanning, scheduled off-host restore-tested backups, legal/tax configuration) remain operator obligations; single-instance topology; at-least-once email; P3 scaling items. **Overall verdict: controlled staging only** — the codebase is hardened and recovery-proven, but real-customer-data deployment remains gated on the §35.1 P1 prerequisites being evidenced in the target environment. No production-readiness or compliance claim is made.
+
 ### Remaining limitations (round 24)
 Recovery is proven for the documented single-instance topology with operator-supplied `.env`/proxy/SMTP configuration; DB role passwords are not restored by dumps (fresh cluster bootstrap must align with the supplied connection string — runbook §10). Volume extraction must preserve ownership (root tar, documented). Backups remain near-atomic in capture time across artifacts. No HA/multi-instance recovery is claimed.
 
