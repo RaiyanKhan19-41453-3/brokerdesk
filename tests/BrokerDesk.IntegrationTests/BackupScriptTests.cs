@@ -40,7 +40,20 @@ public class BackupScriptTests
             WriteExec(Path.Combine(FakeBin, "sha256sum"), """
                 #!/usr/bin/env bash
                 if [ "${FAKE_FAIL_STAGE:-}" = "manifest" ]; then echo "fake sha256sum failure" >&2; exit 1; fi
+                if [ -n "${FAKE_PAUSE_AT_MANIFEST:-}" ]; then
+                  c=0; [ -f "$FAKE_COUNTER" ] && c=$(cat "$FAKE_COUNTER")
+                  c=$((c+1)); echo "$c" > "$FAKE_COUNTER"
+                  if [ "$c" -ge 3 ]; then
+                    touch "$FAKE_READY"
+                    for i in $(seq 1 600); do [ -f "$FAKE_GO" ] && break; sleep 0.05; done
+                  fi
+                fi
                 exec /bin/sha256sum "$@"
+                """);
+            WriteExec(Path.Combine(FakeBin, "perl"), """
+                #!/usr/bin/env bash
+                if [ "${FAKE_FAIL_STAGE:-}" = "publish" ]; then echo "fake publish failure" >&2; exit 1; fi
+                exec /usr/bin/perl "$@"
                 """);
             WriteExec(Path.Combine(FakeBin, "mv"), """
                 #!/usr/bin/env bash
@@ -74,7 +87,7 @@ public class BackupScriptTests
                     | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
         }
 
-        public async Task<(int Exit, string Output)> RunAsync(string scriptRel, string failStage = "",
+        public (Process Proc, Task<string> Output) StartRun(string scriptRel, string failStage = "",
             Dictionary<string, string?>? envExtra = null, string? arg = null)
         {
             var psi = new ProcessStartInfo("bash", $"\"{Path.Combine(RepoRoot, scriptRel)}\"" + (arg is null ? "" : $" \"{arg}\""))
@@ -101,13 +114,23 @@ public class BackupScriptTests
                     if (v is null) env.Remove(k); else env[k] = v;
                 }
             }
-            using var proc = Process.Start(psi)!;
+            var proc = Process.Start(psi)!;
+            var output = Task.WhenAll(proc.StandardOutput.ReadToEndAsync(), proc.StandardError.ReadToEndAsync())
+                .ContinueWith(t => string.Concat(t.Result));
+            return (proc, output);
+        }
+
+        public async Task<(int Exit, string Output)> RunAsync(string scriptRel, string failStage = "",
+            Dictionary<string, string?>? envExtra = null, string? arg = null)
+        {
+            var (proc, outputTask) = StartRun(scriptRel, failStage, envExtra, arg);
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            var stdout = proc.StandardOutput.ReadToEndAsync(cts.Token);
-            var stderr = proc.StandardError.ReadToEndAsync(cts.Token);
             try { await proc.WaitForExitAsync(cts.Token); }
             catch (OperationCanceledException) { proc.Kill(true); throw; }
-            return (proc.ExitCode, await stdout + await stderr);
+            var output = await outputTask;
+            var exitCode = proc.ExitCode;
+            proc.Dispose();
+            return (exitCode, output);
         }
 
         public List<DirectoryInfo> FinalSets() => new DirectoryInfo(Backups).GetDirectories("brokerdesk-*")
@@ -418,5 +441,73 @@ public class BackupScriptTests
         var (exit, output) = await fx.RunAsync("scripts/prod-restore-verify.sh", arg: clone.FullName);
         Assert.NotEqual(0, exit);
         Assert.Contains("unexpected", output);
+    }
+
+    [Fact]
+    public async Task PublishRace_CompetitorCreatesDestinationFirst_BackupFailsSafely()
+    {
+        using var fx = new Fixture();
+        var counter = Path.Combine(fx.Root, "counter"); var ready = Path.Combine(fx.Root, "ready"); var go = Path.Combine(fx.Root, "go");
+        var (proc, outputTask) = fx.StartRun("scripts/prod-backup.sh", envExtra: new()
+        {
+            ["FAKE_PAUSE_AT_MANIFEST"] = "1", ["FAKE_COUNTER"] = counter, ["FAKE_READY"] = ready, ["FAKE_GO"] = go
+        });
+        // Deterministic sync: the backup is paused inside manifest generation (after staging +
+        // validation, before publication). Create the intended destination competing-side now.
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!File.Exists(ready) && DateTime.UtcNow < deadline) await Task.Delay(25);
+        Assert.True(File.Exists(ready), "backup never reached the pre-publication pause point");
+        var competitor = Directory.CreateDirectory(Path.Combine(fx.Backups, $"brokerdesk-{FixedTs}"));
+        var sentinel = Path.Combine(competitor.FullName, "sentinel.txt");
+        await File.WriteAllTextAsync(sentinel, "competitor-do-not-touch");
+        await File.WriteAllTextAsync(go, "go");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await proc.WaitForExitAsync(cts.Token);
+        var output = await outputTask;
+        Assert.NotEqual(0, proc.ExitCode);
+        Assert.Contains("[publish]", output);
+        // Competing directory untouched: only the sentinel, no nested staging/backup inside it.
+        Assert.Equal("sentinel.txt", Assert.Single(competitor.GetFiles()).Name);
+        Assert.Equal("competitor-do-not-touch", await File.ReadAllTextAsync(sentinel));
+        Assert.Empty(fx.StagingLeftovers());
+        Assert.Single(fx.FinalSets()); // only the competitor's own directory
+        proc.Dispose();
+    }
+
+    [Fact]
+    public async Task ConcurrentBackups_SameTimestamp_ExactlyOnePublishes()
+    {
+        using var fx = new Fixture();
+        (Process Proc, Task<string> Output) Start(string id)
+        {
+            var counter = Path.Combine(fx.Root, $"counter-{id}"); var ready = Path.Combine(fx.Root, $"ready-{id}"); var go = Path.Combine(fx.Root, $"go-{id}");
+            return fx.StartRun("scripts/prod-backup.sh", envExtra: new()
+            {
+                ["FAKE_PAUSE_AT_MANIFEST"] = "1", ["FAKE_COUNTER"] = counter, ["FAKE_READY"] = ready, ["FAKE_GO"] = go
+            });
+        }
+        var a = Start("a"); var b = Start("b");
+        // Both must be parked pre-publication before either is released (deterministic race window).
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(Path.Combine(fx.Root, "ready-a")) && File.Exists(Path.Combine(fx.Root, "ready-b"))) break;
+            await Task.Delay(25);
+        }
+        Assert.True(File.Exists(Path.Combine(fx.Root, "ready-a")), "first backup never paused");
+        Assert.True(File.Exists(Path.Combine(fx.Root, "ready-b")), "second backup never paused");
+        await File.WriteAllTextAsync(Path.Combine(fx.Root, "go-a"), "go");
+        await File.WriteAllTextAsync(Path.Combine(fx.Root, "go-b"), "go");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await a.Proc.WaitForExitAsync(cts.Token);
+        await b.Proc.WaitForExitAsync(cts.Token);
+        var exits = new[] { a.Proc.ExitCode, b.Proc.ExitCode };
+        Assert.Equal(1, exits.Count(e => e == 0));
+        Assert.Equal(1, exits.Count(e => e != 0));
+        var set = Assert.Single(fx.FinalSets());
+        Assert.Equal($"brokerdesk-{FixedTs}", set.Name);
+        AssertManifestMatches(set);
+        Assert.Empty(fx.StagingLeftovers());
+        a.Proc.Dispose(); b.Proc.Dispose();
     }
 }

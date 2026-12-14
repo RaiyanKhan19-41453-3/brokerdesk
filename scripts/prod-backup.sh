@@ -3,8 +3,8 @@
 #
 # Publication protocol: all artifacts are generated and validated inside a hidden staging
 # directory (<OUT>/.staging-brokerdesk-<TS>-<pid>), the manifest is generated from the validated
-# staged artifacts, and the COMPLETE set is published with a single rename of the staging
-# directory to brokerdesk-<TS>/. A directory rename is atomic on one filesystem: observers either
+# staged artifacts, and the COMPLETE set is published with a single renameat2(RENAME_NOREPLACE)
+# of the staging directory to brokerdesk-<TS>/. A directory rename is atomic on one filesystem: observers either
 # see no brokerdesk-<TS> directory or the complete set — never a partial set under a final name.
 # (Per-file renames are atomic per file only; they cannot publish a multi-file set atomically,
 # and a failure mid-publication would leave a partial set behind — that was the Round-21 defect.)
@@ -55,7 +55,7 @@ cleanup_staging() {
 trap cleanup_staging EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir "$STAGING"
+mkdir -m 700 "$STAGING"
 
 # --- Pre-flight checks -------------------------------------------------------------------
 STAGE="volume-check"
@@ -110,11 +110,30 @@ done
 } > "$STAGING/brokerdesk-$FINAL_TS.manifest.txt" || fail "manifest generation failed"
 [ -s "$STAGING/brokerdesk-$FINAL_TS.manifest.txt" ] || fail "manifest is empty"
 
-# --- Publish: single directory rename (atomic on this filesystem) ---------------------------
+# --- Publish: atomic no-replace directory rename (renameat2 RENAME_NOREPLACE) ----------------
+# A check-then-`mv` sequence is racy: if another process creates $FINAL_DIR between the check and
+# the rename, GNU mv would move $STAGING *inside* it. renameat2(RENAME_NOREPLACE) makes
+# create-or-fail part of the rename itself. Platform assumptions (fail closed if unmet): Linux on
+# x86_64 (syscall 316) or aarch64 (276), perl available for the syscall, staging and final on the
+# same filesystem (both under $OUT_DIR by construction).
 STAGE="publish"
-[ ! -e "$FINAL_DIR" ] || fail "final backup set appeared during backup: $FINAL_DIR (refusing to overwrite)"
-mv "$STAGING" "$FINAL_DIR" || fail "publishing backup set directory failed"
-[ -s "$FINAL_DIR/brokerdesk-$FINAL_TS.manifest.txt" ] || fail "published set is missing its manifest"
+publish_noreplace() {
+  local machine nr
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64) nr=316 ;;
+    aarch64|arm64) nr=276 ;;
+    *) echo "renameat2 unsupported on architecture $machine" >&2; return 1 ;;
+  esac
+  command -v perl >/dev/null 2>&1 || { echo "perl is required for atomic no-replace publication" >&2; return 1; }
+  NR="$nr" perl -e '$r = syscall($ENV{NR} + 0, -100, $ARGV[0], -100, $ARGV[1], 1); if ($r != 0) { print STDERR "renameat2 failed: $!\n"; exit 1; }' "$STAGING" "$FINAL_DIR"
+}
+# Friendly early check only — the renameat2 call below is the actual guarantee.
+[ ! -e "$FINAL_DIR" ] || fail "final backup set already exists: $FINAL_DIR (refusing to overwrite)"
+publish_noreplace || fail "atomic publication failed (destination may have appeared concurrently)"
+for f in "$FINAL_DIR/brokerdesk-$FINAL_TS.dump" "$FINAL_DIR/documents-$FINAL_TS.tgz" "$FINAL_DIR/dataprotection-$FINAL_TS.tgz" "$FINAL_DIR/brokerdesk-$FINAL_TS.manifest.txt"; do
+  [ -s "$f" ] || fail "published backup set is incomplete: missing $f"
+done
 
 trap - EXIT INT TERM
 echo "Backup complete: $FINAL_DIR"
