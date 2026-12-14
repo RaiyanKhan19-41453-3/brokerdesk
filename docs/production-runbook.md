@@ -6,7 +6,29 @@ your orchestrator's secret store / a host `.env` that is never committed.
 ## 1. Supported deployment topology
 
 **Supported (A): single application instance** + PostgreSQL 16 + two persistent volumes
-(documents, DataProtection keys). This is the only topology the current implementation supports:
+(documents, DataProtection keys), reached through a TLS-terminating reverse proxy in one of two
+verified patterns:
+
+- **Host reverse proxy (default):** the proxy runs on the Docker host (nginx/Caddy/systemd) and
+  the app port is published on **loopback only** (`127.0.0.1:${APP_PORT:-8080}:8080` in
+  `docker-compose.prod.yml`). The plain-HTTP port is never bound to external interfaces.
+- **Docker reverse proxy:** the proxy runs as a container on a shared Docker network with the web
+  service, and the web service publishes **no host port at all**. Override sketch (verified to
+  render via `docker compose config`; run it with your real proxy image to exercise it):
+
+  ```yaml
+  # docker-compose.proxy.yml (local override, not shipped behaviour)
+  services:
+    web:
+      ports: !override []
+      networks: [backend, proxy]
+  networks:
+    proxy:
+      external: true
+      name: your-proxy-network
+  ```
+
+This is the only topology family the current implementation supports:
 
 - Document storage is a local filesystem volume (`LocalDocumentStorage`). Two replicas would not
   share uploaded files.
@@ -45,7 +67,7 @@ Set in `.env` (never committed) or your orchestrator's secret store:
 |---|---|---|
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | yes | Compose refuses to start unset. Use a long random password. |
 | `ALLOWED_HOSTS` | yes | Comma-separated public hostnames, e.g. `brokerdesk.example.com`. Must match the `Host` the proxy forwards. |
-| `APP_PORT` | no (default 8080) | Host port the container HTTP listens on; bind it to localhost/a private interface behind your proxy. |
+| `APP_PORT` | no (default 8080) | Loopback host port the container HTTP is published on (`127.0.0.1` only). Behind a Docker-internal proxy this port is not published at all (see §1). |
 | `FORWARDED_HEADERS_ENABLED` | yes behind TLS proxy | Set `true` with `FORWARDED_PROXY`. |
 | `FORWARDED_PROXY` | yes when forwarded headers on | IP of your reverse proxy as seen from the container (usually the Docker bridge gateway). |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM` | yes in practice | No SMTP credentials in this deployment model; use a relay that permits the container's source or add authenticated SMTP support before exposing credentials. |
@@ -124,16 +146,30 @@ three volumes. No metrics/tracing platform is bundled; scrape logs + health exte
 ./scripts/prod-backup.sh   # pg_dump (custom format) + documents + dataprotection tgz into ./backups/
 ```
 
-Schedule it (cron/systemd timer) with retention you choose (e.g. 14 daily + 4 weekly, off-host
-copy). Backups contain customer/financial data and encryption keys — encrypt at rest and restrict
-access accordingly.
+The script writes temp files and atomically renames them only after integrity checks pass
+(`pg_restore --list`, `tar tzf`, non-empty checks); any failure exits non-zero, removes temp
+files, and leaves no final artifacts and no manifest. A successful run writes
+`brokerdesk-<ts>.manifest.txt` with SHA-256 checksums, sizes and timestamp for all three
+artifacts. It also verifies the expected volume names (`<project>_<volume>`) exist and that the
+destination has at least 100 MiB free. Schedule it (cron/systemd timer) with retention you choose
+(e.g. 14 daily + 4 weekly, off-host copy). Backups contain customer/financial data and encryption
+keys — encrypt at rest and restrict access accordingly. The script does not replicate off-host;
+that step is yours to configure and verify.
 
 ## 10. Restore procedure
 
 1. **Verify first (safe, recommended before any real restore):**
-   `./scripts/prod-restore-verify.sh ./backups/brokerdesk-<ts>.dump`
-   Restores into a throwaway database, checks `__EFMigrationsHistory` and `Tenants`, drops the
-   throwaway. The live DB is untouched. Verified in Round 20 against the dev stack.
+   `./scripts/prod-restore-verify.sh <dump> <documents.tgz> <dataprotection.tgz>`
+   Restores all three artifacts into disposable destinations only: PostgreSQL into a throwaway
+   database (migration history, table count and `Tenants` readability asserted), documents into a
+   temp directory (integrity + readability + file/byte counts reported), DataProtection keys into
+   a temp directory (≥1 `*.xml` key file, readable and key-shaped). Corrupt/missing artifacts fail
+   non-zero with cleanup (throwaway DB dropped, temp dirs removed). The live DB and volumes are
+   never touched. Verified end-to-end in Round 21 (incl. a seeded test document restored
+   readable and a corrupted-archive failure case).
+   **Not proven by this script:** application-level recovery — that a restored key ring actually
+   decrypts pre-restart cookies/antiforgery tokens, and that users can sign in and download
+   documents. After any real restore, smoke-test sign-in and one document download (§12).
 2. **Real restore:** stop the web service, drop/recreate the production database, restore the
    dump with `pg_restore`, restore the `documents` and `dataprotection` volume contents from the
    matching timestamped tarballs, then start the web service and check `/health` + sign-in.

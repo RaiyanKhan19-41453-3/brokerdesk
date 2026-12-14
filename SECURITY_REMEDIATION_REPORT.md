@@ -556,6 +556,29 @@ No P0 (critical exploitable security/data-loss) defect was verified. Tenant isol
 - Local (Docker): unit 19 ✅ · integration/regression 128 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26 + production-hardening 8) · E2E 5 ✅ — **152 unique tests**, 0 skipped; PostgreSQL suites additionally re-run standalone (34 executions, separately reported); **0 compiler warnings** from complete build output and CI logs. Fresh-DB migrations (suites + CI prod-smoke fresh DB) and existing-DB upgrade (dev stack + local prod-image smoke on fresh DB) verified.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 31. Round-21 addendum — deployment exposure boundary and complete recovery verification
+
+Baseline verified: HEAD `b0ad1fd9aa9f7db71ed89f86efbae67cb03c4fc2`, clean tree.
+
+### 31.1 Production port exposure — FIXED AND VERIFIED
+Round 20's prod compose published `"${APP_PORT:-8080}:8080"` on all interfaces while the runbook assumed a host TLS proxy — a contradiction. The publish is now `127.0.0.1:${APP_PORT:-8080}:8080`. Evidence: `docker compose config` renders `host_ip: 127.0.0.1`; with the real prod stack running, the listener is loopback-only (`ss`: `127.0.0.1:8089`), `/health` returns `Healthy` via loopback, and the same port is unreachable via the host's external IP. A Docker-internal proxy pattern (shared external network, `ports: !override []`) is documented in runbook §1 and was verified at compose-render level (no published ports, proxy network attached); it was **not** exercised with a real proxy container — stated plainly. Forwarded-header trust remains opt-in with cleared defaults and explicit `KnownProxies`; new test proves headers are ignored when disabled (spoofed `X-Forwarded-Proto` yields no Secure cookie over http), complementing Round 20's trusted-proxy Secure-cookie test. (Sandbox note: numeric-loopback curls to freshly bound ports in the dev sandbox returned an intercept page; evidence above relies on the config render, the socket listener state, localhost-name health, and external-IP unreachability.)
+
+### 31.2 Backup reliability — FIXED AND VERIFIED
+`scripts/prod-backup.sh` rewritten: temp-file writes with atomic rename only after integrity checks (`pg_restore --list`, `tar tzf`, non-empty assertions), volume-existence checks (catching the `<project>_<volume>` naming — an initial hyphenated guess failed loudly in testing and was fixed), free-space sanity, timestamp-collision guard, trap cleanup of temp files, non-zero exit with **no** final artifacts and no manifest on failure, and a SHA-256 manifest (checksums, sizes, UTC timestamp, sensitive-data warning). No secrets are printed. Off-host replication is explicitly not implemented.
+
+### 31.3 Complete restore verification — FIXED AND VERIFIED (archive level)
+`scripts/prod-restore-verify.sh` now takes all three artifacts and restores them into disposable destinations only: PostgreSQL → throwaway DB (migration history = 9, public tables = 35, `Tenants` readable asserted), documents → temp dir (seeded probe file restored: 1 file, 25 bytes, readable), DataProtection → temp dir (1 key file, readable and key-shaped). Corrupted documents archive correctly exits 1 with cleanup (throwaway DB count verified 0 afterwards); live DB/volumes untouched (probe removed). **Not proven:** application-level recovery — no DataProtection decrypt round-trip or sign-in/download smoke against restored artifacts was performed; the runbook requires that smoke test after any real restore. Archive integrity is not claimed as application recovery.
+
+### 31.4 Evidence
+- Implementation commit `43a35336f28740ff33bd39a4a4a3fea0c9c37a0d` ↔ workflow **49249927343 ✅** (complete logs inspected: zero `warning CS` lines).
+- Local (Docker): unit 19 ✅ · integration/regression 129 ✅ (incl. production-hardening 9) · E2E 5 ✅ — **153 unique tests**, 0 skipped. One transient failure occurred on the first full run (`DemotedAdministrator_LosesPrivilegesImmediately`, SQLite shared-cache "unable to delete/modify user-function due to active statements" under parallel load) and passed on rerun along with the entire suite; PostgreSQL suites additionally re-run standalone (34 executions, separately reported). 0 compiler warnings from complete build output and CI logs. Fresh-DB migrations and prod-image smoke green in CI; prod compose stack loopback boundary verified locally as above.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 21)
+Docker-internal proxy topology is render-verified, not exercised with a real proxy; application-level restore (sign-in/download against restored keys/documents) remains an operator smoke test, not automated; backups are near-atomic across artifacts and on-host unless the operator wires replication; single-instance topology, malware-scanning prerequisite, and at-least-once email unchanged from §30.
+
 ### Remaining limitations (round 20)
 Single-instance topology only; malware scanning, TLS termination, backup scheduling/retention, and jurisdiction-specific configuration are deployment prerequisites that code cannot supply (§30.1). Email remains at-least-once. Health does not cover SMTP. No production-readiness or compliance claim is made; see runbook `docs/production-runbook.md` for the supported topology and checklist.
 
