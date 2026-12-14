@@ -1,6 +1,7 @@
 using System.Net;
 using BrokerDesk.Application;
 using BrokerDesk.Infrastructure;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -26,12 +27,30 @@ public class ProductionHardeningTests
         private readonly Dictionary<string, string?> _extra;
         public string DocsPath { get; } = Path.Combine(Path.GetTempPath(), "brokerdesk-prod-" + Guid.NewGuid().ToString("N"));
 
-        public ProdFactory(string environment = "Testing", Dictionary<string, string?>? extra = null)
+        public ProdFactory(string environment = "Testing", Dictionary<string, string?>? extra = null, string? remoteIp = null)
         {
             _connection.Open();
             _environment = environment;
             _extra = extra ?? new Dictionary<string, string?>();
+            RemoteIp = remoteIp;
             Directory.CreateDirectory(DocsPath);
+        }
+        public string? RemoteIp { get; }
+
+        // TestServer supplies no meaningful peer IP, so forwarded-header trust cannot be
+        // exercised without setting RemoteIpAddress explicitly via a startup filter.
+        private sealed class RemoteIpFilter(string ip) : IStartupFilter
+        {
+            public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(
+                Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next) => app =>
+            {
+                app.Use(async (context, next2) =>
+                {
+                    context.Connection.RemoteIpAddress = System.Net.IPAddress.Parse(ip);
+                    await next2();
+                });
+                next(app);
+            };
         }
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -53,6 +72,8 @@ public class ProductionHardeningTests
             foreach (var (k, v) in _extra) builder.UseSetting(k, v ?? string.Empty);
             builder.ConfigureServices(services =>
             {
+                if (RemoteIp is not null)
+                    services.AddSingleton<IStartupFilter>(new RemoteIpFilter(RemoteIp));
                 var dbDescriptors = services.Where(d =>
                     d.ServiceType == typeof(DbContextOptions<AppDbContext>) ||
                     d.ServiceType == typeof(AppDbContext) ||
@@ -151,35 +172,134 @@ public class ProductionHardeningTests
     }
 
     [Fact]
-    public async Task ProductionEnv_LoginFormRendersOverPlainHttp()
+    public void Production_WithoutForwardedHeaders_FailsFast()
     {
-        // Regression (round-20 CI): antiforgery SecurePolicy=Always throws on non-SSL requests.
-        // In Production without a trusted TLS proxy the login form must still render (200), not 500.
+        // Round-27 design: Production requires trusted forwarded headers at startup — no silent
+        // plain-http operation (which previously risked downgraded antiforgery cookies or 500s).
         using var factory = new ProdFactory("Production", new() { ["Seed:DemoData"] = "false" });
-        var client = factory.CreateClient();
-        var response = await client.GetAsync("/Account/Login");
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("ForwardedHeaders", ex.ToString());
     }
 
     [Fact]
-    public async Task ForwardedHeaders_Disabled_SpoofedProtoIgnored_NoSecureCookie()
+    public void Production_ForwardedEnabledWithoutProxies_FailsFast()
     {
-        // Without ForwardedHeaders:Enabled, X-Forwarded-* headers must have no effect: a plain-http
-        // login carrying a spoofed X-Forwarded-Proto: https must NOT produce a Secure auth cookie
-        // via SameAsRequest (scheme stays http as seen by the app).
-        using var factory = new ProdFactory();
-        var response = await LoginRawAsync(factory, req =>
+        using var factory = new ProdFactory("Production", new()
         {
-            req.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
-            req.Headers.TryAddWithoutValidation("X-Forwarded-Host", "spoofed.example.com");
-            req.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
-        }, baseScheme: "http");
-        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
-        var cookies = response.Headers.TryGetValues("Set-Cookie", out var values) ? values.ToList() : [];
-        var auth = cookies.FirstOrDefault(c => c.Contains(".AspNetCore.Identity.Application", StringComparison.OrdinalIgnoreCase));
-        Assert.True(auth is not null, "Auth cookie not set on login.");
-        var attributes = auth!.Split(';').Skip(1).Select(a => a.Trim().ToLowerInvariant()).ToList();
-        Assert.DoesNotContain("secure", attributes);
+            ["Seed:DemoData"] = "false",
+            ["ForwardedHeaders:Enabled"] = "true"
+        });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("KnownProxies", ex.ToString());
+    }
+
+    [Fact]
+    public void Production_InvalidProxyIp_RejectedAtStartup()
+    {
+        using var factory = new ProdFactory("Production", new()
+        {
+            ["Seed:DemoData"] = "false",
+            ["ForwardedHeaders:Enabled"] = "true",
+            ["ForwardedHeaders:KnownProxies:0"] = "not-an-ip"
+        });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("invalid IP", ex.ToString());
+    }
+
+    private static Dictionary<string, string?> ProdForwardedConfig(string proxy = "127.0.0.1") => new()
+    {
+        ["Seed:DemoData"] = "false",
+        ["ForwardedHeaders:Enabled"] = "true",
+        ["ForwardedHeaders:KnownProxies:0"] = proxy
+    };
+
+    private static void AddForwardedHeaders(HttpRequestMessage request)
+    {
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Host", "localhost");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", "127.0.0.1");
+    }
+
+    [Fact]
+    public async Task Production_CorrectForwardedHttps_CookiesSecureAndLoginWorks()
+    {
+        using var factory = new ProdFactory("Production", ProdForwardedConfig());
+        await TestSeed.SeedAsync(factory.Services);
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        client.BaseAddress = new Uri("https://localhost");
+        var getRequest = new HttpRequestMessage(HttpMethod.Get, "/Account/Login");
+        AddForwardedHeaders(getRequest);
+        var getResponse = await client.SendAsync(getRequest);
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+        var antiforgeryCookies = getResponse.Headers.GetValues("Set-Cookie")
+            .SelectMany(v => v.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            .Where(c => c.Contains("Antiforgery", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.NotEmpty(antiforgeryCookies);
+        Assert.All(antiforgeryCookies, c => Assert.Contains("secure", c.Split(';').Skip(1).Select(a => a.Trim()), StringComparer.OrdinalIgnoreCase));
+
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Account/Login");
+        var postRequest = new HttpRequestMessage(HttpMethod.Post, "/Account/Login")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["Email"] = "platform-admin@test.local", ["Password"] = "Test123!",
+                ["RememberMe"] = "false", ["__RequestVerificationToken"] = token
+            })
+        };
+        AddForwardedHeaders(postRequest);
+        var postResponse = await client.SendAsync(postRequest);
+        Assert.Equal(HttpStatusCode.Redirect, postResponse.StatusCode);
+        AssertAuthCookieSecure(postResponse);
+    }
+
+    [Fact]
+    public async Task Production_PlainHttp_RejectedWithoutInsecureCookieDowngrade()
+    {
+        using var factory = new ProdFactory("Production", ProdForwardedConfig());
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        client.BaseAddress = new Uri("http://localhost");
+        var response = await client.GetAsync("/Account/Login");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        // No antiforgery cookie may be issued without Secure on this path.
+        if (response.Headers.TryGetValues("Set-Cookie", out var cookies))
+        {
+            foreach (var cookie in cookies.SelectMany(v => v.Split(',', StringSplitOptions.RemoveEmptyEntries)))
+            {
+                if (cookie.Contains("Antiforgery", StringComparison.OrdinalIgnoreCase))
+                    Assert.Contains("secure", cookie.Split(';').Skip(1).Select(a => a.Trim()), StringComparer.OrdinalIgnoreCase);
+            }
+        }
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("HTTPS required", body);
+    }
+
+    [Fact]
+    public async Task Production_WrongProxySpoofedHttps_IgnoredAndRejected()
+    {
+        // Trusted proxy configured as 10.255.255.1, but the actual peer (set explicitly, since
+        // TestServer supplies none) is an untrusted public IP: spoofed X-Forwarded-Proto must be
+        // ignored -> scheme stays http -> rejected, not upgraded.
+        using var factory = new ProdFactory("Production", ProdForwardedConfig(proxy: "10.255.255.1"), remoteIp: "203.0.113.9");
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        client.BaseAddress = new Uri("http://localhost");
+        var request = new HttpRequestMessage(HttpMethod.Get, "/Account/Login");
+        AddForwardedHeaders(request);
+        var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task DevelopmentEnv_PlainHttpWorks_AntiforgeryNotForcedSecure()
+    {
+        using var factory = new ProdFactory();
+        var client = factory.CreateClient();
+        var response = await client.GetAsync("/Account/Login");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var antiforgeryCookies = response.Headers.GetValues("Set-Cookie")
+            .SelectMany(v => v.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            .Where(c => c.Contains("Antiforgery", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.NotEmpty(antiforgeryCookies);
+        Assert.All(antiforgeryCookies, c => Assert.DoesNotContain("secure", c.Split(';').Skip(1).Select(a => a.Trim()), StringComparer.OrdinalIgnoreCase));
     }
 
     [Fact]

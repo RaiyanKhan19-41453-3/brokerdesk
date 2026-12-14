@@ -1,3 +1,4 @@
+using System.Net;
 using System.Threading.RateLimiting;
 using BrokerDesk.Application;
 using BrokerDesk.Domain;
@@ -80,16 +81,38 @@ builder.Services.ConfigureApplicationCookie(options =>
         options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 });
 // Antiforgery note: SecurePolicy=Always THROWS on non-SSL requests (framework-enforced).
-// Round-26 operator exercise demonstrated the trap: enabling ForwardedHeaders with a wrong
-// proxy IP made every form 500. SameAsRequest (the default) still yields a Secure cookie when
-// the scheme arrives as https — direct TLS or correctly forwarded — and degrades visibly (not
-// catastrophically) when forwarding is misconfigured; the runbook's cookie verification step
-// catches that. Always is therefore reserved for an explicit operator Cookies:RequireSecure.
-// The auth cookie above has no such throw and stays Always in Production.
+// Round-26 showed the trap (wrong proxy IP -> every form 500); Round-27 closes it by
+// construction: Production startup requires trusted forwarded headers (above) and the
+// scheme-enforcement middleware below rejects non-https requests before any form can render,
+// so in Production the scheme reaching antiforgery is always https and Always is safe.
+// Cookies:RequireSecure forces Always in any environment (https-only deployments; forms will
+// throw over plain http by design). Development defaults to SameAsRequest so local http works.
 var forwardedEnabledEarly = builder.Configuration.GetValue<bool>("ForwardedHeaders:Enabled");
+// --- Trusted-proxy startup validation (Round 27) -------------------------------------------
+// Production must never silently operate without a trusted TLS terminator: without forwarded
+// headers the app cannot distinguish a proxied https request from plain http, and cookie
+// security (antiforgery Secure below) would depend on deployment luck. Fail fast instead:
+// enabled-without-valid-proxy, invalid proxy entries, and Production-without-forwarding are
+// all startup errors with operator-actionable messages (no secrets involved).
+var trustedProxyCount = 0;
+if (forwardedEnabledEarly)
+{
+    foreach (var proxy in builder.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? [])
+    {
+        if (!IPAddress.TryParse(proxy, out _))
+            throw new InvalidOperationException($"ForwardedHeaders:KnownProxies contains an invalid IP address: '{proxy}'. Fix or remove that entry.");
+        trustedProxyCount++;
+    }
+    if (trustedProxyCount == 0)
+        throw new InvalidOperationException("ForwardedHeaders is enabled but no valid trusted proxy is configured. Set ForwardedHeaders:KnownProxies__0 to the reverse proxy's IP as seen from the application container (see runbook §6).");
+}
+else if (builder.Environment.IsProduction())
+{
+    throw new InvalidOperationException("Production requires ForwardedHeaders:Enabled=true with at least one trusted proxy (ForwardedHeaders:KnownProxies__0=<proxy IP>). Plain-HTTP serving is not a supported production topology; see docs/production-runbook.md §6.");
+}
 builder.Services.Configure<Microsoft.AspNetCore.Antiforgery.AntiforgeryOptions>(o =>
 {
-    if (builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
+    if (builder.Environment.IsProduction() || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
         o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 });
 
@@ -158,6 +181,7 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    logger.LogInformation("Forwarded headers: enabled={ForwardedEnabled}, trustedProxies={TrustedProxyCount}", forwardedEnabledEarly, trustedProxyCount);
     try
     {
         if (db.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true)
@@ -199,6 +223,25 @@ using (var scope = app.Services.CreateScope())
 
 // ---- Middleware pipeline ----
 if (forwardedEnabled) app.UseForwardedHeaders();
+// Production scheme enforcement (Round 27): after forwarded headers have been applied, any
+// non-https request (direct http, or http with spoofed/ignored forwarding from an untrusted
+// source) is rejected BEFORE routing/controllers/antiforgery can issue a downgraded cookie or
+// throw the framework's antiforgery SSL exception. /health is exempt (no cookies; liveness
+// probes run over the internal hop). Development/Testing are unaffected (local http works).
+if (app.Environment.IsProduction())
+{
+    app.Use(async (context, next) =>
+    {
+        if (!context.Request.Path.StartsWithSegments("/health", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(context.Request.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsync("HTTPS required. This application must be served through a TLS-terminating reverse proxy with forwarded headers configured (see production runbook).");
+            return;
+        }
+        await next();
+    });
+}
 if (!app.Environment.IsDevelopment())
 {
     app.UseExceptionHandler("/Home/Error");

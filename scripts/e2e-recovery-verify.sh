@@ -50,13 +50,18 @@ token_from() { grep -oE '<input[^>]*__RequestVerificationToken[^>]*>' "$1" | gre
 cookie_header() { sed 's/^#HttpOnly_//' "$1" | awk -F '\t' '!/^#/ && NF>=7 {printf "%s%s=%s", sep, $6, $7; sep="; "}'; }
 # Authenticated request replaying jar cookies explicitly (Secure cookies over loopback http: header comment above).
 acurl() { local jar="$1"; shift; curl -s -m 30 -b "$jar" -c "$jar" -H "Cookie: $(cookie_header "$jar")" "$@"; }
+# Production requires trusted forwarded headers (Round 27): every request from this harness
+# presents as proxied https, exactly as a TLS-terminating proxy in front of the app would.
+curl() { command curl -H "X-Forwarded-Proto: https" -H "X-Forwarded-Host: localhost" -H "X-Forwarded-For: ${FORWARDED_PROXY:-127.0.0.1}" "$@"; }
 
 login() { # $1 base $2 jar $3 email $4 pass
   rm -f "$2"; touch "$2"
   curl -s -m 15 -c "$2" -b "$2" "$1/Account/Login" -o "$TMPWORK/login.html" || fail "GET login page failed"
   local tok; tok="$(token_from "$TMPWORK/login.html" || true)"; [ -n "$tok" ] || fail "no antiforgery token on login page"
   local code
-  code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' -c "$2" -b "$2" \
+  # POST via acurl: the antiforgery cookie is now Secure (Production), so curl's jar will not
+  # replay it over loopback http; acurl sends the jar's cookies via an explicit header instead.
+  code=$(acurl "$2" -o /dev/null -w '%{http_code}' \
     --data-urlencode "Email=$3" --data-urlencode "Password=$4" --data-urlencode "RememberMe=false" \
     --data-urlencode "__RequestVerificationToken=$tok" "$1/Account/Login") || fail "POST login failed"
   [ "$code" = "302" ] || fail "login for $3 returned HTTP $code (expected 302)"
@@ -74,7 +79,11 @@ post_form() { # $1 base $2 jar $3 path $4 outfile $5=fields...
 # ---------- Stack A: fresh production-like environment ----------
 step "starting original stack A"
 export APP_PORT="$PORT1"
-docker compose -p "$P1" -f docker-compose.prod.yml up -d --build >"$TMPWORK/stackA-up.log" 2>&1 \
+docker compose -p "$P1" -f docker-compose.prod.yml up -d postgres >"$TMPWORK/stackA-up.log" 2>&1 \
+  || { cat "$TMPWORK/stackA-up.log" >&2; fail "stack A postgres did not start"; }
+export FORWARDED_HEADERS_ENABLED="true"
+export FORWARDED_PROXY="$(docker network inspect "${P1}_backend" --format '{{(index .IPAM.Config 0).Gateway}}')"
+docker compose -p "$P1" -f docker-compose.prod.yml up -d --build web >>"$TMPWORK/stackA-up.log" 2>&1 \
   || { cat "$TMPWORK/stackA-up.log" >&2; fail "stack A did not start"; }
 wait_health "$PORT1" || { docker compose -p "$P1" -f docker-compose.prod.yml logs --tail=30 web >&2 || true; fail "stack A never became healthy"; }
 BASE1="http://localhost:$PORT1"
@@ -137,7 +146,10 @@ docker compose -p "$P1" -f docker-compose.prod.yml down -v >/dev/null 2>&1 || fa
 # ---------- Stack B: fresh empty environment ----------
 step "starting fresh empty stack B"
 export APP_PORT="$PORT2"
-docker compose -p "$P2" -f docker-compose.prod.yml up -d --build >"$TMPWORK/stackB-up.log" 2>&1 \
+docker compose -p "$P2" -f docker-compose.prod.yml up -d postgres >"$TMPWORK/stackB-up.log" 2>&1 \
+  || { cat "$TMPWORK/stackB-up.log" >&2; fail "stack B postgres did not start"; }
+export FORWARDED_PROXY="$(docker network inspect "${P2}_backend" --format '{{(index .IPAM.Config 0).Gateway}}')"
+docker compose -p "$P2" -f docker-compose.prod.yml up -d --build web >>"$TMPWORK/stackB-up.log" 2>&1 \
   || { cat "$TMPWORK/stackB-up.log" >&2; fail "stack B did not start"; }
 wait_health "$PORT2" || fail "stack B never became healthy"
 BASE2="http://localhost:$PORT2"

@@ -55,11 +55,14 @@ jobs:
           docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -c "DROP DATABASE IF EXISTS brokerdesk_prodsmoke_ci;"
           docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -c "CREATE DATABASE brokerdesk_prodsmoke_ci;"
           CONN="Host=postgres;Port=5432;Database=brokerdesk_prodsmoke_ci;Username=brokerdesk;Password=brokerdesk_dev_password"
+          GW="$(docker network inspect "$NET" --format '{{(index .IPAM.Config 0).Gateway}}')"
           docker run -d --name brokerdesk-prod-smoke --network "$NET" -p 8086:8080 \
             -v brokerdesk-prodsmoke-keys:/data/dataprotection \
             -e "ConnectionStrings__DefaultConnection=$CONN" \
             -e "Smtp__Host=mailpit" \
             -e "Seed__DemoData=false" \
+            -e "ForwardedHeaders__Enabled=true" \
+            -e "ForwardedHeaders__KnownProxies__0=$GW" \
             brokerdesk:ci
           for i in $(seq 1 30); do
             if curl -fs http://localhost:8086/health >/dev/null 2>&1; then break; fi
@@ -74,7 +77,7 @@ jobs:
             -e "PROVISION_ADMIN_PASSWORD=CiAdmin123!" \
             -e "PROVISION_ADMIN_NAME=CI Admin" \
             brokerdesk:ci /app/provisioning/BrokerDesk.Provisioning.dll
-          curl -fs http://localhost:8086/Account/Login | grep -qi "sign in"
+          curl -fs -H "X-Forwarded-Proto: https" -H "X-Forwarded-Host: localhost" -H "X-Forwarded-For: $GW" http://localhost:8086/Account/Login | grep -qi "sign in"
           # Data Protection keys persisted to the mounted volume (not container-ephemeral).
           KEYCOUNT=$(docker run --rm --entrypoint sh -v brokerdesk-prodsmoke-keys:/data/dataprotection brokerdesk:ci -c 'ls -la /data/dataprotection' | grep -c "xml" || true)
           echo "persisted data-protection key files: $KEYCOUNT"
