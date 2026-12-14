@@ -39,7 +39,11 @@ services:
       - documents:/data/documents
       - dataprotection:/data/dataprotection
     ports:
-      - "${APP_PORT:-8080}:8080"
+      # Loopback-only by default: a TLS-terminating reverse proxy on the host reaches the app via
+      # 127.0.0.1; the plain-HTTP port is never exposed on external interfaces. For a proxy running
+      # as a Docker container instead, use that topology (see docs/production-runbook.md §5) and do
+      # not publish this port at all.
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     stop_grace_period: 30s
     depends_on:
       postgres:

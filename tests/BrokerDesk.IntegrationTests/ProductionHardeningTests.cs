@@ -75,12 +75,12 @@ public class ProductionHardeningTests
         }
     }
 
-    private static async Task<HttpResponseMessage> LoginRawAsync(ProdFactory factory, Action<HttpRequestMessage>? decorate = null)
+    private static async Task<HttpResponseMessage> LoginRawAsync(ProdFactory factory, Action<HttpRequestMessage>? decorate = null, string baseScheme = "https")
     {
         // Each test uses its own factory (fresh SQLite database), so seeding runs exactly once here.
         TestSeed.SeedAsync(factory.Services).GetAwaiter().GetResult();
         var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
-        client.BaseAddress = new Uri("https://localhost");
+        client.BaseAddress = new Uri($"{baseScheme}://localhost");
         var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Account/Login");
         var request = new HttpRequestMessage(HttpMethod.Post, "/Account/Login")
         {
@@ -159,6 +159,27 @@ public class ProductionHardeningTests
         var client = factory.CreateClient();
         var response = await client.GetAsync("/Account/Login");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ForwardedHeaders_Disabled_SpoofedProtoIgnored_NoSecureCookie()
+    {
+        // Without ForwardedHeaders:Enabled, X-Forwarded-* headers must have no effect: a plain-http
+        // login carrying a spoofed X-Forwarded-Proto: https must NOT produce a Secure auth cookie
+        // via SameAsRequest (scheme stays http as seen by the app).
+        using var factory = new ProdFactory();
+        var response = await LoginRawAsync(factory, req =>
+        {
+            req.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+            req.Headers.TryAddWithoutValidation("X-Forwarded-Host", "spoofed.example.com");
+            req.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
+        }, baseScheme: "http");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        var cookies = response.Headers.TryGetValues("Set-Cookie", out var values) ? values.ToList() : [];
+        var auth = cookies.FirstOrDefault(c => c.Contains(".AspNetCore.Identity.Application", StringComparison.OrdinalIgnoreCase));
+        Assert.True(auth is not null, "Auth cookie not set on login.");
+        var attributes = auth!.Split(';').Skip(1).Select(a => a.Trim().ToLowerInvariant()).ToList();
+        Assert.DoesNotContain("secure", attributes);
     }
 
     [Fact]
