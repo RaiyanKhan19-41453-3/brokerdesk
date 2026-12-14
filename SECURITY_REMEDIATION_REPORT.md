@@ -756,6 +756,31 @@ Publication atomicity, manifest gating, disposable restores, and the E2E drill (
 - Local (Docker): unit 19 ✅ · integration/regression 168 ✅ · E2E 5 ✅ — **192 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; production image build/smoke + E2E recovery green in CI.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 40. Round-30 addendum — database health probe lifecycle: single-flight, bounded, cancellation-linked
+
+### 40.1 Root cause (Round-29 design)
+The Round-29 probe spawned a `Task.Run` per health request and abandoned it after 3s via `Task.WhenAny`. Under a sustained outage (orchestrator probing every few seconds) that accumulates abandoned operations — each holding a pooled connection until Npgsql's own long timeouts (~45s observed) — and the scope could leak if cancellation arrived before `Task.Run` started (delegate never runs, `finally` never executes) or be disposed while the abandoned operation still used the context. The framework's registered 5s timeout did not rescue this in practice: with a paused PostgreSQL the underlying `CanConnectAsync` ignored prompt cancellation (45s completion observed), so timeouts existed on paper at three layers (custom abandon, framework registration, driver) with the loosest one actually governing.
+
+### 40.2 New design and guarantees
+`DatabaseHealthCheck` rewritten around a **single shared probe**:
+- At most one underlying probe runs at any moment. Concurrent callers attach to the same in-flight task; completed results are memoised for 1s. Repeated probes during an outage therefore cannot accumulate operations or exhaust the pool — worst case one connection is held by the shared probe while it settles.
+- The shared probe creates its scope inside the probe method and disposes it exactly once in its own `finally` (verified by a counting scope-factory test, including the cache path). Caller cancellation/timeout never touches shared state, so a context can never be disposed under a running operation. A pre-cancelled caller returns Unhealthy **before** any scope or probe is created (tested: zero scopes, zero probe invocations).
+- Cancellation is properly linked: the probe token combines host `ApplicationStopping` with a 3s budget and is passed to `OpenConnectionAsync`/`ExecuteSqlRawAsync("SELECT 1")`. Callers additionally stop waiting at the budget even if the driver ignores cancellation (the observed Npgsql behaviour) — they return Unhealthy while the *single* shared probe settles, and the next caller joins that same probe rather than starting another. The framework's 5s registration timeout remains only as an outer bound; the operative budget is the probe's own 3s (documented to avoid three competing timeouts pretending to be independent guarantees).
+- Shutdown cancels the probe token via `IHostApplicationLifetime` (tested with a fake lifetime whose stop the probe observes).
+
+### 40.3 Tests (deterministic; simulated vs real-provider legs labelled)
+`DbHealth_RealProbeHealthy_ScopeDisposedExactlyOnce` (real SQLite probe through the production check; scope created/disposed exactly once; second call served from cache with no new scope); `DbHealth_CancelledBeforeStart_NoProbeNoScope`; `DbHealth_SlowProbe_ConcurrentCallersSingleFlightAndBoundedWait` (gated probe via `TaskCompletionSource`, 5 concurrent callers → exactly 1 underlying invocation, all bounded Unhealthy, post-settle probe Healthy, scopes balanced); `DbHealth_ShutdownCancelsInFlightProbe` (fake lifetime stop observed by the probe); `DbHealth_RealPostgres_HealthyReachable_UnhealthyWhenUnreachable` (real Npgsql: reachable dev PostgreSQL → Healthy; refused port → Unhealthy). No sleeps-as-synchronisation: gates, counters, and bounded completion waits throughout. Live re-verification against a paused PostgreSQL in the production image: three consecutive probes each returned 503 in ~3.0s, documents still Healthy, recovery on unpause without web restart.
+
+### 40.4 Evidence
+- Implementation commit `cf0dac079b796dcd5349be0c00c37522bc186d68` ↔ workflow **49340289632 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 173 ✅ · E2E 5 ✅ — **197 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 30)
+If the driver disregards cancellation during a stalled read, the single shared probe keeps running to its driver timeout in the background (bounded to one; its scope/connection settle with it) — callers are protected, the operation is not forcibly aborted, and this is stated rather than dressed up as cancellation. The 1s result memoisation can delay Healthy/Unhealthy transitions by up to ~1s after recovery/outage onset. Prior limitations (§§25–29) stand.
+
 ### Remaining limitations (round 29)
 Health timeouts bound detection latency (~3–5s) but a flapping database can still oscillate readiness; `/health` remains unauthenticated (restrict at proxy, runbook §6/§8). Abandoned DB probes continue briefly in the background after a timeout verdict (bounded by driver timeouts). Off-host backup replication, malware scanning, and legal configuration remain operator prerequisites (§35.1). No production-readiness claim is made.
 
