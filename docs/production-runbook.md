@@ -1,0 +1,205 @@
+# BrokerDesk — Production Runbook
+
+Last reviewed: 2026-12-14 (Round 20). No real secrets appear in this document; supply them via
+your orchestrator's secret store / a host `.env` that is never committed.
+
+## 1. Supported deployment topology
+
+**Supported (A): single application instance** + PostgreSQL 16 + two persistent volumes
+(documents, DataProtection keys). This is the only topology the current implementation supports:
+
+- Document storage is a local filesystem volume (`LocalDocumentStorage`). Two replicas would not
+  share uploaded files.
+- DataProtection keys are files on a volume; multiple replicas with separate volumes would each
+  mint their own keys and break cookies/antiforgery across replicas.
+- Background jobs are in-process (`BackgroundService`, 2-minute cycle). Notification dispatch is
+  at-least-once with DB claiming/leases (a crash between SMTP acceptance and DB completion can
+  re-send; exactly-once email is **not** claimed). Renewal scans are idempotent by unique keys,
+  but job coordination across replicas is not implemented.
+- Auth rate limiting is a per-instance fixed window.
+
+**Not supported (B): multiple application instances.** Do not scale out until shared object
+storage (S3/MinIO behind `IDocumentStorage`), a shared/central DataProtection key ring, external
+job coordination, and gateway rate limiting are implemented and tested. Horizontal scale-out
+behind a load balancer with the current image will cause lost documents, invalid cookies, and
+duplicate/erratic job behaviour.
+
+## 2. Mandatory prerequisites (deployment is not defensible without these)
+
+| # | Prerequisite | Why |
+|---|---|---|
+| 1 | **TLS termination in front of the app** (reverse proxy or cloud LB), app port reachable only from it | The container serves plain HTTP. Cookies are `Secure` in Production; direct HTTP exposure defeats that. |
+| 2 | **Forwarded headers enabled** (`ForwardedHeaders__Enabled=true`, `ForwardedHeaders__KnownProxies__0=<proxy IP>`) | Without them the app sees `http`, antiforgery cookies lose their Secure attribute and redirects/host generation are wrong. Trusted proxies only — never enable on an internet-facing port. |
+| 3 | **Malware scanning of uploads** at ingestion (external service scanning the storage volume, or AV gateway) | Uploads are size-capped (10 MB) and signature-checked against extensions. That is **not** malware protection, and this document does not claim it is. |
+| 4 | **Backups + restore verification** scheduled (see §9–10) | Volumes/DB on one host are a single point of loss. |
+| 5 | **`ALLOWED_HOSTS`** set to your public hostname(s) | Host-header filtering; the prod compose file refuses to start without it. |
+| 6 | **Strong unique secrets** for the DB password and the provisioned platform-admin password | No defaults are shipped any more; startup fails fast without a connection string. |
+| 7 | **`Seed__DemoData` stays `false`** | Startup in Production refuses to run with demo seeding enabled. |
+| 8 | SMTP relay reachable from the app container | Notifications are fire-and-forget from the user's perspective; a dead relay surfaces only in logs + notification statuses. |
+
+## 3. Required environment variables (production compose)
+
+Set in `.env` (never committed) or your orchestrator's secret store:
+
+| Variable | Required | Notes |
+|---|---|---|
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | yes | Compose refuses to start unset. Use a long random password. |
+| `ALLOWED_HOSTS` | yes | Comma-separated public hostnames, e.g. `brokerdesk.example.com`. Must match the `Host` the proxy forwards. |
+| `APP_PORT` | no (default 8080) | Host port the container HTTP listens on; bind it to localhost/a private interface behind your proxy. |
+| `FORWARDED_HEADERS_ENABLED` | yes behind TLS proxy | Set `true` with `FORWARDED_PROXY`. |
+| `FORWARDED_PROXY` | yes when forwarded headers on | IP of your reverse proxy as seen from the container (usually the Docker bridge gateway). |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM` | yes in practice | No SMTP credentials in this deployment model; use a relay that permits the container's source or add authenticated SMTP support before exposing credentials. |
+| `ConnectionStrings__DefaultConnection` | via compose | Built from the `POSTGRES_*` vars by compose; app fails fast in Production if absent. |
+
+Application-level optional switches: `Cookies:RequireSecure=true` (force Secure cookies even
+outside forwarded-header setups — only safe when every request arrives as https; antiforgery
+throws on plain-http requests by design when forced), `BackgroundJobs:Enabled=false` (only for
+dedicated-worker topologies we do not currently support).
+
+## 4. Database provisioning & migration procedure
+
+1. Start PostgreSQL (compose `postgres` service, healthy check gates the web service).
+2. The web app applies EF Core migrations at startup (retry loop, 10 × 3s, then fails startup —
+   it never serves traffic on an unmigrated database). **Single instance only:** never run two
+   app replicas against one database during migration; stop the old instance first.
+3. Existing-database upgrades use the same path: back up first (§9), deploy the new image, start
+   once, watch logs for migration entries, then health-check `/health`.
+4. Migrations shipped so far are additive/constraints (see `src/BrokerDesk.Infrastructure/Migrations`);
+   there is **no automated downgrade**. Rollback = restore the pre-upgrade backup (§10) and redeploy
+   the previous image. Test upgrades on a restored copy first when possible.
+
+## 5. First administrator provisioning
+
+See `docs/production-provisioning.md` (one-time CLI inside the production image, refuses to run
+twice, never prints the password, no default credentials). Rotate the provisioned password after
+first sign-in.
+
+## 6. Reverse proxy & HTTPS configuration (example: Caddy / nginx concepts)
+
+- Terminate TLS at the proxy; forward `Host`, `X-Forwarded-For`, `X-Forwarded-Proto: https`.
+- Set `FORWARDED_HEADERS_ENABLED=true` and `FORWARDED_PROXY=<proxy IP from container's view>`.
+  Verify: `curl -sI https://your-host/Account/Login` — response must not redirect-loop, and after
+  sign-in the auth cookie must carry the `Secure` attribute.
+- The app itself also emits HSTS in non-Development environments and security headers
+  (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy`). Do not add a second, conflicting CSP at the proxy.
+
+## 7. Persistent storage checks
+
+Volumes: `documents` → `/data/documents`, `dataprotection` → `/data/dataprotection`, `pgdata` →
+PostgreSQL data. Before first sign-in traffic:
+
+```bash
+docker volume ls | grep brokerdesk-prod
+docker run --rm -v brokerdesk-prod_documents:/data/documents alpine sh -c 'touch /data/documents/.write-test && rm /data/documents/.write-test && echo documents-writable'
+docker run --rm -v brokerdesk-prod_dataprotection:/data/dataprotection alpine sh -c 'ls *.xml 2>/dev/null | head'  # keys appear after first run
+```
+
+`/health` checks database **and** document-storage writability (a missing/unwritable documents
+root returns 503). It does not check SMTP or key-ring contents — verify those per §8/§11.
+
+**Container replacement:** recreating the web container against the same volumes preserves
+documents, keys, and DB. Recreating without the volumes loses documents and keys (users are
+logged out; pre-restart antiforgery/session data is unrecoverable). Treat volume deletion as
+data loss.
+
+## 8. Logging & monitoring signals
+
+Logs go to stdout (`docker compose logs` / orchestrator log collection). Operators can determine:
+
+- Liveness/readiness: `GET /health` → `Healthy` only when DB query **and** document-storage probe pass.
+- Background failures: `Background job cycle failed`, `Renewal scan failed for tenant …`,
+  `Notification dispatch: N sent, M failed` (recipient addresses are deliberately not logged).
+- Migration/startup failures: `Database migration attempt failed; retrying`, `Database initialization failed`.
+- Request failures generally surface as 5xx + framework logs; EF command logging is Warning-level
+  in Production (no SQL values at Information).
+
+Alert on: `/health` non-200 for >2 minutes, repeated background-cycle failures, notification
+failures trending up, container restarts (`docker inspect` restart count), disk usage of the
+three volumes. No metrics/tracing platform is bundled; scrape logs + health externally.
+
+## 9. Backup procedure
+
+```bash
+./scripts/prod-backup.sh   # pg_dump (custom format) + documents + dataprotection tgz into ./backups/
+```
+
+Schedule it (cron/systemd timer) with retention you choose (e.g. 14 daily + 4 weekly, off-host
+copy). Backups contain customer/financial data and encryption keys — encrypt at rest and restrict
+access accordingly.
+
+## 10. Restore procedure
+
+1. **Verify first (safe, recommended before any real restore):**
+   `./scripts/prod-restore-verify.sh ./backups/brokerdesk-<ts>.dump`
+   Restores into a throwaway database, checks `__EFMigrationsHistory` and `Tenants`, drops the
+   throwaway. The live DB is untouched. Verified in Round 20 against the dev stack.
+2. **Real restore:** stop the web service, drop/recreate the production database, restore the
+   dump with `pg_restore`, restore the `documents` and `dataprotection` volume contents from the
+   matching timestamped tarballs, then start the web service and check `/health` + sign-in.
+3. **Consistency:** DB dump and file tars are taken minutes apart, not atomically. A document
+   uploaded between the two may exist as a file without a DB row (orphan, harmless) or a DB row
+   without a file (download fails for that document). Prefer restoring all three artifacts from
+   the same backup timestamp; reconcile orphans manually if needed. Accidental-deletion recovery
+   depends solely on backup age — there is no soft-delete/recycle bin for documents beyond
+   financial-record retention in the DB.
+4. After restore, rotate nothing by default, but re-check SMTP and proxy settings, then run the
+   full test suites against the restored stack if it is staging.
+
+## 11. Upgrade procedure
+
+1. `./scripts/prod-backup.sh` and restore-verify the dump.
+2. `docker compose -f docker-compose.prod.yml build web` (new image), stop the web service.
+3. Start the new image (single instance). Watch for migration log lines; confirm `/health`.
+4. Provisioning CLI is not needed again (refuses duplicates); sign in and smoke-check one
+   financial flow and one document download.
+5. Rollback: redeploy previous image **and** restore the pre-upgrade backup (schema may have
+   moved forward; code-only rollback across a migration boundary is unsupported).
+
+## 12. Incident response basics
+
+- **App down:** check `/health`, container logs, DB health (`pg_isready` in compose healthcheck),
+  disk space on volumes. Restarting the web container is safe (jobs are lease-claimed and idempotent;
+  notification sends are at-least-once).
+- **DB down:** app startup retries migrations 10×3s then exits; compose restarts it
+  (`restart: unless-stopped`). Fix PostgreSQL first; do not hand-edit rows to "repair" financial
+  data — use the application's reversal/void flows so the audit trail stays intact.
+- **Suspected credential compromise:** reset the affected user's password (Team administration),
+  review `AuditLogs` for the actor, rotate SMTP/DB secrets in the secret store and restart.
+  DataProtection key rotation forces all sessions/antiforgery tokens invalid — acceptable in an
+  incident; back up current keys first if forensic continuity matters.
+- **Malicious upload suspected:** documents are outside the web root, served only after
+  authorization with canonical content types and `nosniff`; still quarantine the file from the
+  storage volume and audit `Document.Upload`/`Document.Download` rows for the actor.
+
+## 13. Known limitations (do not rediscover these during an incident)
+
+- Single-instance only (see §1). No multi-replica support.
+- No malware scanning of uploads — deployment prerequisite (§2 #3), not a code feature.
+- Email is at-least-once; `Sent` means SMTP accepted the message.
+- Auth rate limiting is per-instance fixed-window (10/min default); put real abuse limits at the proxy.
+- Health covers DB + document storage, not SMTP relay or key-ring sanity.
+- Backup/restore across artifacts is near-atomic, not transactional (§10.3).
+- No jurisdiction-specific tax/compliance rules are implemented or claimed; demo rating/tax
+  defaults must be legally configured before handling real customer data.
+- `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
+  passwords) must never be used in a Production deployment; startup now refuses demo seeding in
+  Production, but `ASPNETCORE_ENVIRONMENT=Development` in production would bypass several
+  protections (error pages, HTTPS) — treat the environment value as a security setting.
+
+## 14. Deployment checklist
+
+**Mandatory before first real user:**
+- [ ] TLS proxy in front; app port bound privately; forwarded headers on with the correct proxy IP
+- [ ] `ALLOWED_HOSTS` set; sign-in cookie verified `Secure` over the public URL
+- [ ] Secrets unique/random, supplied via secret store; `Seed__DemoData=false`
+- [ ] Platform admin provisioned via CLI; password rotated after first sign-in
+- [ ] Volumes verified writable (§7); `/health` returns `Healthy`
+- [ ] Backup job scheduled; one restore verified with `prod-restore-verify.sh`
+- [ ] Malware scanning arrangement for uploads documented and operating
+- [ ] Log collection + health alerting wired (§8)
+- [ ] SMTP relay sending test notification successfully
+
+**Optional improvements:** external metrics/tracing, WAF/rate limiting at proxy, automated
+off-host backup encryption/rotation tooling, object-storage migration for a future
+multi-instance topology.

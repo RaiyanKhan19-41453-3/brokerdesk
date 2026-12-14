@@ -526,6 +526,39 @@ The candidate query's tuple branch now requires the holder to hold a **granted t
 - Round 19: implementation `eedc0bb7816ee5e8b3ae5ede4cfe39923a8c7263` ↔ workflow **49160503070 ✅** (complete logs inspected: zero `warning CS` lines). Documentation commit is the commit containing this section; its exact SHA and workflow run are recorded in the round's final verification report (a commit cannot embed its own hash) and claimed only on that green run.
 - Local (Docker): unit 19 ✅ · integration/regression 120 ✅ (PostgreSQL smoke 1 + concurrency 7 + hardening 26) · E2E 5 ✅ — **144 unique tests**, 0 skipped; PostgreSQL suites additionally re-run standalone (34 executions, separately reported, never added to unique counts); **0 compiler warnings** from complete build output and complete CI logs.
 
+---
+
+## 30. Round-20 addendum — production readiness audit and remediation
+
+Baseline verified: implementation `eedc0bb7816ee5e8b3ae5ede4cfe39923a8c7263`, documentation `866bd8a5d1f1a0f3bbb8ec5e185fca3f398a577f` (HEAD before this round).
+
+### 30.1 Prioritized findings (verified during audit)
+| Pri | Finding | Evidence | Disposition |
+|---|---|---|---|
+| P1 | Production `appsettings.json` shipped a known dev DB password (connection-string fallback) and demo passwords (`Seed:DemoPasswords`) | `src/BrokerDesk.Web/appsettings.json` pre-fix; prod compose overrode the connection string, but the image alone fell back unsafely | **Fixed:** values moved to `appsettings.Development.json` (never loaded in Production); startup fails fast in Production without a connection string or with `Seed:DemoData=true` |
+| P1 | Auth cookie had no explicit `Secure` policy (SameAsRequest default); behind a TLS terminator without forwarded headers the app sees http | `Program.cs` cookie config pre-fix | **Fixed:** `SecurePolicy=Always` in Production / `Cookies:RequireSecure`; opt-in `ForwardedHeaders` (trusted proxies only, cleared defaults) |
+| P1 | Antiforgery-cookie regression introduced then caught by CI (run 49230862549): `SecurePolicy=Always` **throws** on non-SSL requests → 500 on every form | CI prod-smoke failure; reproduced locally (`InvalidOperationException` from `DefaultAntiforgery.CheckSSLConfig`) | **Fixed** in follow-up commit: antiforgery Always only with forwarded headers or explicit RequireSecure; regression test added; exact CI smoke sequence re-verified locally |
+| P1 (deployment prerequisite) | No malware scanning for uploads; signature+extension checks only | `DocumentService.DetectKind`; `docs/known-limitations.md` | **Not code-fixed** (no safe in-scope integration): documented as mandatory deployment prerequisite in runbook §2. Never claimed as protection |
+| P1 (deployment prerequisite) | Production compose exposed plain HTTP with no TLS guidance; `AllowedHosts: *` shipped | `docker-compose.prod.yml`, `appsettings.json` | **Fixed in part:** prod compose requires `ALLOWED_HOSTS`, forwarded-header env hooks, 30s graceful stop; TLS terminator + forwarded headers documented as mandatory (runbook §2/§6) |
+| P2 | No Content-Security-Policy; three inline `onclick` handlers | Views/Receipt, Statement, Quotations/Print | **Fixed:** enforcing CSP (`object-src 'none'`, `frame-ancestors 'none'`, `script-src 'self'`); handlers replaced with `data-print` + `site.js` |
+| P2 | `/health` covered DB only; document-volume failures invisible | `Program.cs` pre-fix | **Fixed:** `DocumentStorageHealthCheck` (root writable probe) joins `/health`; 503 when unavailable (tested) |
+| P2 | SMTP acceptance log recorded recipient email (PII accumulation) | `SmtpEmailSender` | **Fixed:** recipient removed from log line |
+| P2 | No backup/restore tooling or verification | repo scripts pre-fix | **Fixed:** `scripts/prod-backup.sh`, `scripts/prod-restore-verify.sh` (throwaway-DB restore only); verified locally (dump restored, 9 migration rows, throwaway dropped, volume tars created) |
+| — | Multi-replica deployment | filesystem storage, file key ring, in-process jobs, per-instance rate limit | **Architectural limitation, documented:** only single-instance topology (runbook §1) is supported; B is explicitly not claimed |
+
+No P0 (critical exploitable security/data-loss) defect was verified. Tenant isolation, DB-authoritative authorization, financial locking and document authorization were re-inspected and no change was warranted; the audit did not manufacture findings in areas already covered by rounds 1–19 evidence.
+
+### 30.2 Tests added (7 → 8 with the CI-regression test)
+`ProductionHardeningTests` (own parametrized factory): CSP/security headers on the login page; auth cookie `Secure` when required; forwarded-proto https from a trusted proxy yields a Secure auth cookie; Production fails fast without a connection string; Production fails fast with demo seeding; `/health` 200 healthy (DB+documents); `/health` 503 when the documents root is a file; Production login form renders over plain HTTP (antiforgery regression). `dotnet list package --vulnerable --include-transitive`: **no vulnerable packages** in any project.
+
+### 30.3 Evidence
+- Implementation commits: `e74911139882d1689cfb8eb4ee0bef98935c3f82` (initial hardening; CI run 49230862549 **failed** at prod-smoke login — the antiforgery regression above, fixed rather than hidden) and `9a96165d9e5f98815b6d65ac558ae8eb149abef6` (fix) ↔ workflow **49232107482 ✅** (complete logs inspected: zero `warning CS` lines; prod provisioning/health/login/DataProtection smoke green in CI).
+- Local (Docker): unit 19 ✅ · integration/regression 128 ✅ (incl. PostgreSQL smoke 1 + concurrency 7 + hardening 26 + production-hardening 8) · E2E 5 ✅ — **152 unique tests**, 0 skipped; PostgreSQL suites additionally re-run standalone (34 executions, separately reported); **0 compiler warnings** from complete build output and CI logs. Fresh-DB migrations (suites + CI prod-smoke fresh DB) and existing-DB upgrade (dev stack + local prod-image smoke on fresh DB) verified.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 20)
+Single-instance topology only; malware scanning, TLS termination, backup scheduling/retention, and jurisdiction-specific configuration are deployment prerequisites that code cannot supply (§30.1). Email remains at-least-once. Health does not cover SMTP. No production-readiness or compliance claim is made; see runbook `docs/production-runbook.md` for the supported topology and checklist.
+
 ### Remaining limitations (round 19)
 Claim-test candidate identification remains exclusion-based by necessity (server-owned backend; no production hook added) — now with exact attribution *within* the candidate definition (lock identity / blocking pids), which is the strongest metadata PostgreSQL exposes for both wait forms. Simultaneous-start races prove final-state invariants only. Not tested: load contention, multi-instance deployment. No production-readiness/compliance claim.
 

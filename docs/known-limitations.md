@@ -29,7 +29,7 @@ Last reviewed: 2026-12-12. Nothing below is hidden; several items are deliberate
 ## Platform/ops
 
 - Timestamps stored UTC; UI displays UTC-labelled times (tenant timezone is stored on the tenant but display conversion is partial — listed as backlog in `IMPLEMENTATION_STATUS.md`).
-- Production profile expects a TLS terminator in front (HTTPS redirection logs a warning when no HTTPS port is bound in the container).
+- Production profile expects a TLS terminator in front with `ForwardedHeaders` enabled for the trusted proxy (round 20; HTTPS redirection logs a warning when no HTTPS port is bound in the container). Full topology, prerequisites and procedures: `docs/production-runbook.md`.
 - Auth rate limit is per-instance fixed-window; behind multiple replicas use gateway limiting.
 - Health check covers the DB context only (not SMTP/storage), appropriate for liveness/readiness of the web tier.
 
