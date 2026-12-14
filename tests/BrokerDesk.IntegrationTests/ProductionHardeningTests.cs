@@ -293,4 +293,69 @@ public class ProductionHardeningTests
             await cmd.ExecuteNonQueryAsync();
         }
     }
+
+    private sealed class CapturingLogProvider : Microsoft.Extensions.Logging.ILoggerProvider
+    {
+        public System.Collections.Concurrent.ConcurrentBag<string> Entries { get; } = new();
+        public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) => new CapturingLogger(categoryName, Entries);
+        public void Dispose() { }
+
+        private sealed class CapturingLogger(string category, System.Collections.Concurrent.ConcurrentBag<string> entries) : Microsoft.Extensions.Logging.ILogger
+        {
+            private sealed record ScopeNode(string Text, ScopeNode? Parent);
+            private static readonly AsyncLocal<ScopeNode?> Scope = new();
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            {
+                var previous = Scope.Value;
+                Scope.Value = new ScopeNode(Render(state), previous);
+                return new Disposable(() => Scope.Value = previous);
+            }
+            public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+            public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                var parts = new List<string>();
+                for (var n = Scope.Value; n is not null; n = n.Parent) parts.Add(n.Text);
+                parts.Reverse();
+                var scopeText = string.Join(", ", parts);
+                entries.Add($"{category}|{logLevel}|scope=[{scopeText}]|{formatter(state, exception)}");
+            }
+            private static string Render(object? state)
+            {
+                if (state is System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, object>> pairs)
+                    return string.Join(", ", pairs.Select(kv => $"{kv.Key}={kv.Value}"));
+                return state?.ToString() ?? "";
+            }
+            private sealed class Disposable(Action dispose) : IDisposable { public void Dispose() => dispose(); }
+        }
+    }
+
+    [Fact]
+    public async Task RequestLogScope_DownstreamLogsCarryRequestAndTenantIds()
+    {
+        using var factory = new ProdFactory(extra: new()
+        {
+            ["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] = "Information",
+            ["Logging:LogLevel:Default"] = "Information"
+        });
+        var ids = await TestSeed.SeedAsync(factory.Services);
+        var capture = new CapturingLogProvider();
+        factory.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>().AddProvider(capture);
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Account/Login");
+        var response = await client.PostAsync("/Account/Login", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["Email"] = "owner-a@test.local", ["Password"] = "Test123!", ["RememberMe"] = "false",
+            ["__RequestVerificationToken"] = token
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        // Authenticated request: tenant context is resolved from the DB, so downstream EF logs
+        // must carry TenantId=<TenantA> in scope. (The anonymous login request itself correctly
+        // scopes TenantId=-.)
+        var index = await client.GetAsync("/Customers/Index");
+        Assert.Equal(HttpStatusCode.OK, index.StatusCode);
+        // EF command logs emitted inside the request must carry our scope (tenant of owner-a).
+        var hasTenant = capture.Entries.Any(e => e.Contains($"TenantId={ids.TenantA}", StringComparison.Ordinal));
+        Assert.True(hasTenant, "sample entries: " + string.Join(" || ", capture.Entries.Take(3)));
+        Assert.Contains(capture.Entries, e => e.Contains("RequestId=", StringComparison.Ordinal));
+    }
 }

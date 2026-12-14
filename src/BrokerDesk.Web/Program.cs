@@ -210,6 +210,20 @@ app.UseRouting();
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseMiddleware<TenantContextMiddleware>();
+// Correlation scope for structured logs (Round 25 observability): every log line emitted by
+// downstream handlers/services carries the ASP.NET request id and tenant id (no PII/secrets).
+app.Use(async (context, next) =>
+{
+    var tenantContext = context.RequestServices.GetService<ITenantContext>();
+    using (app.Logger.BeginScope(new Dictionary<string, object>
+    {
+        ["RequestId"] = context.TraceIdentifier,
+        ["TenantId"] = tenantContext?.TenantId?.ToString() ?? "-"
+    }))
+    {
+        await next();
+    }
+});
 app.UseAuthorization();
 
 app.Use(async (context, next) =>
