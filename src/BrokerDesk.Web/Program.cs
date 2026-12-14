@@ -28,8 +28,15 @@ if (builder.Environment.IsProduction() && builder.Configuration.GetValue<bool>("
     throw new InvalidOperationException("Seed:DemoData must be false in Production; demo seeding is development-only.");
 // PostgreSQL in all deployed environments. Integration tests replace this registration
 // with SQLite via WebApplicationFactory (see tests/BrokerDesk.IntegrationTests).
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseNpgsql(connectionString, npgsql => npgsql.EnableRetryOnFailure(5)));
+// NOTE (Round-24 production defect): do NOT EnableRetryOnFailure here. EF Core's retrying
+// execution strategy refuses user-initiated transactions, and the service layer deliberately
+// uses explicit transactions (tenant-row lock -> actor revalidation -> mutation) throughout.
+// With retry enabled, the first query inside any such transaction throws
+// InvalidOperationException in Production (found by the real-image E2E recovery test; the test
+// factories register Npgsql without retry, which masked it). Transient-failure retry would
+// require wrapping every unit of work in Database.CreateExecutionStrategy().ExecuteAsync(...)
+// -- a deliberate future refactor, not a registration flag.
+builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
 
 
 // ---- Identity ----

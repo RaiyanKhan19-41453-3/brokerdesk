@@ -83,6 +83,9 @@ jobs:
           docker volume rm brokerdesk-prodsmoke-keys >/dev/null 2>&1 || true
           docker compose exec -T postgres psql -U brokerdesk -d brokerdesk_dev -c "DROP DATABASE IF EXISTS brokerdesk_prodsmoke_ci;"
 
+      - name: End-to-end disaster recovery verification (disposable stacks, real backup + fresh-container restore)
+        run: bash scripts/e2e-recovery-verify.sh
+
       - name: Preserve logs on failure
         if: failure()
         run: |

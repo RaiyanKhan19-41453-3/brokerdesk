@@ -227,4 +227,70 @@ public class ProductionHardeningTests
             Directory.CreateDirectory(factory.DocsPath);
         }
     }
+
+    /// <summary>Factory that KEEPS the production DbContext registration (no Npgsql replacement),
+    /// pointed at a disposable PostgreSQL database via configuration.</summary>
+    private sealed class ProdRegistrationFactory : WebApplicationFactory<Program>
+    {
+        private readonly string _connectionString;
+        private readonly string _docsPath = Path.Combine(Path.GetTempPath(), "brokerdesk-prodreg-" + Guid.NewGuid().ToString("N"));
+        public ProdRegistrationFactory(string connectionString) { _connectionString = connectionString; Directory.CreateDirectory(_docsPath); }
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment("Testing");
+            builder.ConfigureAppConfiguration((_, cfg) => cfg.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:DefaultConnection"] = _connectionString,
+                ["Seed:DemoData"] = "false",
+                ["BackgroundJobs:Enabled"] = "false",
+                ["DocumentStorage:RootPath"] = _docsPath,
+                ["RateLimiting:AuthPermitLimit"] = "100000"
+            }));
+        }
+    }
+
+    [Fact]
+    public async Task ProdRegistration_ExplicitTransactionQuery_DoesNotThrowRetryStrategy()
+    {
+        // Regression (Round 24): production registered EnableRetryOnFailure(5), whose retrying
+        // execution strategy throws on the first query inside any user-initiated transaction —
+        // breaking every transactional service in Production while tests (which register Npgsql
+        // without retry) stayed green. This test uses the REAL production registration.
+        var baseConn = Environment.GetEnvironmentVariable("BROKERDESK_TEST_POSTGRES_BASE");
+        Assert.True(!string.IsNullOrWhiteSpace(baseConn),
+            "BROKERDESK_TEST_POSTGRES_BASE is not set: this regression test requires real PostgreSQL (like the other PG suites).");
+        var builder = new Npgsql.NpgsqlConnectionStringBuilder(baseConn);
+        var dbName = "brokerdesk_prodreg_" + Guid.NewGuid().ToString("N")[..12];
+        var serverConn = new Npgsql.NpgsqlConnectionStringBuilder(baseConn) { Database = "postgres" }.ConnectionString;
+        await using (var conn = new Npgsql.NpgsqlConnection(serverConn))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"CREATE DATABASE \"{dbName}\"";
+            await cmd.ExecuteNonQueryAsync();
+        }
+        try
+        {
+            builder.Database = dbName;
+            using var factory = new ProdRegistrationFactory(builder.ConnectionString);
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            Assert.Contains("Npgsql", db.Database.ProviderName ?? "", StringComparison.OrdinalIgnoreCase);
+            // The exact shape that threw in Production: user-initiated transaction + query inside it.
+            await using var tx = await db.Database.BeginTransactionAsync();
+            var userCount = await db.Users.CountAsync(); // must not throw (retry-strategy regression)
+            Assert.True(userCount >= 0);
+            await tx.CommitAsync();
+        }
+        finally
+        {
+            await using var conn = new Npgsql.NpgsqlConnection(serverConn);
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{dbName}'";
+            await cmd.ExecuteNonQueryAsync();
+            cmd.CommandText = $"DROP DATABASE IF EXISTS \"{dbName}\"";
+            await cmd.ExecuteNonQueryAsync();
+        }
+    }
 }
