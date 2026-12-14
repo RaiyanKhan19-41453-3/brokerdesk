@@ -157,14 +157,19 @@ forwarded-headers middleware, any non-https request in Production is rejected (4
    # direct plain-http to the app port must be 400 "HTTPS required" (not a login form)
    ```
 
-**Distinguishing states:** correct setup → forms render, both cookies `Secure`, generated
-links (e.g. password-reset emails) use `https://YOUR_HOST`. Missing forwarding → app refuses
-to start with a `ForwardedHeaders` startup error. Wrong proxy IP → forwarded headers ignored:
-generated links stay internal `http://…` (visible misconfiguration, no spoofed https accepted;
-with `Cookies:RequireSecure=true` this instead fails closed with antiforgery errors — prefer
-fixing the proxy IP). Untrusted direct clients cannot spoof scheme/host — headers apply only
-from the configured peer. Startup logs print only counts:
-`Forwarded headers: enabled=True, trustedProxies=1`.
+**Distinguishing states (Round-27/28 behaviour — read carefully):** correct setup → forms
+render, both cookies `Secure`, generated links (e.g. password-reset emails) use
+`https://YOUR_HOST`. Missing forwarding → app refuses to start with a `ForwardedHeaders`
+startup error. **Wrong trusted-proxy IP → forwarded headers are ignored, so the effective
+scheme stays `http` and Production https enforcement rejects the request with
+`400 "HTTPS required…"` — forms do not render at all** (Round 26's "links stay internal http"
+symptom predates enforcement; generated links are never produced over http in Production).
+Diagnose by checking, in order: the immediate peer IP the app sees (container network
+gateway / proxy container IP), that `FORWARDED_PROXY` equals it, and that the proxy actually
+sends `X-Forwarded-Proto: https`. Untrusted direct clients cannot spoof scheme/host — headers
+apply only from the configured peer, and the forwarded host is re-validated against
+`ALLOWED_HOSTS` after forwarding (the proxy must also set the original `Host` to the public
+hostname). Startup logs print only counts: `Forwarded headers: enabled=True, trustedProxies=1`.
 
 - The app itself also emits HSTS in non-Development environments and security headers
   (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,

@@ -706,6 +706,30 @@ New/changed in `ProductionHardeningTests`: `Production_WithoutForwardedHeaders_F
 - Platform assumption now explicit: Production requires a TLS-terminating trusted proxy (startup-enforced); direct-TLS-in-container topologies are not supported by the shipped image (http-only binding) and would need certificate configuration beyond this round. `/health` exemption means liveness probes over the internal hop still work while carrying no cookies.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 38. Round-28 addendum — HTTP→forwarded-HTTPS test proof corrected; forwarded-host validation ordering fixed
+
+### 38.1 Test-evidence weakness (as found)
+`Production_CorrectForwardedHttps_CookiesSecureAndLoginWorks` started its TestServer client at `https://localhost`, so the request scheme was https **before** any forwarded headers were applied — the test could pass even if forwarding did nothing. The Testing-env trusted-proxy test had the same flaw. Neither proved the Round-27 mechanism.
+
+### 38.2 Corrected proof
+The Production test now starts from plain `http://` with the peer explicitly set to the trusted proxy IP (`RemoteIpAddress` via a startup filter, since TestServer supplies no meaningful peer): the identical GET without `X-Forwarded-Proto` is rejected 400 by https enforcement (control leg), while with `X-Forwarded-Proto: https` / `X-Forwarded-Host: localhost` / `X-Forwarded-For: 203.0.113.9` it renders 200 — so the forwarded-header middleware demonstrably upgraded the effective scheme. The antiforgery cookie from that response carries `secure; samesite=strict; httponly`, and the login POST (same forwarded headers, cookie replayed explicitly because clients won't send Secure cookies over http) succeeds with a Secure auth cookie. The Testing-env test likewise now starts from http, so its Secure auth cookie can only arise from applied forwarding. New boundary tests: trusted proxy forwarding plain `http` → rejected; forwarded host must satisfy `AllowedHosts` (evil forwarded host rejected, allowed host passes). No production security check was weakened to achieve any of this.
+
+### 38.3 Defect found by the new test: forwarded host escaped AllowedHosts — FIXED
+The builder's automatic `HostFilteringMiddleware` runs on the **original** Host header before user middleware, so `X-Forwarded-Host` was never validated. `Program.cs` now adds an explicit `UseHostFiltering()` pass immediately after `UseForwardedHeaders()` (no-op when `AllowedHosts` is unset). The new test caught this because the "good" forwarded-host leg failed until ordering was understood and fixed; both legs now pass for the stated reasons, and the runbook requires proxies to set the original `Host` to the public hostname as well.
+
+### 38.4 Runbook correction
+§6's "wrong proxy → generated links stay internal http" guidance described pre-enforcement Round-26 behaviour and was wrong for the current code. It now documents: wrong/missing proxy trust → forwarded headers ignored → effective scheme http → **400 "HTTPS required…"** (no form, no generated links, no downgraded cookie), with the diagnosis order (peer IP → `FORWARDED_PROXY` → actual forwarded scheme) and the §3.1 two-phase gateway procedure unchanged.
+
+### 38.5 Evidence
+- Implementation commit `5361edd094d1ee56011f70296920e14ca255f1f5` ↔ workflow **49301850821 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 167 ✅ · E2E 5 ✅ — **191 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; E2E recovery drill re-verified locally after the host-filtering change.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 28)
+TestServer peer-IP simulation is explicit but synthetic (real peer IPs proven live in Rounds 26–27 container probes); forwarded-host validation now depends on pipeline ordering that future middleware changes must preserve (covered by the new test). Prior limitations stand.
+
 ### Remaining limitations (round 27)
 Cookie security in Production is now construction-guaranteed given the mandated topology; the remaining trust-root is operator proxy configuration itself (wrong-but-trusted proxy IP is an operator error the startup checks cannot detect — runbook §6 verification distinguishes it). Prior limitations (§§25–26) stand.
 
