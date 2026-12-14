@@ -597,6 +597,27 @@ Restore verification now takes the backup-set **directory**, validates the manif
 - Real-data round-trip with the new scripts against the dev stack: backup published one set directory (4 files); `prod-restore-verify.sh` verified manifest checksums, restored the seeded document (1 file, readable), DataProtection key (1, key-shaped), and PostgreSQL (9 migrations, 35 tables) into disposable destinations; a tampered copy was rejected (`checksum mismatch`, exit 1); throwaway DB count verified 0 afterwards.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 33. Round-23 addendum — race-safe no-replace backup publication
+
+Baseline verified: HEAD `86a01db2551100eafc7423296d0042b46d2e1a0d`, clean tree. The Round-22 publication step (`[ ! -e ]` check then `mv`) was confirmed racy in source: a competitor creating the destination between check and rename would make GNU `mv` nest staging inside it.
+
+### 33.1 Mechanism — FIXED AND TESTED
+Publication now uses `renameat2(..., RENAME_NOREPLACE)` invoked through a minimal `perl` syscall shim (x86_64 syscall 316, aarch64 276; fails closed with a stage-tagged error on other architectures or missing perl). The no-replace property is enforced by the kernel rename itself — there is no check/use window. Semantics were first verified directly in the container (success renames atomically; existing destination yields `EEXIST`, source untouched, no nesting), then built into `prod-backup.sh`. Adjacent hardening in the same step: staging directories are created mode `0700`, and all four artifacts are verified present/non-empty after the rename before any success message. Signals during publication: the rename syscall is atomic (it either happens or not — a complete set or no set); INT/TERM traps clean staging on all other paths; `kill -9` can still orphan a hidden `.staging-*` directory (never a final set; documented pruning).
+
+### 33.2 Deterministic race tests — FIXED AND TESTED
+No sleeps-as-proof: a `sha256sum` stub parks the backup process deterministically inside manifest generation (3rd/last checksum call signals readiness via file, waits for a go-file). Test 1 creates the intended destination (with sentinel) from the competing side while parked, releases, and asserts: non-zero exit with `[publish]` stage, sentinel directory byte-unchanged with no nested staging/backup inside it, staging cleaned, no new final set. Test 2 parks **two** backups at the same point with identical timestamps, releases both, and asserts exactly one publishes (manifest-valid) and the other fails cleanly — winner identity is not asserted, the invariant is. All Round-22 tests (23) still pass, including valid publish, every failure stage, collision suffixing, env handling, and restore rejection cases; the publish-failure injection now stubs `perl`.
+
+### 33.3 Evidence and limitations
+- Implementation commit `8d6e61894eb64899e853ec8678fd65fad357ccd5` ↔ workflow **49266227905 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 154 ✅ (incl. backup failure-injection 25) · E2E 5 ✅ — **178 unique tests**, 0 skipped; PostgreSQL suites re-run standalone (34 executions, separately reported); **0 compiler warnings**. Real-data publish + manifest-verified restore re-run against the dev stack (`0700` set dir, restore verified, sequential sets coexist).
+- Platform assumptions (documented, fail-closed): Linux x86_64/aarch64, `perl` present, staging and destination on the same filesystem (true by construction). Application-level recovery remains unproven by archive verification (§32), unchanged.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 23)
+`renameat2` availability is platform-dependent (documented fail-closed behaviour rather than silent fallback to racy `mv`); `kill -9` may orphan hidden staging directories; backups remain on-host unless the operator wires replication. No production-readiness or application-recovery claim is made.
+
 ### Remaining limitations (round 22)
 Atomicity is per-filesystem directory rename on the backup destination — cross-filesystem copies or object-storage uploads would need their own protocol. A kill -9 mid-run can leave a hidden `.staging-*` directory (never a final set; runbook documents pruning). Application-level recovery (sign-in/decrypt/download against restored artifacts) remains an operator smoke test, not automated or proven. Backup capture across artifacts is near-atomic in time, not transactional (§10 of runbook).
 

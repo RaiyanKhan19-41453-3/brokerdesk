@@ -154,14 +154,20 @@ directory with a matching manifest are **not** a complete set — e.g. leftovers
 run under a hidden `.staging-*` name, which the script deletes on failure/interruption.
 
 **Publication protocol and guarantees:** artifacts are generated and integrity-validated inside a
-hidden staging directory on the same filesystem, the manifest is generated from the validated
-staged artifacts, and the set is published with a **single directory rename**. Directory rename
-is atomic on one filesystem: observers see either no `brokerdesk-<ts>` directory or the complete
-set. This is not multi-file transactional atomicity in the database sense — the guarantee is
-specifically that no *partially published final set* can appear, and a failed attempt (dump,
-archive, validation, manifest, disk-space, or publish failure) exits non-zero with a
-stage-tagged message, cleans its staging directory, and leaves older sets untouched. An existing
-set directory is never overwritten (the timestamp suffix increments instead).
+hidden staging directory (mode `0700`) on the same filesystem, the manifest is generated from the
+validated staged artifacts, and the set is published with a **single
+`renameat2(RENAME_NOREPLACE)` directory rename** — create-or-fail is part of the rename itself, so
+a destination created concurrently after any existence check makes publication fail cleanly
+instead of nesting staging inside it (the check-then-`mv` race, closed in Round 23 with
+deterministic race tests). Directory rename is atomic on one filesystem: observers see either no
+`brokerdesk-<ts>` directory or the complete set. This is not multi-file transactional atomicity
+in the database sense — the guarantee is specifically that no *partially published final set* can
+appear, and a failed attempt (dump, archive, validation, manifest, disk-space, or publish
+failure) exits non-zero with a stage-tagged message, cleans its staging directory, and leaves
+older sets untouched. An existing set directory is never overwritten (the timestamp suffix
+increments instead). **Platform assumptions:** Linux on x86_64 or aarch64 with `perl` available
+for the syscall (the script fails closed at the publish stage otherwise); staging and destination
+must be on the same filesystem (guaranteed by construction — both live under the backup dir).
 
 **Configuration:** `POSTGRES_DB`/`POSTGRES_USER` come from the process environment if set,
 otherwise from `.env` in the repo root; an unsourceable `.env` or missing required variables fail
