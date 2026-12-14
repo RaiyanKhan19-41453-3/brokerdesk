@@ -576,6 +576,30 @@ Round 20's prod compose published `"${APP_PORT:-8080}:8080"` on all interfaces w
 - Local (Docker): unit 19 ✅ · integration/regression 129 ✅ (incl. production-hardening 9) · E2E 5 ✅ — **153 unique tests**, 0 skipped. One transient failure occurred on the first full run (`DemotedAdministrator_LosesPrivilegesImmediately`, SQLite shared-cache "unable to delete/modify user-function due to active statements" under parallel load) and passed on rerun along with the entire suite; PostgreSQL suites additionally re-run standalone (34 executions, separately reported). 0 compiler warnings from complete build output and CI logs. Fresh-DB migrations and prod-image smoke green in CI; prod compose stack loopback boundary verified locally as above.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 32. Round-22 addendum — atomic backup publication and failure-injection proof
+
+Baseline verified: HEAD `57c65ca23e8e625c8f75f89bbe998811c4fa599e`, clean tree. The Round-21 defect was confirmed in source: dump/documents/dataprotection/manifest were renamed to final names sequentially, so a late failure left a partial set under final names despite the script's "no final artifacts" claim.
+
+### 32.1 Publication protocol — FIXED AND TESTED
+`prod-backup.sh` now builds everything inside a hidden staging directory on the destination filesystem, validates each artifact in staging (`pg_restore --list`, `tar tzf`, non-empty checks, explicit `sha256sum`/`stat` checks — command-substitution failures do not trip `set -e`, as injection testing proved), generates the manifest from the staged artifacts, and publishes the complete set with **one directory rename** to `brokerdesk-<TS>/`. Guarantee, stated precisely: per-file renames are atomic per file only; a directory rename on one filesystem is atomic as a whole, so observers see either no final set directory or the complete set — never a partial final set. It is not transactional atomicity across hosts/filesystems. Existing sets are never overwritten (timestamp-suffix guard re-checked immediately before rename); staging is trap-cleaned on failure/INT/TERM; failures exit non-zero with a stage-tagged message (`[pg_dump]`, `[documents_validate]`, `[manifest]`, `[publish]`, …).
+
+### 32.2 Failure-injection tests — 23 facts, all passing
+`BackupScriptTests` executes both real scripts against fake docker and stubbed `df`/`sha256sum`/`mv`/`date` in disposable temp dirs (no real volumes/DBs): valid publish with manifest checksum verification; injected failures at dump create, dump empty output, dump validate, documents create/validate, DataProtection create/validate, manifest generation, publish rename, and disk-space — each asserting non-zero exit, stage identified, no new final set, staging cleaned, and a pre-existing older set byte-unchanged; timestamp collision (existing set untouched, suffixed set published); malformed `.env` fails clearly; missing required vars fail; external environment wins over `.env` (fake-docker log proves `-d externaldb`); restore verification of a valid set (incl. DROP DATABASE cleanup in the fake log) and rejection of missing artifact, corrupted archive, tampered artifact (checksum), modified manifest, mismatched cross-set documents archive, malformed manifest, and unexpected file. The manifest injection initially exposed the command-substitution weakness in the script itself; the script was fixed and the test then passes — the defect was in the implementation, not papered over in the test.
+
+### 32.3 Restore interface and configuration loading
+Restore verification now takes the backup-set **directory**, validates the manifest before restoring anything (exactly one manifest, exactly the three expected artifacts, SHA-256 + size per artifact, no unexpected/duplicate/malformed entries), then restores into disposable destinations only. Both scripts load `.env` explicitly: unsourceable `.env` exits 2 with a clear message, required variables are checked without printing secrets, and process-environment values take precedence over `.env` (documented in runbook §9).
+
+### 32.4 Evidence
+- Implementation commit `2015800630f95e1b6f6224b30c70cc2a0677b4b3` ↔ workflow **49254644446 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 152 ✅ (incl. backup failure-injection 23 + production-hardening 9) · E2E 5 ✅ — **176 unique tests**, 0 skipped; PostgreSQL suites additionally re-run standalone (34 executions, separately reported); **0 compiler warnings**.
+- Real-data round-trip with the new scripts against the dev stack: backup published one set directory (4 files); `prod-restore-verify.sh` verified manifest checksums, restored the seeded document (1 file, readable), DataProtection key (1, key-shaped), and PostgreSQL (9 migrations, 35 tables) into disposable destinations; a tampered copy was rejected (`checksum mismatch`, exit 1); throwaway DB count verified 0 afterwards.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 22)
+Atomicity is per-filesystem directory rename on the backup destination — cross-filesystem copies or object-storage uploads would need their own protocol. A kill -9 mid-run can leave a hidden `.staging-*` directory (never a final set; runbook documents pruning). Application-level recovery (sign-in/decrypt/download against restored artifacts) remains an operator smoke test, not automated or proven. Backup capture across artifacts is near-atomic in time, not transactional (§10 of runbook).
+
 ### Remaining limitations (round 21)
 Docker-internal proxy topology is render-verified, not exercised with a real proxy; application-level restore (sign-in/download against restored keys/documents) remains an operator smoke test, not automated; backups are near-atomic across artifacts and on-host unless the operator wires replication; single-instance topology, malware-scanning prerequisite, and at-least-once email unchanged from §30.
 

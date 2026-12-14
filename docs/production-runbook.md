@@ -143,48 +143,71 @@ three volumes. No metrics/tracing platform is bundled; scrape logs + health exte
 ## 9. Backup procedure
 
 ```bash
-./scripts/prod-backup.sh   # pg_dump (custom format) + documents + dataprotection tgz into ./backups/
+./scripts/prod-backup.sh   # publishes ONE backup-set directory: ./backups/brokerdesk-<ts>/
 ```
 
-The script writes temp files and atomically renames them only after integrity checks pass
-(`pg_restore --list`, `tar tzf`, non-empty checks); any failure exits non-zero, removes temp
-files, and leaves no final artifacts and no manifest. A successful run writes
-`brokerdesk-<ts>.manifest.txt` with SHA-256 checksums, sizes and timestamp for all three
-artifacts. It also verifies the expected volume names (`<project>_<volume>`) exist and that the
-destination has at least 100 MiB free. Schedule it (cron/systemd timer) with retention you choose
-(e.g. 14 daily + 4 weekly, off-host copy). Backups contain customer/financial data and encryption
-keys — encrypt at rest and restrict access accordingly. The script does not replicate off-host;
-that step is yours to configure and verify.
+**Layout:** each successful run publishes a single directory `brokerdesk-<UTC timestamp>/`
+containing `brokerdesk-<ts>.dump`, `documents-<ts>.tgz`, `dataprotection-<ts>.tgz` and
+`brokerdesk-<ts>.manifest.txt` (SHA-256 + size per artifact). A complete backup set is exactly
+such a directory whose manifest verifies (§10). Loose artifact files not in a `brokerdesk-<ts>/`
+directory with a matching manifest are **not** a complete set — e.g. leftovers from an interrupted
+run under a hidden `.staging-*` name, which the script deletes on failure/interruption.
+
+**Publication protocol and guarantees:** artifacts are generated and integrity-validated inside a
+hidden staging directory on the same filesystem, the manifest is generated from the validated
+staged artifacts, and the set is published with a **single directory rename**. Directory rename
+is atomic on one filesystem: observers see either no `brokerdesk-<ts>` directory or the complete
+set. This is not multi-file transactional atomicity in the database sense — the guarantee is
+specifically that no *partially published final set* can appear, and a failed attempt (dump,
+archive, validation, manifest, disk-space, or publish failure) exits non-zero with a
+stage-tagged message, cleans its staging directory, and leaves older sets untouched. An existing
+set directory is never overwritten (the timestamp suffix increments instead).
+
+**Configuration:** `POSTGRES_DB`/`POSTGRES_USER` come from the process environment if set,
+otherwise from `.env` in the repo root; an unsourceable `.env` or missing required variables fail
+immediately with exit code 2 (secrets are never printed). The script also verifies the expected
+volume names (`<project>_<volume>`) exist and the destination has ≥100 MiB free.
+
+Schedule it (cron/systemd timer) with retention you choose (e.g. 14 daily + 4 weekly, off-host
+copy). Backups contain customer/financial data and encryption keys — encrypt at rest and restrict
+access accordingly. The script does not replicate off-host; that step is yours to configure and
+verify. Prune old `brokerdesk-*` set directories only after a newer set has passed
+`prod-restore-verify.sh`.
 
 ## 10. Restore procedure
 
 1. **Verify first (safe, recommended before any real restore):**
-   `./scripts/prod-restore-verify.sh <dump> <documents.tgz> <dataprotection.tgz>`
-   Restores all three artifacts into disposable destinations only: PostgreSQL into a throwaway
-   database (migration history, table count and `Tenants` readability asserted), documents into a
-   temp directory (integrity + readability + file/byte counts reported), DataProtection keys into
-   a temp directory (≥1 `*.xml` key file, readable and key-shaped). Corrupt/missing artifacts fail
-   non-zero with cleanup (throwaway DB dropped, temp dirs removed). The live DB and volumes are
-   never touched. Verified end-to-end in Round 21 (incl. a seeded test document restored
-   readable and a corrupted-archive failure case).
+   `./scripts/prod-restore-verify.sh ./backups/brokerdesk-<ts>`
+   The argument is the backup-set **directory**. Before restoring anything it validates the
+   manifest: exactly one manifest, exactly the three expected artifacts, SHA-256 and size per
+   artifact verified, malformed/duplicate/unexpected entries rejected. It then restores into
+   disposable destinations only — PostgreSQL into a throwaway database (migration history, table
+   count and `Tenants` readability asserted), documents into a temp directory (integrity +
+   readability + counts), DataProtection keys into a temp directory (≥1 `*.xml` key file,
+   readable and key-shaped). Corrupt/missing/tampered artifacts fail non-zero with cleanup
+   (throwaway DB dropped, temp dirs removed); live DB and volumes are never touched. Verified
+   end-to-end in Rounds 21–22, including failure injection at every backup stage.
    **Not proven by this script:** application-level recovery — that a restored key ring actually
    decrypts pre-restart cookies/antiforgery tokens, and that users can sign in and download
    documents. After any real restore, smoke-test sign-in and one document download (§12).
-2. **Real restore:** stop the web service, drop/recreate the production database, restore the
+2. **Interrupted backups:** a killed run may leave a hidden `.staging-brokerdesk-*` directory;
+   no final `brokerdesk-*` set is published by an interrupted attempt. Delete stale `.staging-*`
+   directories older than your longest plausible backup window.
+3. **Real restore:** stop the web service, drop/recreate the production database, restore the
    dump with `pg_restore`, restore the `documents` and `dataprotection` volume contents from the
-   matching timestamped tarballs, then start the web service and check `/health` + sign-in.
-3. **Consistency:** DB dump and file tars are taken minutes apart, not atomically. A document
-   uploaded between the two may exist as a file without a DB row (orphan, harmless) or a DB row
-   without a file (download fails for that document). Prefer restoring all three artifacts from
-   the same backup timestamp; reconcile orphans manually if needed. Accidental-deletion recovery
-   depends solely on backup age — there is no soft-delete/recycle bin for documents beyond
-   financial-record retention in the DB.
-4. After restore, rotate nothing by default, but re-check SMTP and proxy settings, then run the
+   same backup set, then start the web service and check `/health` + sign-in.
+4. **Consistency:** artifacts in one set are captured minutes apart, not atomically. A document
+   uploaded mid-backup may exist as a file without a DB row (orphan, harmless) or a DB row without
+   a file (download fails for that document). Prefer restoring all artifacts from the same set;
+   reconcile orphans manually if needed. Accidental-deletion recovery depends solely on backup
+   age — there is no soft-delete/recycle bin for documents beyond financial-record retention in
+   the DB.
+5. After restore, rotate nothing by default, but re-check SMTP and proxy settings, then run the
    full test suites against the restored stack if it is staging.
 
 ## 11. Upgrade procedure
 
-1. `./scripts/prod-backup.sh` and restore-verify the dump.
+1. `./scripts/prod-backup.sh` and restore-verify the published backup-set directory.
 2. `docker compose -f docker-compose.prod.yml build web` (new image), stop the web service.
 3. Start the new image (single instance). Watch for migration log lines; confirm `/health`.
 4. Provisioning CLI is not needed again (refuses duplicates); sign in and smoke-check one
