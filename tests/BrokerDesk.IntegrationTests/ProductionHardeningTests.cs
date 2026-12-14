@@ -160,13 +160,15 @@ public class ProductionHardeningTests
         {
             ["ForwardedHeaders:Enabled"] = "true",
             ["ForwardedHeaders:KnownProxies:0"] = "127.0.0.1"
-        });
+        }, remoteIp: "127.0.0.1");
+        // Start from plain http (LoginRawAsync baseScheme http): the auth cookie can only become
+        // Secure here if the forwarded https scheme was actually applied by the middleware.
         var response = await LoginRawAsync(factory, req =>
         {
             req.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
             req.Headers.TryAddWithoutValidation("X-Forwarded-Host", "brokerdesk.example.com");
             req.Headers.TryAddWithoutValidation("X-Forwarded-For", "127.0.0.1");
-        });
+        }, baseScheme: "http");
         Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
         AssertAuthCookieSecure(response); // SameAsRequest sees the forwarded https scheme
     }
@@ -223,12 +225,23 @@ public class ProductionHardeningTests
     [Fact]
     public async Task Production_CorrectForwardedHttps_CookiesSecureAndLoginWorks()
     {
-        using var factory = new ProdFactory("Production", ProdForwardedConfig());
+        // Round-28 correction: the request STARTS as plain http from the explicitly configured
+        // trusted peer (127.0.0.1 via RemoteIpAddress). Only the forwarded headers may upgrade
+        // the effective scheme — proven by the control leg: the identical request WITHOUT
+        // X-Forwarded-Proto is rejected by Production https enforcement (400), while WITH it the
+        // form renders (200), so the middleware demonstrably applied the forwarded scheme.
+        using var factory = new ProdFactory("Production", ProdForwardedConfig(), remoteIp: "127.0.0.1");
         await TestSeed.SeedAsync(factory.Services);
         var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
-        client.BaseAddress = new Uri("https://localhost");
+        client.BaseAddress = new Uri("http://localhost");
+
+        var control = await client.GetAsync("/Account/Login");
+        Assert.Equal(HttpStatusCode.BadRequest, control.StatusCode);
+
         var getRequest = new HttpRequestMessage(HttpMethod.Get, "/Account/Login");
-        AddForwardedHeaders(getRequest);
+        getRequest.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        getRequest.Headers.TryAddWithoutValidation("X-Forwarded-Host", "localhost");
+        getRequest.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
         var getResponse = await client.SendAsync(getRequest);
         Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
         var antiforgeryCookies = getResponse.Headers.GetValues("Set-Cookie")
@@ -237,7 +250,12 @@ public class ProductionHardeningTests
         Assert.NotEmpty(antiforgeryCookies);
         Assert.All(antiforgeryCookies, c => Assert.Contains("secure", c.Split(';').Skip(1).Select(a => a.Trim()), StringComparer.OrdinalIgnoreCase));
 
-        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Account/Login");
+        var page = await getResponse.Content.ReadAsStringAsync();
+        var token = System.Text.RegularExpressions.Regex.Match(page, "<input[^>]*__RequestVerificationToken[^>]*value=\"([^\"]+)\"").Groups[1].Value;
+        Assert.NotEmpty(token);
+        // The antiforgery cookie is Secure; the TestServer client will not replay it over the
+        // http:// base address, so send it explicitly (same value the form was issued with).
+        var antiforgeryPair = antiforgeryCookies[0].Split(';')[0].Trim();
         var postRequest = new HttpRequestMessage(HttpMethod.Post, "/Account/Login")
         {
             Content = new FormUrlEncodedContent(new Dictionary<string, string>
@@ -246,10 +264,56 @@ public class ProductionHardeningTests
                 ["RememberMe"] = "false", ["__RequestVerificationToken"] = token
             })
         };
-        AddForwardedHeaders(postRequest);
+        postRequest.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        postRequest.Headers.TryAddWithoutValidation("X-Forwarded-Host", "localhost");
+        postRequest.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
+        postRequest.Headers.TryAddWithoutValidation("Cookie", antiforgeryPair);
         var postResponse = await client.SendAsync(postRequest);
         Assert.Equal(HttpStatusCode.Redirect, postResponse.StatusCode);
         AssertAuthCookieSecure(postResponse);
+    }
+
+    [Fact]
+    public async Task Production_TrustedProxyForwardingHttp_Rejected()
+    {
+        // Even from the trusted peer, a forwarded scheme of plain http must not pass Production
+        // https enforcement.
+        using var factory = new ProdFactory("Production", ProdForwardedConfig(), remoteIp: "127.0.0.1");
+        var client = factory.CreateClient();
+        client.BaseAddress = new Uri("http://localhost");
+        var request = new HttpRequestMessage(HttpMethod.Get, "/Account/Login");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "http");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Host", "localhost");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
+        var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Production_ForwardedHostMustSatisfyAllowedHosts()
+    {
+        var config = ProdForwardedConfig();
+        config["AllowedHosts"] = "brokerdesk.example.com";
+        using var factory = new ProdFactory("Production", config, remoteIp: "127.0.0.1");
+        var client = factory.CreateClient();
+        // A correctly behaving proxy sets the original Host to the public hostname, which is
+        // what the first (builder) host filter sees; the forwarded host is then re-validated
+        // after forwarding by the explicit second pass.
+        client.BaseAddress = new Uri("http://brokerdesk.example.com");
+
+        var evil = new HttpRequestMessage(HttpMethod.Get, "/Account/Login");
+        evil.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        evil.Headers.TryAddWithoutValidation("X-Forwarded-Host", "evil.example.com");
+        evil.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
+        var evilResponse = await client.SendAsync(evil);
+        Assert.Equal(HttpStatusCode.BadRequest, evilResponse.StatusCode);
+
+        var good = new HttpRequestMessage(HttpMethod.Get, "/Account/Login");
+        good.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        good.Headers.TryAddWithoutValidation("X-Forwarded-Host", "brokerdesk.example.com");
+        good.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.9");
+        var goodResponse = await client.SendAsync(good);
+        Assert.Equal(HttpStatusCode.OK, goodResponse.StatusCode);
     }
 
     [Fact]

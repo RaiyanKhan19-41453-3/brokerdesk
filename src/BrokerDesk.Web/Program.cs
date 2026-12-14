@@ -223,6 +223,11 @@ using (var scope = app.Services.CreateScope())
 
 // ---- Middleware pipeline ----
 if (forwardedEnabled) app.UseForwardedHeaders();
+// Second host-filter pass AFTER forwarded headers (Round 28): the builder's automatic
+// HostFilteringMiddleware runs on the ORIGINAL Host header before forwarding is applied, so a
+// forwarded host would otherwise escape AllowedHosts validation. Filtering again here validates
+// the effective (forwarded) host as well; with no AllowedHosts configured this is a no-op.
+app.UseHostFiltering();
 // Production scheme enforcement (Round 27): after forwarded headers have been applied, any
 // non-https request (direct http, or http with spoofed/ignored forwarding from an untrusted
 // source) is rejected BEFORE routing/controllers/antiforgery can issue a downgraded cookie or
