@@ -78,6 +78,27 @@ outside forwarded-header setups — only safe when every request arrives as http
 throws on plain-http requests by design when forced), `BackgroundJobs:Enabled=false` (only for
 dedicated-worker topologies we do not currently support).
 
+### 3.1 Clean deployment — exact procedure (exercised end-to-end in Round 26)
+
+From a fresh checkout on the Docker host (no `.env`, no volumes, no admin yet):
+
+```bash
+cp .env.example .env
+# Edit .env: set a long random POSTGRES_PASSWORD (never the example value),
+# ALLOWED_HOSTS=<your public hostname>, APP_PORT=<loopback port, default 8080>,
+# and FORWARDED_HEADERS_ENABLED/FORWARDED_PROXY when behind a TLS proxy (see §6).
+# Note: docker-compose.prod.yml pins ASPNETCORE_ENVIRONMENT=Production and
+# Seed__DemoData=false itself — those .env.example development values do not
+# carry into the production services, but keep them sane anyway.
+docker compose -f docker-compose.prod.yml up -d --build
+curl -fs http://127.0.0.1:${APP_PORT:-8080}/health    # expect: Healthy (DB + document storage)
+```
+
+Then provision the first platform administrator (§5), sign in over HTTPS through your proxy, and
+verify the auth cookie carries the `Secure` attribute (§6). If anything above fails, the failing
+step's logs are the diagnosis (`docker compose logs web`); do not add undocumented env vars to
+work around a failure without recording why.
+
 ## 4. Database provisioning & migration procedure
 
 1. Start PostgreSQL (compose `postgres` service, healthy check gates the web service).
@@ -94,7 +115,11 @@ dedicated-worker topologies we do not currently support).
 
 See `docs/production-provisioning.md` (one-time CLI inside the production image, refuses to run
 twice, never prints the password, no default credentials). Rotate the provisioned password after
-first sign-in.
+first sign-in. **The provisioning connection string's database must be your `POSTGRES_DB`** —
+provisioning into a differently named database succeeds silently (EF creates it) and the admin
+then cannot sign in to the real application database; this exact operator error was reproduced
+in Round 26. If an ENVIRONMENT-aliased `POSTGRES_PASSWORD` was changed after first boot, align
+the provisioning string with the credentials the running stack actually uses.
 
 ## 6. Reverse proxy & HTTPS configuration (example: Caddy / nginx concepts)
 
@@ -102,6 +127,11 @@ first sign-in.
 - Set `FORWARDED_HEADERS_ENABLED=true` and `FORWARDED_PROXY=<proxy IP from container's view>`.
   Verify: `curl -sI https://your-host/Account/Login` — response must not redirect-loop, and after
   sign-in the auth cookie must carry the `Secure` attribute.
+- **Wrong `FORWARDED_PROXY` symptom (Round-26 finding):** forms render but forwarded
+  `https`/host are ignored (generated links stay internal http). That is fail-visible by design;
+  fix the proxy IP (`docker network inspect <backend-network>` gateway is the usual value).
+  With `Cookies:RequireSecure=true` instead, a wrong proxy yields antiforgery 500s — another
+  reason to prefer correct forwarded-header configuration over forcing RequireSecure.
 - The app itself also emits HSTS in non-Development environments and security headers
   (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy`). Do not add a second, conflicting CSP at the proxy.
