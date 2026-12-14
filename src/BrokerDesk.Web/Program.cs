@@ -72,9 +72,16 @@ builder.Services.ConfigureApplicationCookie(options =>
     if (builder.Environment.IsProduction() || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
         options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 });
+// Antiforgery note: SecurePolicy=Always THROWS on non-SSL requests (framework-enforced), so it is
+// only safe when the scheme is guaranteed https-visible: forwarded headers from a trusted TLS
+// proxy, or an explicit operator RequireSecure. Direct-https deployments get Secure via
+// SameAsRequest; misconfigured plain-HTTP deployments render forms instead of 500ing (see runbook:
+// forwarded headers are REQUIRED behind a TLS terminator). The auth cookie above has no such
+// throw and stays Always in Production.
+var forwardedEnabledEarly = builder.Configuration.GetValue<bool>("ForwardedHeaders:Enabled");
 builder.Services.Configure<Microsoft.AspNetCore.Antiforgery.AntiforgeryOptions>(o =>
 {
-    if (builder.Environment.IsProduction() || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
+    if (forwardedEnabledEarly || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
         o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 });
 
@@ -111,7 +118,7 @@ builder.Services.AddRateLimiter(options =>
 });
 
 // ---- Forwarded headers (opt-in: only behind a trusted reverse proxy) ----
-var forwardedEnabled = builder.Configuration.GetValue<bool>("ForwardedHeaders:Enabled");
+var forwardedEnabled = forwardedEnabledEarly;
 if (forwardedEnabled)
 {
     builder.Services.Configure<ForwardedHeadersOptions>(o =>

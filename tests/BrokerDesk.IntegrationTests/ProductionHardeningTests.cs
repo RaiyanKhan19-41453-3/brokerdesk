@@ -151,6 +151,17 @@ public class ProductionHardeningTests
     }
 
     [Fact]
+    public async Task ProductionEnv_LoginFormRendersOverPlainHttp()
+    {
+        // Regression (round-20 CI): antiforgery SecurePolicy=Always throws on non-SSL requests.
+        // In Production without a trusted TLS proxy the login form must still render (200), not 500.
+        using var factory = new ProdFactory("Production", new() { ["Seed:DemoData"] = "false" });
+        var client = factory.CreateClient();
+        var response = await client.GetAsync("/Account/Login");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
     public void Production_MissingConnectionString_FailsFast()
     {
         using var factory = new ProdFactory("Production", new() { ["ConnectionStrings:DefaultConnection"] = "" });
