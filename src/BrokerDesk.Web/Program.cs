@@ -16,7 +16,21 @@ var builder = WebApplication.CreateBuilder(args);
 var keysPath = builder.Configuration["DataProtection:KeysPath"];
 if (!string.IsNullOrWhiteSpace(keysPath))
 {
-    Directory.CreateDirectory(keysPath);
+    // Fail fast with an actionable message (Round 29): a bare IOException here ("file already
+    // exists" / unauthorized) left operators guessing. Probe writability now, not at first use.
+    try
+    {
+        Directory.CreateDirectory(keysPath);
+        var probe = Path.Combine(keysPath, ".startup-probe-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(probe, "ok");
+        File.Delete(probe);
+    }
+    catch (Exception ex)
+    {
+        throw new InvalidOperationException(
+            $"DataProtection keys path '{keysPath}' is not usable ({ex.Message}). " +
+            "Check the volume mount exists and is writable by the application user (UID 1000).", ex);
+    }
     builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(keysPath));
 }
 
@@ -172,7 +186,11 @@ builder.Services.AddControllersWithViews(options =>
 {
     options.Filters.Add(new Microsoft.AspNetCore.Mvc.AutoValidateAntiforgeryTokenAttribute());
 });
-builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>("database").AddCheck<BrokerDesk.Web.Health.DocumentStorageHealthCheck>("documents");
+// Per-check timeouts (Round 29): without them a paused/hung PostgreSQL left /health hanging
+// >40s (observed live), which readiness probes cannot distinguish from a dead app.
+builder.Services.AddHealthChecks()
+    .AddCheck<BrokerDesk.Web.Health.DatabaseHealthCheck>("database", timeout: TimeSpan.FromSeconds(5))
+    .AddCheck<BrokerDesk.Web.Health.DocumentStorageHealthCheck>("documents", timeout: TimeSpan.FromSeconds(5));
 
 var app = builder.Build();
 
@@ -286,5 +304,21 @@ app.Use(async (context, next) =>
 
 app.MapStaticAssets();
 app.MapControllerRoute(name: "default", pattern: "{controller=Home}/{action=Index}/{id?}");
-app.MapHealthChecks("/health");
+app.MapHealthChecks("/health", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+{
+    // Per-check timeouts are registered on each check (5s): a hung dependency must surface
+    // as Unhealthy within seconds, not hang the probe (Round-29 paused-PostgreSQL exercise).
+    // JSON breakdown by component (names + statuses only — never exception text, which can
+    // contain host/user/path details). Lets an operator see WHICH dependency is down.
+    ResponseWriter = async (context, report) =>
+    {
+        context.Response.ContentType = "application/json; charset=utf-8";
+        var payload = new
+        {
+            status = report.Status.ToString(),
+            checks = report.Entries.Select(e => new { name = e.Key, status = e.Value.Status.ToString() })
+        };
+        await context.Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(payload));
+    }
+});
 app.Run();

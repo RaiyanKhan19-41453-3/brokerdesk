@@ -389,7 +389,12 @@ public class ProductionHardeningTests
         var client = factory.CreateClient();
         var response = await client.GetAsync("/health");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("Healthy", (await response.Content.ReadAsStringAsync()).Trim());
+        using var json = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("Healthy", json.RootElement.GetProperty("status").GetString());
+        var checks = json.RootElement.GetProperty("checks").EnumerateArray()
+            .ToDictionary(c => c.GetProperty("name").GetString()!, c => c.GetProperty("status").GetString());
+        Assert.Equal("Healthy", checks["database"]);
+        Assert.Equal("Healthy", checks["documents"]);
     }
 
     [Fact]
@@ -404,6 +409,15 @@ public class ProductionHardeningTests
             var client = factory.CreateClient();
             var response = await client.GetAsync("/health");
             Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            using var json = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("Unhealthy", json.RootElement.GetProperty("status").GetString());
+            var checks = json.RootElement.GetProperty("checks").EnumerateArray()
+                .ToDictionary(c => c.GetProperty("name").GetString()!, c => c.GetProperty("status").GetString());
+            Assert.Equal("Unhealthy", checks["documents"]);
+            Assert.Equal("Healthy", checks["database"]);
+            // No exception text in the response body (diagnostics belong in logs, not HTTP).
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.DoesNotContain(factory.DocsPath, body);
         }
         finally
         {
@@ -541,5 +555,19 @@ public class ProductionHardeningTests
         var hasTenant = capture.Entries.Any(e => e.Contains($"TenantId={ids.TenantA}", StringComparison.Ordinal));
         Assert.True(hasTenant, "sample entries: " + string.Join(" || ", capture.Entries.Take(3)));
         Assert.Contains(capture.Entries, e => e.Contains("RequestId=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DataProtectionKeysPath_IsFile_FailsFastWithActionableMessage()
+    {
+        var filePath = Path.Combine(Path.GetTempPath(), "brokerdesk-dpfile-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(filePath, "not a directory");
+        try
+        {
+            using var factory = new ProdFactory(extra: new() { ["DataProtection:KeysPath"] = filePath });
+            var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+            Assert.Contains("DataProtection keys path", ex.ToString());
+        }
+        finally { File.Delete(filePath); }
     }
 }
