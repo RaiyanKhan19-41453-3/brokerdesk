@@ -684,6 +684,31 @@ With `ForwardedHeaders:Enabled=true` and a wrong proxy IP, antiforgery `SecurePo
 - Local (Docker): unit 19 ✅ · integration/regression 160 ✅ · E2E 5 ✅ — **184 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions; **0 compiler warnings**; prod image build/provisioning smoke/E2E recovery green in CI.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 37. Round-27 addendum — Production antiforgery cookie security by construction
+
+### 37.1 Original defect and design
+Round 26 left Production antiforgery cookies on `SameAsRequest` (Secure only when the app happened to see https), because `SecurePolicy.Always` throws on http-scheme requests — demonstrated live when a wrong proxy IP 500'd every form. Simply restoring `Always` was therefore not an option. The Round-27 design makes the https precondition structural instead of hoped-for: **(1) startup validation** — Production refuses to start unless forwarded headers are enabled with ≥1 parseable trusted proxy (invalid IPs rejected by name; enabled-without-proxy and Production-without-forwarding are distinct actionable errors; a count-only diagnostic is logged); **(2) scheme enforcement** — immediately after `UseForwardedHeaders`, non-https requests in Production are rejected 400 ("HTTPS required…") before routing/antiforgery, `/health` exempt; **(3)** with (1)+(2) guaranteeing the scheme reaching antiforgery is always https in Production, antiforgery returns to `SecurePolicy.Always` in Production (auth cookie already `Always`). `Cookies:RequireSecure` semantics are now explicit: forces `Always` in any environment (https-only by operator intent). Development keeps `SameAsRequest` so local http works. A misconfigured proxy now fails visibly at startup or per-request — it can never silently downgrade a Production cookie, and untrusted peers' `X-Forwarded-*` headers are ignored by the unchanged trusted-proxy check (all defaults cleared, explicit `KnownProxies` only).
+
+### 37.2 Evidence (actual response headers, production image)
+- Forwarded https via trusted proxy: `.AspNetCore.Antiforgery.…=…; path=/; secure; samesite=strict; httponly`
+- Plain http direct to the app port: `HTTP/1.1 400` + "HTTPS required…" and **no** cookie issued
+- Development http: `…; path=/; samesite=strict; httponly` (no `secure`, forms work)
+- Trusted-proxy spoofing: Round-26 live probe (wrong proxy → reset links stayed internal; correct gateway → `https://brokerdesk.example.com/…`) plus automated tests below. TestServer supplies no peer IP, so the automated wrong-proxy test sets `RemoteIpAddress` explicitly via a startup filter — documented in the test.
+
+### 37.3 Tests (all passing, real Production registration)
+New/changed in `ProductionHardeningTests`: `Production_WithoutForwardedHeaders_FailsFast`, `Production_ForwardedEnabledWithoutProxies_FailsFast`, `Production_InvalidProxyIp_RejectedAtStartup`, `Production_CorrectForwardedHttps_CookiesSecureAndLoginWorks` (asserts actual `Set-Cookie` attributes on the live response + login redirect), `Production_PlainHttp_RejectedWithoutInsecureCookieDowngrade`, `Production_WrongProxySpoofedHttps_IgnoredAndRejected`, `DevelopmentEnv_PlainHttpWorks_AntiforgeryNotForcedSecure`. The Round-23 `ProductionEnv_LoginFormRendersOverPlainHttp` test is replaced by these stronger invariants (its plain-http success case is now precisely the forbidden behaviour). Existing trusted-proxy, disabled-spoof, and RequireSecure tests still pass. The E2E recovery script and CI prod-smoke were updated to the forwarded topology (gateway discovery after postgres-first start + forwarded curl headers) and re-verified locally and in CI.
+
+### 37.4 Evidence and limitations
+- Implementation commit `bd9a0adfa8b07f85798d62baf126ce207372d5a0` ↔ workflow **49290766762 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 165 ✅ · E2E 5 ✅ — **189 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
+- Platform assumption now explicit: Production requires a TLS-terminating trusted proxy (startup-enforced); direct-TLS-in-container topologies are not supported by the shipped image (http-only binding) and would need certificate configuration beyond this round. `/health` exemption means liveness probes over the internal hop still work while carrying no cookies.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 27)
+Cookie security in Production is now construction-guaranteed given the mandated topology; the remaining trust-root is operator proxy configuration itself (wrong-but-trusted proxy IP is an operator error the startup checks cannot detect — runbook §6 verification distinguishes it). Prior limitations (§§25–26) stand.
+
 ### Remaining limitations (round 26)
 Operator prerequisites from §35.1 stand unchanged (TLS/proxy operations evidenced only at loopback fidelity, malware scanning, scheduled off-host backups, legal configuration). Schema-changing rollback remains restore-based and was not exercised with a synthetic migration. **Verdict: OPERATIONALLY ACCEPTED FOR CONTROLLED STAGING** — documented procedures were independently exercised on disposable infrastructure, two real defects were found by doing so and fixed with regression tests; production acceptance still requires the §35.1 prerequisites evidenced in the target environment.
 

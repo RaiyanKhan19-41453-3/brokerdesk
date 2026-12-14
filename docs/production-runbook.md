@@ -68,7 +68,7 @@ Set in `.env` (never committed) or your orchestrator's secret store:
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | yes | Compose refuses to start unset. Use a long random password. |
 | `ALLOWED_HOSTS` | yes | Comma-separated public hostnames, e.g. `brokerdesk.example.com`. Must match the `Host` the proxy forwards. |
 | `APP_PORT` | no (default 8080) | Loopback host port the container HTTP is published on (`127.0.0.1` only). Behind a Docker-internal proxy this port is not published at all (see §1). |
-| `FORWARDED_HEADERS_ENABLED` | yes behind TLS proxy | Set `true` with `FORWARDED_PROXY`. |
+| `FORWARDED_HEADERS_ENABLED` | **yes (startup-validated)** | Production refuses to start without `true` plus ≥1 valid `FORWARDED_PROXY` (§6). |
 | `FORWARDED_PROXY` | yes when forwarded headers on | IP of your reverse proxy as seen from the container (usually the Docker bridge gateway). |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM` | yes in practice | No SMTP credentials in this deployment model; use a relay that permits the container's source or add authenticated SMTP support before exposing credentials. |
 | `ConnectionStrings__DefaultConnection` | via compose | Built from the `POSTGRES_*` vars by compose; app fails fast in Production if absent. |
@@ -90,6 +90,10 @@ cp .env.example .env
 # Note: docker-compose.prod.yml pins ASPNETCORE_ENVIRONMENT=Production and
 # Seed__DemoData=false itself — those .env.example development values do not
 # carry into the production services, but keep them sane anyway.
+# Two-phase start (Production requires a trusted proxy IP before web will boot — see §6):
+docker compose -f docker-compose.prod.yml up -d postgres
+GW=$(docker network inspect brokerdesk-prod_backend --format '{{(index .IPAM.Config 0).Gateway}}')
+printf 'FORWARDED_HEADERS_ENABLED=true\nFORWARDED_PROXY=%s\n' "$GW" >> .env
 docker compose -f docker-compose.prod.yml up -d --build
 curl -fs http://127.0.0.1:${APP_PORT:-8080}/health    # expect: Healthy (DB + document storage)
 ```
@@ -123,15 +127,45 @@ the provisioning string with the credentials the running stack actually uses.
 
 ## 6. Reverse proxy & HTTPS configuration (example: Caddy / nginx concepts)
 
-- Terminate TLS at the proxy; forward `Host`, `X-Forwarded-For`, `X-Forwarded-Proto: https`.
-- Set `FORWARDED_HEADERS_ENABLED=true` and `FORWARDED_PROXY=<proxy IP from container's view>`.
-  Verify: `curl -sI https://your-host/Account/Login` — response must not redirect-loop, and after
-  sign-in the auth cookie must carry the `Secure` attribute.
-- **Wrong `FORWARDED_PROXY` symptom (Round-26 finding):** forms render but forwarded
-  `https`/host are ignored (generated links stay internal http). That is fail-visible by design;
-  fix the proxy IP (`docker network inspect <backend-network>` gateway is the usual value).
-  With `Cookies:RequireSecure=true` instead, a wrong proxy yields antiforgery 500s — another
-  reason to prefer correct forwarded-header configuration over forcing RequireSecure.
+**Production startup now REQUIRES trusted forwarded headers fail-fast** (Round 27): the app
+refuses to start in Production unless `ForwardedHeaders__Enabled=true` and at least one valid
+`ForwardedHeaders__KnownProxies__0=<proxy IP>` is configured; invalid IPs are rejected by name.
+There is no supported plain-HTTP production mode, and no silent downgrade path: after the
+forwarded-headers middleware, any non-https request in Production is rejected (400,
+"HTTPS required…") before routing or antiforgery can issue a cookie — `/health` is exempt
+(internal probes only; restrict it at the proxy regardless).
+
+1. Terminate TLS at the proxy; forward `Host`, `X-Forwarded-For`, `X-Forwarded-Proto: https`.
+2. Determine the proxy IP **as seen from the web container** and set it before starting web:
+   start only PostgreSQL first so the backend network exists, read its gateway, then start web:
+
+   ```bash
+   docker compose -f docker-compose.prod.yml up -d postgres
+   GW=$(docker network inspect brokerdesk-prod_backend --format '{{(index .IPAM.Config 0).Gateway}}')
+   # put in .env: FORWARDED_HEADERS_ENABLED=true  FORWARDED_PROXY=$GW
+   docker compose -f docker-compose.prod.yml up -d web
+   ```
+
+   For a host proxy the peer is normally that gateway; for a Docker-internal proxy it is the
+   proxy container's IP on the shared network. Never set `*`/all-interface trust.
+3. Verify (safe, no credentials needed):
+
+   ```bash
+   curl -sI -H "X-Forwarded-Proto: https" -H "X-Forwarded-Host: YOUR_HOST" https://YOUR_HOST/Account/Login | grep -i set-cookie
+   # antiforgery cookie line must end with: secure; samesite=strict; httponly
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:${APP_PORT:-8080}/Account/Login
+   # direct plain-http to the app port must be 400 "HTTPS required" (not a login form)
+   ```
+
+**Distinguishing states:** correct setup → forms render, both cookies `Secure`, generated
+links (e.g. password-reset emails) use `https://YOUR_HOST`. Missing forwarding → app refuses
+to start with a `ForwardedHeaders` startup error. Wrong proxy IP → forwarded headers ignored:
+generated links stay internal `http://…` (visible misconfiguration, no spoofed https accepted;
+with `Cookies:RequireSecure=true` this instead fails closed with antiforgery errors — prefer
+fixing the proxy IP). Untrusted direct clients cannot spoof scheme/host — headers apply only
+from the configured peer. Startup logs print only counts:
+`Forwarded headers: enabled=True, trustedProxies=1`.
+
 - The app itself also emits HSTS in non-Development environments and security headers
   (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy`). Do not add a second, conflicting CSP at the proxy.
