@@ -752,4 +752,164 @@ public class ProductionHardeningTests
             services.Dispose();
         }
     }
+
+    // ---- Round-31 publication/lifecycle regression tests ----
+
+    private sealed class FlakyScopeFactory(TrackingScopeFactory tracking) : IServiceScopeFactory
+    {
+        public int FailCreateTimes;
+        public int FailResolveTimes;
+        public IServiceScope CreateScope()
+        {
+            if (Interlocked.Decrement(ref FailCreateTimes) >= 0 && FailCreateTimes >= 0)
+                throw new InvalidOperationException("scope creation boom (test)");
+            var scope = tracking.CreateScope();
+            if (Interlocked.Decrement(ref FailResolveTimes) >= 0 && FailResolveTimes >= 0)
+                return new ThrowingResolveScope(scope);
+            return scope;
+        }
+        private sealed class ThrowingResolveScope(IServiceScope inner) : IServiceScope
+        {
+            public IServiceProvider ServiceProvider => new ThrowingProvider(inner.ServiceProvider);
+            public void Dispose() => inner.Dispose();
+        }
+        private sealed class ThrowingProvider(IServiceProvider inner) : IServiceProvider
+        {
+            public object? GetService(Type serviceType) =>
+                serviceType == typeof(AppDbContext)
+                    ? throw new InvalidOperationException("DbContext resolution boom (test)")
+                    : inner.GetService(serviceType);
+        }
+    }
+
+    [Fact]
+    public async Task DbHealth_SyncSuccess_NoStaleTask_CacheExpiryStartsNewProbe()
+    {
+        using var factory = new ProdFactory();
+        var check = NewCheck(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        check.CacheTtl = TimeSpan.Zero;
+        var calls = 0;
+        check.ProbeOverride = _ => { Interlocked.Increment(ref calls); return Task.FromResult(true); }; // completes synchronously
+        Assert.Equal(HealthStatus.Healthy, (await check.CheckHealthAsync(new HealthCheckContext())).Status);
+        Assert.Equal(HealthStatus.Healthy, (await check.CheckHealthAsync(new HealthCheckContext())).Status);
+        Assert.Equal(HealthStatus.Healthy, (await check.CheckHealthAsync(new HealthCheckContext())).Status);
+        Assert.Equal(3, Volatile.Read(ref calls)); // stale-task bug would pin this at 1
+    }
+
+    [Fact]
+    public async Task DbHealth_SyncFailure_ThenRecovery_NotPoisoned()
+    {
+        using var factory = new ProdFactory();
+        var check = NewCheck(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        check.CacheTtl = TimeSpan.Zero;
+        var available = false;
+        var calls = 0;
+        check.ProbeOverride = _ => { Interlocked.Increment(ref calls); return Task.FromResult(available); };
+        Assert.Equal(HealthStatus.Unhealthy, (await check.CheckHealthAsync(new HealthCheckContext())).Status);
+        available = true;
+        Assert.Equal(HealthStatus.Healthy, (await check.CheckHealthAsync(new HealthCheckContext())).Status);
+        Assert.Equal(2, Volatile.Read(ref calls));
+    }
+
+    [Fact]
+    public async Task DbHealth_SyncThrow_ThenRecovery_NotPoisoned()
+    {
+        using var factory = new ProdFactory();
+        var check = NewCheck(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        check.CacheTtl = TimeSpan.Zero;
+        var shouldThrow = true;
+        check.ProbeOverride = _ => shouldThrow
+            ? throw new InvalidOperationException("sync probe boom (test)")
+            : Task.FromResult(true);
+        var first = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Unhealthy, first.Status);
+        shouldThrow = false;
+        Assert.Equal(HealthStatus.Healthy, (await check.CheckHealthAsync(new HealthCheckContext())).Status);
+    }
+
+    [Fact]
+    public async Task DbHealth_ScopeCreationThrows_ThenRecovers_NoScopeLeak()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var flaky = new FlakyScopeFactory(tracking) { FailCreateTimes = 1, FailResolveTimes = -1 };
+        var check = NewCheck(flaky);
+        check.CacheTtl = TimeSpan.Zero;
+        var first = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Unhealthy, first.Status);
+        Assert.Equal(0, tracking.Created);
+        Assert.Equal(0, tracking.Disposed);
+        var second = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Healthy, second.Status);
+        Assert.Equal(1, tracking.Created);
+        Assert.Equal(1, tracking.Disposed);
+    }
+
+    [Fact]
+    public async Task DbHealth_DbContextResolutionThrows_ScopeDisposedOnceThenRecovers()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var flaky = new FlakyScopeFactory(tracking) { FailCreateTimes = -1, FailResolveTimes = 1 };
+        var check = NewCheck(flaky);
+        check.CacheTtl = TimeSpan.Zero;
+        var first = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Unhealthy, first.Status);
+        Assert.Equal(1, tracking.Created);
+        Assert.Equal(1, tracking.Disposed); // created scope disposed even though resolution threw
+        var second = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Healthy, second.Status);
+        Assert.Equal(2, tracking.Created);
+        Assert.Equal(2, tracking.Disposed);
+    }
+
+    [Fact]
+    public async Task DbHealth_ConcurrentCallersShareScopeCreationFailure_ThenRecover()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var flaky = new FlakyScopeFactory(tracking) { FailCreateTimes = 1, FailResolveTimes = -1 };
+        var check = NewCheck(flaky);
+        check.CacheTtl = TimeSpan.FromSeconds(30);
+        // Start three callers without awaiting: the first publishes the probe (which fails
+        // synchronously at scope creation); the others join/cache that single failure.
+        var calls = new[]
+        {
+            check.CheckHealthAsync(new HealthCheckContext()),
+            check.CheckHealthAsync(new HealthCheckContext()),
+            check.CheckHealthAsync(new HealthCheckContext())
+        };
+        var results = await WithTimeout(Task.WhenAll(calls), "shared scope-creation failure");
+        Assert.All(results, r => Assert.Equal(HealthStatus.Unhealthy, r.Status));
+        Assert.Equal(0, tracking.Created); // creation failed before any scope existed; exactly one attempt
+        check.CacheTtl = TimeSpan.Zero;
+        var recovered = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Healthy, recovered.Status);
+        Assert.Equal(tracking.Created, tracking.Disposed);
+    }
+
+    [Fact]
+    public async Task DbHealth_ShutdownDuringProbe_ScopeDisposedOnceAfterSettle()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var lifetime = new FakeLifetime();
+        var check = NewCheck(tracking, lifetime);
+        check.ProbeTimeout = TimeSpan.FromSeconds(30);
+        check.CacheTtl = TimeSpan.Zero;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        check.ProbeOverride = async ct =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct); // observes linked probe token
+            return true;
+        };
+        var call = check.CheckHealthAsync(new HealthCheckContext());
+        await WithTimeout(started.Task, "probe start");
+        lifetime.StopApplication();
+        var result = await WithTimeout(call, "shutdown-cancelled probe");
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Equal(1, tracking.Created);
+        Assert.Equal(1, tracking.Disposed);
+    }
 }

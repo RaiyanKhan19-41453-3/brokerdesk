@@ -6,26 +6,30 @@ using Microsoft.Extensions.Logging;
 namespace BrokerDesk.Web.Health;
 
 /// <summary>
-/// Database readiness probe with bounded, single-flight lifecycle (Round 30).
+/// Database readiness probe with bounded, single-flight lifecycle (Rounds 30–31).
+///
+/// Publication protocol (race-safe under synchronous completion):
+/// the in-flight holder is a <see cref="TaskCompletionSource{T}"/> whose task is assigned to
+/// <c>_inflight</c> under the lock BEFORE the probe starts. The probe runner clears
+/// <c>_inflight</c> (identity-checked) and records the cached result under the lock, and only
+/// then completes the TCS. A probe that completes synchronously therefore cannot leave a stale
+/// completed task published (the Round-30 `??=` assignment race), and a probe that faults in
+/// scope creation/resolution is funnelled through the same cleanup path — a failed probe can
+/// never poison later checks.
 ///
 /// Guarantees:
 /// - At most ONE underlying database probe runs at any moment. Concurrent callers share the
-///   in-flight probe task; a result younger than <see cref="CacheTtl"/> is reused. Repeated
-///   health requests during an outage therefore cannot accumulate probes or exhaust the pool.
+///   published task; a result younger than <see cref="CacheTtl"/> is reused. Repeated health
+///   requests during an outage cannot accumulate probes or exhaust the connection pool.
 /// - The shared probe owns its service scope for its whole lifetime and disposes it exactly
-///   once in its own `finally`, whether it finishes, faults, or is cancelled. Callers never
-///   dispose shared state, and a caller cancelling/being abandoned cannot dispose a context
-///   still in use (the Round-29 per-request Task.Run design could).
-/// - Cancellation is linked: probe token = caller-independent CTS bounded by
-///   <see cref="ProbeTimeout"/> and host shutdown (`IHostApplicationLifetime`). Callers also
-///   stop waiting after <see cref="ProbeTimeout"/> even if the driver ignores cancellation
-///   (observed with Npgsql against a paused PostgreSQL in Round 29) — they return Unhealthy
-///   while the single shared probe settles in the background. The next caller joins that same
-///   probe rather than starting another, so abandoned work is bounded at one operation.
-/// - A pre-cancelled caller token returns Unhealthy immediately without starting a probe or
-///   creating a scope.
-/// Shutdown: ApplicationStopping cancels the probe token; in-flight probes settle promptly
-/// (driver permitting) instead of outliving the host.
+///   once in its own `finally`, including when scope creation or DbContext resolution fails
+///   (scope created inside the try; null-safe dispose). Callers never dispose shared state.
+/// - Cancellation is linked: probe token = host ApplicationStopping + <see cref="ProbeTimeout"/>
+///   budget. Callers additionally stop waiting at the budget even if the driver ignores
+///   cancellation (observed with Npgsql against a paused PostgreSQL) — they return Unhealthy
+///   while the single shared probe settles; the next caller joins that same probe. Cancellation
+///   is never claimed to forcibly terminate a driver operation that ignores its token.
+/// - A pre-cancelled caller returns Unhealthy immediately without starting a probe or scope.
 /// </summary>
 public sealed class DatabaseHealthCheck(
     IServiceScopeFactory scopeFactory,
@@ -35,8 +39,8 @@ public sealed class DatabaseHealthCheck(
     internal TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromSeconds(3);
     internal TimeSpan CacheTtl { get; set; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Test seam: replaces the raw DB operation (scope lifecycle and single-flight
-    /// behaviour under test remain the production code path).</summary>
+    /// <summary>Test seam: replaces the raw DB operation (scope lifecycle, publication, and
+    /// single-flight behaviour under test remain the production code path).</summary>
     internal Func<CancellationToken, Task<bool>>? ProbeOverride { get; set; }
 
     private readonly object _gate = new();
@@ -54,7 +58,18 @@ public sealed class DatabaseHealthCheck(
         {
             if (_inflight is null && DateTimeOffset.UtcNow - _completedAt < CacheTtl)
                 return _lastResult;
-            _inflight ??= ProbeAndRememberAsync();
+            if (_inflight is null)
+            {
+                // Publish FIRST (under lock), then start. If the probe completes synchronously,
+                // its cleanup re-enters the lock (Monitor is reentrant), identity-clears
+                // _inflight and sets the cache — the assignment below can therefore never
+                // resurrect a stale completed task.
+                var tcs = new TaskCompletionSource<HealthCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _inflight = tcs.Task;
+                _ = RunProbeAsync(tcs);
+                if (_inflight is null)
+                    return _lastResult; // completed synchronously during start; cache is fresh
+            }
             probe = _inflight;
         }
 
@@ -71,25 +86,39 @@ public sealed class DatabaseHealthCheck(
         return await probe;
     }
 
-    private async Task<HealthCheckResult> ProbeAndRememberAsync()
+    /// <summary>Runs the probe to completion, records the cache, clears the published holder
+    /// (identity-checked), and only then releases waiters. Never faults: every failure mode is
+    /// funnelled to an Unhealthy result, so the discarded task cannot lose an exception.</summary>
+    private async Task RunProbeAsync(TaskCompletionSource<HealthCheckResult> tcs)
     {
-        var result = await ProbeAsync();
+        HealthCheckResult result;
+        try
+        {
+            result = await ProbeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Database health probe failed unexpectedly");
+            result = HealthCheckResult.Unhealthy(ex.Message);
+        }
         lock (_gate)
         {
             _lastResult = result;
             _completedAt = DateTimeOffset.UtcNow;
-            _inflight = null;
+            if (ReferenceEquals(_inflight, tcs.Task))
+                _inflight = null;
         }
-        return result;
+        tcs.TrySetResult(result);
     }
 
     private async Task<HealthCheckResult> ProbeAsync()
     {
-        using var scope = scopeFactory.CreateScope();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
         cts.CancelAfter(ProbeTimeout);
+        IServiceScope? scope = null;
         try
         {
+            scope = scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             bool connected;
             if (ProbeOverride is not null)
@@ -113,6 +142,10 @@ public sealed class DatabaseHealthCheck(
         {
             logger.LogWarning(ex, "Database health check failed");
             return HealthCheckResult.Unhealthy(ex.Message);
+        }
+        finally
+        {
+            scope?.Dispose();
         }
     }
 }
