@@ -169,9 +169,26 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
             {
                 var token = await users.GeneratePasswordResetTokenAsync(user);
                 var link = Url.Action(nameof(ResetPassword), "Account", new { email = user.Email, token = token }, Request.Scheme);
-                await notifications.QueueEmailAsync(user.TenantId ?? Guid.Empty, user.Id, user.CustomerId, user.Email,
-                    "Reset your BrokerDesk password",
-                    $"Use this link to reset your password (valid for a limited time): {link}", "ApplicationUser", user.Id, ct);
+                // Anonymous request: establish the target user's tenant context (from the DB
+                // record, never from request input) so the notification write passes the
+                // write-side tenant guard — same pattern as Register. Platform admins use the
+                // platform bypass context. Without this, QueueEmailAsync threw
+                // "Cannot create a tenant record without an agency context" (500) for every
+                // password reset (Round-26 finding).
+                if (user.TenantId.HasValue)
+                    tenantContext.Set(user.TenantId.Value, user.Id, user.Email);
+                else
+                    tenantContext.Set(null, user.Id, user.Email, isPlatformAdmin: true);
+                try
+                {
+                    await notifications.QueueEmailAsync(user.TenantId ?? Guid.Empty, user.Id, user.CustomerId, user.Email,
+                        "Reset your BrokerDesk password",
+                        $"Use this link to reset your password (valid for a limited time): {link}", "ApplicationUser", user.Id, ct);
+                }
+                finally
+                {
+                    tenantContext.Clear();
+                }
             }
         }
         // Always show the same message to avoid account enumeration.

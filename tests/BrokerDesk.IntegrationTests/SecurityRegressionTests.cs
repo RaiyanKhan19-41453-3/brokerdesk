@@ -4,6 +4,7 @@ using BrokerDesk.Web.Controllers;
 using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -1295,5 +1296,108 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.Equal(HttpStatusCode.Redirect, createOwner.StatusCode);
         var paCreated = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == "pa-created-owner@test.local");
         Assert.NotNull(paCreated);
+    }
+
+    [Fact]
+    public async Task ForgotPassword_TenantUser_QueuesResetNotificationWithout500()
+    {
+        // Round-26 regression: anonymous password-reset queuing threw
+        // "Cannot create a tenant record without an agency context" (500) because no tenant
+        // context was established before the notification write.
+        var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        var response = await HttpTestHelpers.PostFormAsync(client, "/Account/ForgotPassword", new Dictionary<string, string>
+        {
+            ["Email"] = "owner-a@test.local"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("password reset link has been queued", body);
+        await using var db = await AdminDbAsync();
+        var note = await db.Notifications.AsNoTracking()
+            .Where(n => n.RecipientEmail == "owner-a@test.local" && n.Subject.Contains("password"))
+            .OrderByDescending(n => n.CreatedAtUtc).FirstOrDefaultAsync();
+        Assert.NotNull(note);
+        Assert.Equal(_ids.TenantA, note!.TenantId);
+        Assert.Contains("/Account/ResetPassword", note.Body);
+    }
+
+    [Fact]
+    public async Task ForgotPassword_PlatformAdmin_QueuesResetNotificationWithout500()
+    {
+        var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        var response = await HttpTestHelpers.PostFormAsync(client, "/Account/ForgotPassword", new Dictionary<string, string>
+        {
+            ["Email"] = "platform-admin@test.local"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await using var db = await AdminDbAsync();
+        Assert.True(await db.Notifications.AsNoTracking()
+            .AnyAsync(n => n.RecipientEmail == "platform-admin@test.local" && n.Subject.Contains("password")));
+    }
+
+    [Fact]
+    public async Task ForgotPassword_UnknownEmail_SameConfirmationAndNoNotification()
+    {
+        var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        var before = await (await AdminDbAsync()).Notifications.CountAsync(n => n.Subject.Contains("password"));
+        var response = await HttpTestHelpers.PostFormAsync(client, "/Account/ForgotPassword", new Dictionary<string, string>
+        {
+            ["Email"] = "definitely-not-registered@nowhere.local"
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("password reset link has been queued", body); // anti-enumeration: unchanged
+        var after = await (await AdminDbAsync()).Notifications.CountAsync(n => n.Subject.Contains("password"));
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task PasswordReset_EndToEnd_NewPasswordWorksOldRejected()
+    {
+        // Full credential-rotation round-trip (Round 26): queue -> token from the notification
+        // -> reset POST -> sign-in with the new password; old password rejected.
+        var email = $"reset-e2e-{Guid.NewGuid():N}"[..26] + "@test.local";
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = new ApplicationUser
+            {
+                UserName = email, Email = email, EmailConfirmed = true, FullName = "Reset E2E",
+                TenantId = _ids.TenantA, IsActive = true
+            };
+            Assert.True((await users.CreateAsync(user, "Start123!")).Succeeded);
+        }
+
+        var anon = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        var forgot = await HttpTestHelpers.PostFormAsync(anon, "/Account/ForgotPassword",
+            new Dictionary<string, string> { ["Email"] = email });
+        Assert.Equal(HttpStatusCode.OK, forgot.StatusCode);
+
+        await using var db = await AdminDbAsync();
+        var note = await db.Notifications.AsNoTracking()
+            .Where(n => n.RecipientEmail == email && n.Subject.Contains("password"))
+            .OrderByDescending(n => n.CreatedAtUtc).FirstAsync();
+        var tokenRaw = note.Body[(note.Body.IndexOf("token=", StringComparison.Ordinal) + 6)..].Trim();
+        var token = Uri.UnescapeDataString(tokenRaw.Split([' ', '\n', '\r'])[0]);
+
+        var reset = await HttpTestHelpers.PostFormAsync(anon, "/Account/ResetPassword", new Dictionary<string, string>
+        {
+            ["Email"] = email, ["Token"] = token, ["NewPassword"] = "Rotated123!"
+        });
+        Assert.Equal(HttpStatusCode.Redirect, reset.StatusCode);
+        Assert.Contains("/Account/Login", reset.Headers.Location?.ToString() ?? "");
+
+        var loginNew = await HttpTestHelpers.PostFormAsync(
+            _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true }),
+            "/Account/Login", new Dictionary<string, string>
+            { ["Email"] = email, ["Password"] = "Rotated123!", ["RememberMe"] = "false" });
+        Assert.Equal(HttpStatusCode.Redirect, loginNew.StatusCode);
+        Assert.DoesNotContain("/Account/Login", loginNew.Headers.Location?.ToString() ?? "/Account/Login");
+
+        var loginOld = await HttpTestHelpers.PostFormAsync(
+            _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true }),
+            "/Account/Login", new Dictionary<string, string>
+            { ["Email"] = email, ["Password"] = "Start123!", ["RememberMe"] = "false" });
+        Assert.Equal(HttpStatusCode.OK, loginOld.StatusCode); // back to login form with error
     }
 }
