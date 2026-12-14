@@ -32,11 +32,15 @@ services:
       DocumentStorage__RootPath: /data/documents
       DataProtection__KeysPath: /data/dataprotection
       Seed__DemoData: "false"
+      ASPNETCORE_ALLOWEDHOSTS: ${ALLOWED_HOSTS:?set ALLOWED_HOSTS in .env (comma-separated public hostnames)}
+      ForwardedHeaders__Enabled: ${FORWARDED_HEADERS_ENABLED:-false}
+      ForwardedHeaders__KnownProxies__0: ${FORWARDED_PROXY:-}
     volumes:
       - documents:/data/documents
       - dataprotection:/data/dataprotection
     ports:
       - "${APP_PORT:-8080}:8080"
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy

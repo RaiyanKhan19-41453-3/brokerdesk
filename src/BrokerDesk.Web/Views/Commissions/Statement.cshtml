@@ -6,7 +6,7 @@
     var reversals = (List<BrokerDesk.Domain.CommissionAllocationReversal>)ViewData["Reversals"]!;
 }
 <div class="page-head no-print"><div><h1>Commission statement</h1><p class="lead">@carrier.Name</p></div>
-<div class="actions"><button class="btn" onclick="window.print()" type="button">Print</button><a class="btn btn-outline" asp-action="Index">Commissions</a></div></div>
+<div class="actions"><button class="btn" data-print="true" type="button">Print</button><a class="btn btn-outline" asp-action="Index">Commissions</a></div></div>
 <div class="card">
 <h2 style="margin-top:0;">@carrier.Name — commission entries</h2>
 @if (entries.Count == 0) { <p class="muted">No entries.</p> }

@@ -1,0 +1,198 @@
+using System.Net;
+using BrokerDesk.Application;
+using BrokerDesk.Infrastructure;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BrokerDesk.IntegrationTests;
+
+/// <summary>
+/// Round-20 production-hardening proofs: shipped-config secrets hygiene, production startup
+/// fail-fast, secure cookies, forwarded-headers behind a TLS proxy, security headers, and the
+/// storage health check. Uses a parametrized factory so environment/config scenarios that the
+/// shared Testing factory cannot express (Production env, secure-cookie requirement, forwarded
+/// headers) are exercised through the real pipeline.
+/// </summary>
+public class ProductionHardeningTests
+{
+    private sealed class ProdFactory : WebApplicationFactory<Program>, IDisposable
+    {
+        private readonly SqliteConnection _connection = new($"Data Source=file:brokerdesk-prod-{Guid.NewGuid():N}?mode=memory&cache=shared");
+        private readonly string _environment;
+        private readonly Dictionary<string, string?> _extra;
+        public string DocsPath { get; } = Path.Combine(Path.GetTempPath(), "brokerdesk-prod-" + Guid.NewGuid().ToString("N"));
+
+        public ProdFactory(string environment = "Testing", Dictionary<string, string?>? extra = null)
+        {
+            _connection.Open();
+            _environment = environment;
+            _extra = extra ?? new Dictionary<string, string?>();
+            Directory.CreateDirectory(DocsPath);
+        }
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment(_environment);
+            var cfg = new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:DefaultConnection"] = "Data Source=unused.db",
+                ["Seed:DemoData"] = "false",
+                ["BackgroundJobs:Enabled"] = "false",
+                ["DocumentStorage:RootPath"] = DocsPath,
+                ["RateLimiting:AuthPermitLimit"] = "100000",
+                ["Smtp:Host"] = "localhost",
+                ["Smtp:Port"] = "1025"
+            };
+            builder.ConfigureAppConfiguration((_, c) => c.AddInMemoryCollection(cfg));
+            // UseSetting has the highest config precedence (beats container env vars such as
+            // Seed__DemoData / ConnectionStrings__DefaultConnection from the dev compose file).
+            foreach (var (k, v) in _extra) builder.UseSetting(k, v ?? string.Empty);
+            builder.ConfigureServices(services =>
+            {
+                var dbDescriptors = services.Where(d =>
+                    d.ServiceType == typeof(DbContextOptions<AppDbContext>) ||
+                    d.ServiceType == typeof(AppDbContext) ||
+                    (d.ServiceType.FullName?.Contains("IDbContextOptionsConfiguration") ?? false) ||
+                    (d.ImplementationType?.FullName?.Contains("Npgsql") ?? false) ||
+                    (d.ServiceType.FullName?.Contains("Npgsql") ?? false)).ToList();
+                foreach (var d in dbDescriptors) services.Remove(d);
+                services.AddDbContext<AppDbContext>(options => options.UseSqlite(_connection));
+                services.AddScoped<IApplicationDbContext>(sp => sp.GetRequiredService<AppDbContext>());
+                services.AddSingleton<IEmailSender>(new FakeEmailSender());
+            });
+        }
+
+        public new void Dispose()
+        {
+            base.Dispose();
+            _connection.Dispose();
+            try { if (File.Exists(DocsPath)) File.Delete(DocsPath); else Directory.Delete(DocsPath, true); } catch { /* best effort */ }
+            GC.SuppressFinalize(this);
+        }
+    }
+
+    private static async Task<HttpResponseMessage> LoginRawAsync(ProdFactory factory, Action<HttpRequestMessage>? decorate = null)
+    {
+        // Each test uses its own factory (fresh SQLite database), so seeding runs exactly once here.
+        TestSeed.SeedAsync(factory.Services).GetAwaiter().GetResult();
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        client.BaseAddress = new Uri("https://localhost");
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Account/Login");
+        var request = new HttpRequestMessage(HttpMethod.Post, "/Account/Login")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["Email"] = "platform-admin@test.local",
+                ["Password"] = "Test123!",
+                ["RememberMe"] = "false",
+                ["__RequestVerificationToken"] = token
+            })
+        };
+        decorate?.Invoke(request);
+        return await client.SendAsync(request);
+    }
+
+    private static void AssertAuthCookieSecure(HttpResponseMessage response)
+    {
+        var cookies = response.Headers.TryGetValues("Set-Cookie", out var values)
+            ? values.SelectMany(v => v.Split(',', StringSplitOptions.RemoveEmptyEntries)).ToList()
+            : [];
+        var auth = cookies.FirstOrDefault(c => c.Contains(".AspNetCore.Identity.Application", StringComparison.OrdinalIgnoreCase));
+        Assert.True(auth is not null, $"Auth cookie not set. Set-Cookie: {string.Join(" | ", cookies)}");
+        Assert.Contains("secure", auth!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SecurityHeaders_LoginPageCarriesCspAndFrameProtections()
+    {
+        using var factory = new ProdFactory();
+        var client = factory.CreateClient();
+        var response = await client.GetAsync("/Account/Login");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(response.Headers.TryGetValues("Content-Security-Policy", out var csp));
+        var policy = string.Join(" ", csp);
+        Assert.Contains("default-src 'self'", policy);
+        Assert.Contains("script-src 'self'", policy);
+        Assert.Contains("object-src 'none'", policy);
+        Assert.Contains("frame-ancestors 'none'", policy);
+        Assert.Equal("nosniff", Assert.Single(response.Headers.GetValues("X-Content-Type-Options")));
+        Assert.Equal("DENY", Assert.Single(response.Headers.GetValues("X-Frame-Options")));
+    }
+
+    [Fact]
+    public async Task SecureCookies_WhenRequired_AuthCookieIsSecure()
+    {
+        using var factory = new ProdFactory(extra: new() { ["Cookies:RequireSecure"] = "true" });
+        var response = await LoginRawAsync(factory);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        AssertAuthCookieSecure(response);
+    }
+
+    [Fact]
+    public async Task ForwardedHeaders_TrustedProxyHttps_YieldsSecureAuthCookie()
+    {
+        using var factory = new ProdFactory(extra: new()
+        {
+            ["ForwardedHeaders:Enabled"] = "true",
+            ["ForwardedHeaders:KnownProxies:0"] = "127.0.0.1"
+        });
+        var response = await LoginRawAsync(factory, req =>
+        {
+            req.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+            req.Headers.TryAddWithoutValidation("X-Forwarded-Host", "brokerdesk.example.com");
+            req.Headers.TryAddWithoutValidation("X-Forwarded-For", "127.0.0.1");
+        });
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        AssertAuthCookieSecure(response); // SameAsRequest sees the forwarded https scheme
+    }
+
+    [Fact]
+    public void Production_MissingConnectionString_FailsFast()
+    {
+        using var factory = new ProdFactory("Production", new() { ["ConnectionStrings:DefaultConnection"] = "" });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("DefaultConnection", ex.ToString());
+    }
+
+    [Fact]
+    public void Production_DemoSeedEnabled_FailsFast()
+    {
+        using var factory = new ProdFactory("Production", new() { ["Seed:DemoData"] = "true" });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("DemoData", ex.ToString());
+    }
+
+    [Fact]
+    public async Task Health_DatabaseAndDocumentsHealthy_Returns200()
+    {
+        using var factory = new ProdFactory();
+        var client = factory.CreateClient();
+        var response = await client.GetAsync("/health");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("Healthy", (await response.Content.ReadAsStringAsync()).Trim());
+    }
+
+    [Fact]
+    public async Task Health_DocumentStorageUnavailable_Returns503()
+    {
+        using var factory = new ProdFactory();
+        // Replace the documents directory with a plain file: creation/write probes must fail.
+        Directory.Delete(factory.DocsPath, true);
+        File.WriteAllText(factory.DocsPath, "not a directory");
+        try
+        {
+            var client = factory.CreateClient();
+            var response = await client.GetAsync("/health");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        }
+        finally
+        {
+            File.Delete(factory.DocsPath);
+            Directory.CreateDirectory(factory.DocsPath);
+        }
+    }
+}

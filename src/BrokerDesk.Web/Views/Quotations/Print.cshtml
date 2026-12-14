@@ -4,7 +4,7 @@
     var cheapest = Model.Options.OrderBy(o => o.TotalPremium).FirstOrDefault();
 }
 <p class="print-note muted small">BrokerDesk quotation summary — use your browser's Print to save as PDF. Calculated offers are illustrative demo estimates, not insurer-approved prices.</p>
-<div class="page-head no-print"><div><h1>Quotation summary</h1></div><div class="actions"><button class="btn" onclick="window.print()" type="button">Print / save PDF</button><a class="btn btn-outline" asp-action="Details" asp-route-id="@Model.Id">Back</a></div></div>
+<div class="page-head no-print"><div><h1>Quotation summary</h1></div><div class="actions"><button class="btn" data-print="true" type="button">Print / save PDF</button><a class="btn btn-outline" asp-action="Details" asp-route-id="@Model.Id">Back</a></div></div>
 <div class="card">
     <h2 style="margin-top:0;">BrokerDesk quotation @Model.Number</h2>
     <dl class="kv">

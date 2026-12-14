@@ -39,7 +39,7 @@ public sealed class SmtpEmailSender(IOptions<SmtpOptions> options, ILogger<SmtpE
         if (!string.IsNullOrWhiteSpace(o.Username))
             client.Credentials = new NetworkCredential(o.Username, o.Password);
         await client.SendMailAsync(message, cancellationToken).ConfigureAwait(false);
-        logger.LogInformation("Email accepted by SMTP server for {Recipient}", toEmail);
+        logger.LogInformation("Email accepted by SMTP server."); // recipient intentionally not logged (PII)
     }
 }
 
@@ -94,3 +94,4 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         return Task.CompletedTask;
     }
 }
+

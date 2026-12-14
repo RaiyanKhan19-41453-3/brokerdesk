@@ -4,6 +4,7 @@ using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
 using BrokerDesk.Web.Middleware;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
@@ -20,6 +21,11 @@ if (!string.IsNullOrWhiteSpace(keysPath))
 
 // ---- EF Core / PostgreSQL (Sqlite only when tests replace the registration) ----
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+// Production must never fall back to a shipped default secret or demo data:
+if (builder.Environment.IsProduction() && string.IsNullOrWhiteSpace(connectionString))
+    throw new InvalidOperationException("ConnectionStrings:DefaultConnection must be provided (secret store / environment) in Production; no default is shipped.");
+if (builder.Environment.IsProduction() && builder.Configuration.GetValue<bool>("Seed:DemoData"))
+    throw new InvalidOperationException("Seed:DemoData must be false in Production; demo seeding is development-only.");
 // PostgreSQL in all deployed environments. Integration tests replace this registration
 // with SQLite via WebApplicationFactory (see tests/BrokerDesk.IntegrationTests).
 builder.Services.AddDbContext<AppDbContext>(options =>
@@ -62,6 +68,14 @@ builder.Services.ConfigureApplicationCookie(options =>
     options.SlidingExpiration = true;
     options.Cookie.HttpOnly = true;
     options.Cookie.SameSite = SameSiteMode.Lax;
+    // Secure in Production (or when explicitly required): the auth cookie must never ride plain HTTP.
+    if (builder.Environment.IsProduction() || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+});
+builder.Services.Configure<Microsoft.AspNetCore.Antiforgery.AntiforgeryOptions>(o =>
+{
+    if (builder.Environment.IsProduction() || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))
+        o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 });
 
 builder.Services.AddScoped<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, BrokerDesk.Web.Authorization.CurrentDbRolesHandler>();
@@ -96,6 +110,22 @@ builder.Services.AddRateLimiter(options =>
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 });
 
+// ---- Forwarded headers (opt-in: only behind a trusted reverse proxy) ----
+var forwardedEnabled = builder.Configuration.GetValue<bool>("ForwardedHeaders:Enabled");
+if (forwardedEnabled)
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(o =>
+    {
+        o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedHost | ForwardedHeaders.XForwardedProto;
+        o.KnownProxies.Clear();
+        o.KnownIPNetworks.Clear();
+        foreach (var proxy in builder.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? [])
+        {
+            if (System.Net.IPAddress.TryParse(proxy, out var ip)) o.KnownProxies.Add(ip);
+        }
+    });
+}
+
 // ---- Application services ----
 builder.Services.AddInfrastructure(builder.Configuration);
 builder.Services.AddApplicationServices();
@@ -104,7 +134,7 @@ builder.Services.AddControllersWithViews(options =>
 {
     options.Filters.Add(new Microsoft.AspNetCore.Mvc.AutoValidateAntiforgeryTokenAttribute());
 });
-builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>("database");
+builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>("database").AddCheck<BrokerDesk.Web.Health.DocumentStorageHealthCheck>("documents");
 
 var app = builder.Build();
 
@@ -153,6 +183,7 @@ using (var scope = app.Services.CreateScope())
 }
 
 // ---- Middleware pipeline ----
+if (forwardedEnabled) app.UseForwardedHeaders();
 if (!app.Environment.IsDevelopment())
 {
     app.UseExceptionHandler("/Home/Error");
@@ -172,6 +203,7 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
     context.Response.Headers["X-Frame-Options"] = "DENY";
     context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
     await next();
 });
 

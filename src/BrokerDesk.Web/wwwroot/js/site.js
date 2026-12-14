@@ -15,6 +15,11 @@
         if (href && path.startsWith(href) && href !== '/') a.setAttribute('aria-current', 'page');
     });
 
+    // Print buttons (no inline handlers: Content-Security-Policy script-src 'self').
+    document.querySelectorAll('[data-print]').forEach(function (el) {
+        el.addEventListener('click', function () { window.print(); });
+    });
+
     // Confirm destructive/financial actions.
     document.querySelectorAll('form[data-confirm]').forEach(function (form) {
         form.addEventListener('submit', function (e) {
