@@ -2,12 +2,14 @@ using System.Net;
 using BrokerDesk.Application;
 using BrokerDesk.Infrastructure;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace BrokerDesk.IntegrationTests;
 
@@ -569,5 +571,185 @@ public class ProductionHardeningTests
             Assert.Contains("DataProtection keys path", ex.ToString());
         }
         finally { File.Delete(filePath); }
+    }
+
+    // ---- Round-30 DatabaseHealthCheck lifecycle tests (deterministic gates, no sleeps) ----
+
+    private sealed class TrackingScopeFactory(IServiceScopeFactory inner) : IServiceScopeFactory
+    {
+        private int _created;
+        private int _disposed;
+        public int Created => Volatile.Read(ref _created);
+        public int Disposed => Volatile.Read(ref _disposed);
+        public IServiceScope CreateScope()
+        {
+            Interlocked.Increment(ref _created);
+            return new TrackingScope(inner.CreateScope(), () => Interlocked.Increment(ref _disposed));
+        }
+        private sealed class TrackingScope(IServiceScope inner, Action onDispose) : IServiceScope
+        {
+            private int _alreadyDisposed;
+            public IServiceProvider ServiceProvider => inner.ServiceProvider;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _alreadyDisposed, 1) == 0)
+                {
+                    try { inner.Dispose(); } finally { onDispose(); }
+                }
+            }
+        }
+    }
+
+    private sealed class FakeLifetime : IHostApplicationLifetime
+    {
+        private readonly CancellationTokenSource _stopping = new();
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => _stopping.Token;
+        public CancellationToken ApplicationStopped => _stopping.Token;
+        public void StopApplication() => _stopping.Cancel();
+    }
+
+    private static BrokerDesk.Web.Health.DatabaseHealthCheck NewCheck(
+        IServiceScopeFactory scopes, FakeLifetime? lifetime = null) =>
+        new(scopes, Microsoft.Extensions.Logging.Abstractions.NullLogger<BrokerDesk.Web.Health.DatabaseHealthCheck>.Instance,
+            lifetime ?? new FakeLifetime());
+
+    private static async Task WithTimeout(Task task, string what)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10)));
+        Assert.True(done == task, $"{what} did not complete within 10s");
+        await task;
+    }
+
+    private static async Task<T> WithTimeout<T>(Task<T> task, string what)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10)));
+        Assert.True(done == task, $"{what} did not complete within 10s");
+        return await task;
+    }
+
+    [Fact]
+    public async Task DbHealth_RealProbeHealthy_ScopeDisposedExactlyOnce()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var check = NewCheck(tracking);
+        var result = await WithTimeout(check.CheckHealthAsync(new HealthCheckContext()), "healthy probe");
+        Assert.Equal(HealthStatus.Healthy, result.Status);
+        Assert.Equal(1, tracking.Created);
+        Assert.Equal(tracking.Created, tracking.Disposed);
+        // Immediate second call is served from the 1s cache: no new scope/probe.
+        var cached = await check.CheckHealthAsync(new HealthCheckContext());
+        Assert.Equal(HealthStatus.Healthy, cached.Status);
+        Assert.Equal(1, tracking.Created);
+    }
+
+    [Fact]
+    public async Task DbHealth_CancelledBeforeStart_NoProbeNoScope()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var check = NewCheck(tracking);
+        var probeCalls = 0;
+        check.ProbeOverride = _ => { Interlocked.Increment(ref probeCalls); return Task.FromResult(true); };
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var result = await check.CheckHealthAsync(new HealthCheckContext(), cts.Token);
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Equal(0, probeCalls);
+        Assert.Equal(0, tracking.Created);
+    }
+
+    [Fact]
+    public async Task DbHealth_SlowProbe_ConcurrentCallersSingleFlightAndBoundedWait()
+    {
+        using var factory = new ProdFactory();
+        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        var check = NewCheck(tracking);
+        check.ProbeTimeout = TimeSpan.FromMilliseconds(150);
+        check.CacheTtl = TimeSpan.Zero;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        check.ProbeOverride = async _ =>
+        {
+            Interlocked.Increment(ref calls);
+            await gate.Task;
+            settled.TrySetResult();
+            return true;
+        };
+        var callers = Enumerable.Range(0, 5)
+            .Select(_ => check.CheckHealthAsync(new HealthCheckContext())).ToList();
+        // Deterministic barrier: wait until the single underlying probe has started.
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (Volatile.Read(ref calls) == 0 && DateTime.UtcNow < deadline) await Task.Yield();
+        Assert.Equal(1, Volatile.Read(ref calls));
+        var results = await WithTimeout(Task.WhenAll(callers), "concurrent callers");
+        Assert.All(results, r => Assert.Equal(HealthStatus.Unhealthy, r.Status)); // timed out at 150ms budget
+        Assert.Equal(1, Volatile.Read(ref calls)); // single-flight: still exactly one underlying probe
+        gate.SetResult();
+        await WithTimeout(settled.Task, "abandoned probe settling");
+        // The settled probe must not poison subsequent calls: next probe runs and succeeds.
+        var after = await WithTimeout(check.CheckHealthAsync(new HealthCheckContext()), "post-stall probe");
+        Assert.Equal(HealthStatus.Healthy, after.Status);
+        Assert.True(tracking.Created >= 1);
+        Assert.Equal(tracking.Created, tracking.Disposed); // every scope disposed exactly once (balanced)
+    }
+
+    [Fact]
+    public async Task DbHealth_ShutdownCancelsInFlightProbe()
+    {
+        using var factory = new ProdFactory();
+        var lifetime = new FakeLifetime();
+        var check = NewCheck(factory.Services.GetRequiredService<IServiceScopeFactory>(), lifetime);
+        check.ProbeTimeout = TimeSpan.FromSeconds(30);
+        check.CacheTtl = TimeSpan.Zero;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        check.ProbeOverride = async ct =>
+        {
+            started.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); return true; }
+            catch (OperationCanceledException) { observedCancellation.TrySetResult(); throw; }
+        };
+        var call = check.CheckHealthAsync(new HealthCheckContext());
+        await WithTimeout(started.Task, "probe start");
+        lifetime.StopApplication();
+        var result = await WithTimeout(call, "shutdown-cancelled probe");
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.True(observedCancellation.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task DbHealth_RealPostgres_HealthyReachable_UnhealthyWhenUnreachable()
+    {
+        var baseConn = Environment.GetEnvironmentVariable("BROKERDESK_TEST_POSTGRES_BASE");
+        Assert.True(!string.IsNullOrWhiteSpace(baseConn),
+            "BROKERDESK_TEST_POSTGRES_BASE is not set: real-PostgreSQL health probe test requires it (like the other PG suites).");
+        // Reachable leg: production registration factory against the dev database host.
+        using (var factory = new ProdFactory())
+        {
+            // Build a check over a real Npgsql context via a minimal service provider.
+            var services = new ServiceCollection()
+                .AddDbContext<AppDbContext>(o => o.UseNpgsql(baseConn))
+                .AddScoped<ITenantContext, TenantContext>()
+                .BuildServiceProvider();
+            var check = NewCheck(services.GetRequiredService<IServiceScopeFactory>());
+            var healthy = await WithTimeout(check.CheckHealthAsync(new HealthCheckContext()), "PG reachable probe");
+            Assert.Equal(HealthStatus.Healthy, healthy.Status);
+            services.Dispose();
+        }
+        // Unreachable leg: connection refused to a port with no listener -> Unhealthy (fast).
+        {
+            var services = new ServiceCollection()
+                .AddDbContext<AppDbContext>(o => o.UseNpgsql("Host=127.0.0.1;Port=59999;Database=brokerdesk_e2e;Username=brokerdesk;Password=unused;Timeout=2;Command Timeout=2"))
+                .AddScoped<ITenantContext, TenantContext>()
+                .BuildServiceProvider();
+            var check = NewCheck(services.GetRequiredService<IServiceScopeFactory>());
+            check.ProbeTimeout = TimeSpan.FromSeconds(10);
+            var result = await WithTimeout(check.CheckHealthAsync(new HealthCheckContext()), "PG unreachable probe");
+            Assert.Equal(HealthStatus.Unhealthy, result.Status);
+            services.Dispose();
+        }
     }
 }
