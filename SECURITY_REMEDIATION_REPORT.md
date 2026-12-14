@@ -727,6 +727,38 @@ The builder's automatic `HostFilteringMiddleware` runs on the **original** Host 
 - Local (Docker): unit 19 ✅ · integration/regression 167 ✅ · E2E 5 ✅ — **191 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; E2E recovery drill re-verified locally after the host-filtering change.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 39. Round-29 addendum — failure-mode audit: health hang found and fixed, startup diagnostics hardened
+
+Baseline verified: HEAD `5da574a466cbfc85f2045f627754b2599403b3f4` = remote `main`, clean tree. Method: disposable production-image stacks driven into each failure mode below; claims are limited to what was actually exercised.
+
+### 39.1 Defect (P2, fixed): `/health` hangs >40s on a hung database
+With PostgreSQL paused (`docker pause`), `/health` produced **no response within 40s** pre-fix: the framework DbContext check waited out Npgsql's own long read/connect timeouts, and a registered per-check timeout did not rescue it in practice (completion was logged at 45,077ms). An orchestrator probe cannot distinguish that from a dead app. Fix: dedicated `DatabaseHealthCheck` that abandons the probe after ~3s via `Task.WhenAny` (scope lifetime tied to the abandoned attempt, which settles in the background), registered with a 5s framework timeout as outer bound. Post-fix live verification: paused DB → `503` in **3.0s** with `{"database":"Unhealthy","documents":"Healthy"}`; recovery on unpause without web restart. The storage check likewise carries a 5s timeout and now logs a warning (root path + exception) on failure, since the HTTP response deliberately contains no exception text. `/health` now returns a JSON per-component breakdown (`status` + `checks[]`, names/statuses only) instead of a bare word — operators can see *which* dependency is down; exception details (host/path fragments) stay in logs. Tests updated/extended: healthy JSON structure, storage-down JSON (documents Unhealthy / database Healthy, no path leakage in body), DP-path fail-fast (below).
+
+### 39.2 Defect (P2, fixed): cryptic startup crash on unusable DataProtection path
+`DataProtection__KeysPath=/proc/keys` crashed startup with a bare `IOException: The file '/proc/keys' already exists` and a stack trace naming no subsystem. Startup now probes create+write+delete on the configured path and fails with `InvalidOperationException: DataProtection keys path '<path>' is not usable (…). Check the volume mount exists and is writable by the application user (UID 1000)`. Regression test covers the path-is-a-file case against the real registration.
+
+### 39.3 Failure exercises with no defect found (evidence)
+- **Bad DB credentials at startup:** migration retry loop logs the PG auth error (no password value anywhere in output), retries 10×, then startup fails — container restarts under `unless-stopped`. **Migration conflict** (pre-existing incompatible `Tenants` table): clear `42P07 relation already exists` per attempt, bounded retries, no partial serve. **DB unavailable at startup** behaves the same bounded way.
+- **DB stopped after startup:** `/health` 503 immediately; login *form* still renders (anonymous path needs no DB) while data-backed pages error generically in Production (no stack/path disclosure in the error page); recovery on DB return with no web restart.
+- **Storage unwritable:** `/health` 503 with documents=Unhealthy (Round 26 + re-verified path); recovery on permission restore. Literal disk-fill of the host was not performed (unsafe); the write-probe failure path is the same mechanism, stated plainly.
+- **SIGTERM mid-download (8 MB at throttled rate):** container exited 0 immediately (`Application is shutting down…`), client download truncated (no corruption risk to stored data), the download **audit row was already persisted before streaming** (count verified), restart healthy, re-download byte-identical. In-flight large responses are truncated on shutdown — documented behaviour, not data loss.
+- **`docker kill` (SIGKILL):** container exited 137 and was **not** auto-restarted despite `unless-stopped` (observed); `docker compose up -d` recovers it. Operators must not rely on kill-restart semantics.
+- **SMTP down:** dispatch logged `0 sent, 1 failed`; `/health` remained Healthy (documented non-coverage — health is DB+storage only).
+- **Auth abuse:** rate limiting 429s live (Round 25/26, unchanged). **Upgrade/rollback:** image-only rollback exercised (Round 26); schema rollback remains restore-based.
+
+### 39.4 Backup/DR audit notes
+Publication atomicity, manifest gating, disposable restores, and the E2E drill (fresh containers, old-cookie acceptance, byte-identical download) were re-verified this round locally and in CI after the health changes. Backups **do not survive host loss** by themselves: `./backups/` is on the same host as the volumes. Runbook §9 now gives an explicit off-host procedure (copy the whole set directory, encrypt in transit/at rest, verify with `prod-restore-verify.sh` on the other side) and states clearly that off-host copying is operator tooling not performed or verified by this repository — no off-host recovery is claimed.
+
+### 39.5 Evidence
+- Implementation commit `f5043cd91d3dc0fdebe7e67aa2a3bcba001b28c1` ↔ workflow **49317578964 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 168 ✅ · E2E 5 ✅ — **192 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; production image build/smoke + E2E recovery green in CI.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 29)
+Health timeouts bound detection latency (~3–5s) but a flapping database can still oscillate readiness; `/health` remains unauthenticated (restrict at proxy, runbook §6/§8). Abandoned DB probes continue briefly in the background after a timeout verdict (bounded by driver timeouts). Off-host backup replication, malware scanning, and legal configuration remain operator prerequisites (§35.1). No production-readiness claim is made.
+
 ### Remaining limitations (round 28)
 TestServer peer-IP simulation is explicit but synthetic (real peer IPs proven live in Rounds 26–27 container probes); forwarded-host validation now depends on pipeline ordering that future middleware changes must preserve (covered by the new test). Prior limitations stand.
 

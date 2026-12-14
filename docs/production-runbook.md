@@ -186,6 +186,13 @@ docker run --rm -v brokerdesk-prod_documents:/data/documents alpine sh -c 'touch
 docker run --rm -v brokerdesk-prod_dataprotection:/data/dataprotection alpine sh -c 'ls *.xml 2>/dev/null | head'  # keys appear after first run
 ```
 
+`/health` returns JSON with a per-component breakdown (Round 29), e.g.
+`{"status":"Unhealthy","checks":[{"name":"database","status":"Unhealthy"},{"name":"documents","status":"Healthy"}]}`
+— exception text is never included (diagnostics are in the logs). The database probe abandons
+after ~3s, so a hung/paused PostgreSQL surfaces as 503 within seconds instead of hanging the
+probe. Startup also probes the DataProtection keys path for writability and fails immediately
+with an actionable message if the volume is missing/unwritable or wrongly owned (app UID 1000).
+
 `/health` checks database **and** document-storage writability (a missing/unwritable documents
 root returns 503). It does not check SMTP or key-ring contents — verify those per §8/§11.
 
@@ -250,11 +257,15 @@ otherwise from `.env` in the repo root; an unsourceable `.env` or missing requir
 immediately with exit code 2 (secrets are never printed). The script also verifies the expected
 volume names (`<project>_<volume>`) exist and the destination has ≥100 MiB free.
 
-Schedule it (cron/systemd timer) with retention you choose (e.g. 14 daily + 4 weekly, off-host
-copy). Backups contain customer/financial data and encryption keys — encrypt at rest and restrict
-access accordingly. The script does not replicate off-host; that step is yours to configure and
-verify. Prune old `brokerdesk-*` set directories only after a newer set has passed
-`prod-restore-verify.sh`.
+Schedule it (cron/systemd timer) with retention you choose (e.g. 14 daily + 4 weekly). **Local
+`./backups/` is not disaster recovery** — host loss takes the backups with it. Copy each completed
+set directory off-host (e.g. `rsync -a backups/brokerdesk-<ts>/ user@backup-host:/srv/brokerdesk-backups/`
+or your object-storage sync), encrypt in transit and at rest, and verify on the other side with
+`prod-restore-verify.sh` against a reachable PostgreSQL there. Backups contain customer/financial
+data and encryption keys — encrypt at rest and restrict access accordingly (set directories are
+mode `0700`; keep them that way). Prune old `brokerdesk-*` set directories only after a newer set
+has passed `prod-restore-verify.sh`. Off-host copying itself is operator tooling and is not
+performed or verified by anything in this repository.
 
 ## 10. Restore procedure
 
