@@ -81,6 +81,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private const int O_TRUNC = 512;
     private const int O_CLOEXEC = 524288;
     private const int O_DIRECTORY = 65536;
+    private const int O_NONBLOCK = 2048; // never block opening special files (FIFO/device)
     private const ulong ResolveBeneathNoSymlinksNoMagic = 0x08 | 0x04 | 0x02; // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
 
     [StructLayout(LayoutKind.Sequential)]
@@ -100,7 +101,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     private static int Openat2Beneath(int dirFd, string relativePath, int flags, uint mode)
     {
-        var how = new OpenHow { Flags = (ulong)flags, Mode = mode, Resolve = ResolveBeneathNoSymlinksNoMagic };
+        var how = new OpenHow { Flags = (ulong)(flags | O_NONBLOCK), Mode = mode, Resolve = ResolveBeneathNoSymlinksNoMagic };
         var pathBytes = new byte[System.Text.Encoding.UTF8.GetByteCount(relativePath) + 1];
         System.Text.Encoding.UTF8.GetBytes(relativePath, pathBytes);
         pathBytes[^1] = 0;
@@ -192,6 +193,30 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private sealed class StorageObjectExistsException : IOException
     {
         public StorageObjectExistsException() : base("storage object already exists") { }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int fstat(int fd, byte[] buf);
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
+    private static extern int fstatat(int dirfd, string path, byte[] buf, int flags);
+
+    private static int ModeOffset => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 16 : 24;
+
+    private static bool ModeIsRegularFile(byte[] statBuf) =>
+        statBuf.Length > ModeOffset + 3 && (BitConverter.ToUInt32(statBuf, ModeOffset) & 0xF000) == 0x8000;
+
+    private static bool IsRegularFileFd(int fd)
+    {
+        if (!OperatingSystem.IsLinux()) return false; // unreachable in practice: storage ops are Linux-gated
+        var buf = new byte[144];
+        return fstat(fd, buf) == 0 && ModeIsRegularFile(buf);
+    }
+
+    private static bool EntryIsRegularFile(int dirFd, string name)
+    {
+        var buf = new byte[144];
+        // AT_SYMLINK_NOFOLLOW (0x100): classify the entry itself, never its target.
+        return fstatat(dirFd, name, buf, 0x100) == 0 && ModeIsRegularFile(buf);
     }
 
     private static int OpenBeneath(int dirFd, string relative, int flags, uint mode = 0)
@@ -315,6 +340,11 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         try
         {
             var fd = OpenBeneath(rootFd, string.Join("/", segments), O_RDONLY | O_CLOEXEC);
+            if (!IsRegularFileFd(fd))
+            {
+                close(fd);
+                throw new InvalidOperationException("Invalid storage path.");
+            }
             return Task.FromResult<Stream>(new FileStream(new SafeFileHandle(fd, ownsHandle: true), FileAccess.Read));
         }
         finally { close(rootFd); }
@@ -339,8 +369,10 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                 {
                     var name = Path.GetFileName(path);
                     var info = new FileInfo(path);
+                    var isSymlink = info.LinkTarget is not null;
+                    var isRegular = !isSymlink && EntryIsRegularFile(dirFd, name);
                     entries.Add(new StoredFileEntry(
-                        $"{tenantSegment}/{name}", info.Length, info.LastWriteTimeUtc, info.LinkTarget is not null));
+                        $"{tenantSegment}/{name}", info.Length, info.LastWriteTimeUtc, isSymlink, isRegular));
                     cancellationToken.ThrowIfCancellationRequested();
                 }
                 entries.Sort((a, b) => string.CompareOrdinal(a.RelativePath, b.RelativePath));
@@ -351,8 +383,13 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         finally { close(rootFd); }
     }
 
+    /// <summary>True iff a <b>regular file</b> exists at the contained path. Missing → false.
+    /// Non-regular objects (FIFO/device/socket/directory/symlink-resolved types) throw
+    /// InvalidOperationException so callers can classify them as suspicious rather than
+    /// "absent" — and never block: opens use O_NONBLOCK (see OpenBeneath).</summary>
     public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var segments = SplitAndValidate(storagePath);
         var rootFd = OpenRootFd();
         try
@@ -360,8 +397,13 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
             try
             {
                 var fd = OpenBeneath(rootFd, string.Join("/", segments), O_RDONLY | O_CLOEXEC);
-                close(fd);
-                return Task.FromResult(true);
+                try
+                {
+                    if (!IsRegularFileFd(fd))
+                        throw new InvalidOperationException("Invalid storage path.");
+                    return Task.FromResult(true);
+                }
+                finally { close(fd); }
             }
             catch (FileNotFoundException) { return Task.FromResult(false); }
         }

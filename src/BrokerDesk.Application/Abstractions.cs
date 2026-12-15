@@ -159,7 +159,7 @@ public interface IEmailSender
 }
 
 /// <summary>Storage boundary for uploaded documents. Implementations must keep files outside the web root.</summary>
-public sealed record StoredFileEntry(string RelativePath, long Length, DateTime LastWriteUtc, bool IsSymlink);
+public sealed record StoredFileEntry(string RelativePath, long Length, DateTime LastWriteUtc, bool IsSymlink, bool IsRegularFile);
 
 public interface IDocumentStorage
 {
@@ -169,7 +169,9 @@ public interface IDocumentStorage
     /// <summary>Lists direct children of the tenant directory (containment-checked, dirfd-based).
     /// Missing tenant directory yields an empty list. Symlinks are reported, never followed.</summary>
     Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default);
-    /// <summary>Containment-checked existence probe for a stored relative path (false if absent).</summary>
+    /// <summary>Containment-checked probe: true iff a regular file exists at the stored relative
+    /// path; false if absent; throws InvalidOperationException for non-regular objects
+    /// (FIFO/device/socket/directory) so callers can classify them as suspicious.</summary>
     Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default);
 }
 

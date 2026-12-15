@@ -459,7 +459,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     }
 
     /// <summary>Document reconciliation summary for one tenant-cycle.</summary>
-    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions);
+    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions, int SuspiciousSkipped);
 
     internal TimeSpan TempMaxAge { get; set; } = TimeSpan.FromHours(24);
     internal TimeSpan OrphanMaxAge { get; set; } = TimeSpan.FromDays(7);
@@ -517,13 +517,13 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
             var name = file.RelativePath[(file.RelativePath.IndexOf('/') + 1)..];
             var isTemp = name.StartsWith(".tmp-", StringComparison.Ordinal);
             var isGuidName = Guid.TryParseExact(name, "N", out _);
-            var eligible = !file.IsSymlink && ((isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge));
+            var eligible = file.IsRegularFile && !file.IsSymlink && ((isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge));
             if (eligible) candidates.Add((file, isTemp)); else unknownKept++;
         }
         if (candidates.Count == 0)
-            return new ReconciliationSummary(0, 0, missing, unknownKept, 0);
+            return new ReconciliationSummary(0, 0, missing, unknownKept, 0, 0);
 
-        var deletedTemp = 0; var deletedOrphans = 0; var failedDeletions = 0;
+        var deletedTemp = 0; var deletedOrphans = 0; var failedDeletions = 0; var suspiciousSkipped = 0;
         for (var batchStart = 0; batchStart < candidates.Count && batchStart / BatchSize < MaxBatches; batchStart += BatchSize)
         {
             ct.ThrowIfCancellationRequested();
@@ -535,21 +535,28 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
             {
                 ct.ThrowIfCancellationRequested();
                 if (referencedNowSet.Contains(file.RelativePath)) continue; // became referenced since snapshot: never delete
-                if (!await storage.ExistsAsync(file.RelativePath, ct)) continue; // already gone (e.g. concurrent sweep): don't double-count
                 try
                 {
+                    // Existence/type recheck INSIDE the per-file isolation boundary: a special
+                    // file swapped in since enumeration is classified suspicious (skipped),
+                    // a vanished file is skipped, and neither aborts the batch.
+                    bool exists;
+                    try { exists = await storage.ExistsAsync(file.RelativePath, ct); }
+                    catch (InvalidOperationException) { suspiciousSkipped++; continue; }
+                    if (!exists) continue; // already gone (e.g. concurrent sweep): don't double-count
                     await storage.DeleteAsync(file.RelativePath, ct);
                     if (isTemp) deletedTemp++; else deletedOrphans++;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (OperationCanceledException) { throw; } // caller cancellation propagates, never a counted failure
+                catch (Exception ex)
                 {
                     failedDeletions++;
-                    logger?.LogWarning(ex, "Document reconciliation could not delete {RelativePath}", file.RelativePath);
+                    logger?.LogWarning(ex, "Document reconciliation could not process {RelativePath}", file.RelativePath);
                 }
             }
             await tx.CommitAsync(ct);
         }
-        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions);
+        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions, suspiciousSkipped);
     }
 
     internal int BatchSize { get; set; } = 200;

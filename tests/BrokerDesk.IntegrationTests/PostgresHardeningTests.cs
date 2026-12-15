@@ -1688,4 +1688,33 @@ public class PostgresHardeningTests : IDisposable
         var docA = await AwaitWithTimeout(uploadA, "tenant A upload completion");
         Assert.Equal(Ids.TenantA, docA.TenantId);
     }
+
+    [Fact]
+    public async Task BackgroundCycle_TenantFailureDoesNotStopOtherTenants()
+    {
+        RequirePostgres();
+        var ids = Ids; // seeded by the fixture constructor
+        // Break tenant A's documents dir: replace it with a regular FILE at the directory path,
+        // so A's reconciliation listing fails (ENOTDIR) while B's orphan remains deletable.
+        var dirA = Path.Combine(Factory.DocsPath, ids.TenantA.ToString("D"));
+        var dirB = Path.Combine(Factory.DocsPath, ids.TenantB.ToString("D"));
+        Directory.CreateDirectory(dirB);
+        var orphanB = Path.Combine(dirB, Guid.NewGuid().ToString("N"));
+        File.WriteAllText(orphanB, "b-orphan");
+        File.SetLastWriteTimeUtc(orphanB, DateTime.UtcNow.AddDays(-30));
+        if (Directory.Exists(dirA)) Directory.Delete(dirA, true);
+        File.WriteAllText(dirA, "not a directory");
+        try
+        {
+            var bg = new BrokerDesk.Infrastructure.BrokerDeskBackgroundService(
+                Factory.Services, Microsoft.Extensions.Logging.Abstractions.NullLogger<BrokerDesk.Infrastructure.BrokerDeskBackgroundService>.Instance);
+            await AwaitWithTimeout(bg.RunOnceAsync(), "background cycle with broken tenant A");
+            Assert.False(File.Exists(orphanB)); // tenant B still reconciled despite A's failure
+            Assert.True(File.Exists(dirA));     // A's blocking file untouched
+        }
+        finally
+        {
+            File.Delete(dirA);
+        }
+    }
 }
