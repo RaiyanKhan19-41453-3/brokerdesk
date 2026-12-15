@@ -798,4 +798,137 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
             Assert.Equal(expected, ms.ToArray());
         }
     }
+
+    // ---- Round-38 reconciliation tests ----
+
+    private string TenantDir(Guid tenantId) => Path.Combine(_factory.DocsPath, tenantId.ToString("D"));
+
+    private static string WriteAged(string dir, string name, string content, TimeSpan age)
+    {
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, name);
+        File.WriteAllText(path, content);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow - age);
+        return path;
+    }
+
+    [Fact]
+    public async Task Reconcile_DeletesStaleTempAndOrphan_KeepsReferencedYoungUnknownAndSymlinks()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var dir = TenantDir(_ids.TenantA);
+
+        // Referenced upload, aged beyond every threshold: must be KEPT.
+        var referenced = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 keep-me")),
+            "keep.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        var referencedPath = Path.Combine(_factory.DocsPath, referenced.StoragePath.Replace('/', Path.DirectorySeparatorChar));
+        File.SetLastWriteTimeUtc(referencedPath, DateTime.UtcNow.AddDays(-30));
+
+        var staleTemp = WriteAged(dir, ".tmp-" + Guid.NewGuid().ToString("N"), "partial", TimeSpan.FromDays(2));
+        var youngTemp = WriteAged(dir, ".tmp-" + Guid.NewGuid().ToString("N"), "inflight", TimeSpan.Zero);
+        var staleOrphan = WriteAged(dir, Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30));
+        var youngOrphan = WriteAged(dir, Guid.NewGuid().ToString("N"), "recent", TimeSpan.Zero);
+        var legacyStale = WriteAged(dir, "legacy-stale.txt", "old", TimeSpan.FromDays(30));
+        var linkPath = Path.Combine(dir, "oldlink.txt");
+        File.CreateSymbolicLink(linkPath, staleOrphan);
+        File.SetLastWriteTimeUtc(linkPath, DateTime.UtcNow.AddDays(-30));
+
+        var summary = await service.ReconcileAsync();
+        Assert.Equal(1, summary.DeletedTempFiles);
+        Assert.Equal(1, summary.DeletedOrphanFiles);
+        Assert.Equal(0, summary.MissingReferencedFiles);
+        Assert.False(File.Exists(staleTemp));
+        Assert.False(File.Exists(staleOrphan));
+        Assert.True(File.Exists(referencedPath));
+        Assert.True(File.Exists(youngTemp));
+        Assert.True(File.Exists(youngOrphan));
+        Assert.True(File.Exists(legacyStale)); // unknown names are never auto-deleted
+        Assert.True(File.Exists(linkPath));    // symlinks are never auto-deleted
+
+        var second = await service.ReconcileAsync();
+        Assert.Equal(0, second.DeletedTempFiles); // idempotent
+        Assert.Equal(0, second.DeletedOrphanFiles);
+    }
+
+    [Fact]
+    public async Task Reconcile_MissingReferencedFile_CountedAndRowUntouched()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var doc = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 gone")),
+            "gone.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        var storage = new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath }));
+        await storage.DeleteAsync(doc.StoragePath);
+        var summary = await service.ReconcileAsync();
+        Assert.Equal(1, summary.MissingReferencedFiles);
+        Assert.True(await db.Documents.AsNoTracking().AnyAsync(d => d.Id == doc.Id)); // row left for operator restore decisions
+    }
+
+    [Fact]
+    public async Task Reconcile_CancelledToken_NoDeletions()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var staleTemp = WriteAged(TenantDir(_ids.TenantA), ".tmp-" + Guid.NewGuid().ToString("N"), "partial", TimeSpan.FromDays(2));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await service.ReconcileAsync(cts.Token));
+        Assert.True(File.Exists(staleTemp));
+    }
+
+    [Fact]
+    public async Task Reconcile_ConcurrentUploadInFlight_TempFileKept()
+    {
+        // Storage-level overlap: the temp object exists while the write is gated mid-copy.
+        // Reconciliation (via the service over the same storage root) must not delete it.
+        // NOTE: service-level uploads read the whole stream into memory before storage, so
+        // temp-file overlap is a storage-layer phenomenon; service concurrency is serialized
+        // by the tenant lock on PostgreSQL.
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        var (db1, tenant1) = await TenantDbAsync();
+        var (db2, tenant2) = await TenantDbAsync();
+        var storage = StorageFor(root);
+        var reconciler = new DocumentService((IApplicationDbContext)db2, tenant2, storage,
+            _factory.Services.GetRequiredService<ITenantUserDirectory>(),
+            new ExternalCommandDocumentScanner(Options.Create(new DocumentScannerOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var save = storage.SaveAsync(_ids.TenantA, new GatedReadStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 inflight"), started, release), "inflight.pdf");
+        try
+        {
+            await WithTimeout(started.Task, "storage temp write in flight");
+            var tenantDir = Path.Combine(root, _ids.TenantA.ToString("D"));
+            var tempFiles = Directory.GetFiles(tenantDir, ".tmp-*");
+            Assert.NotEmpty(tempFiles); // temp object exists mid-write
+            var summary = await reconciler.ReconcileAsync();
+            Assert.Equal(0, summary.DeletedTempFiles); // young/in-flight temp must survive reconciliation
+            Assert.All(tempFiles, f => Assert.True(File.Exists(f)));
+        }
+        finally
+        {
+            release.TrySetResult();
+            try { await WithTimeout(save, "gated save completion (cleanup)"); } catch { /* test cleanup only */ }
+        }
+        var path = await save;
+        Assert.Equal("%PDF-1.7 inflight", await ReadAllTextAsync(storage, path));
+        _ = db1; _ = tenant1;
+    }
+
+    [Fact]
+    public async Task Reconcile_TenantIsolation_OtherTenantOrphansUntouched()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var otherOrphan = WriteAged(TenantDir(_ids.TenantB), Guid.NewGuid().ToString("N"), "other-tenant", TimeSpan.FromDays(30));
+        var summary = await service.ReconcileAsync();
+        Assert.Equal(0, summary.DeletedOrphanFiles);
+        Assert.True(File.Exists(otherOrphan));
+    }
+
+    [Fact]
+    public void StorageFsync_InvalidDirectoryFd_ThrowsIOException()
+    {
+        Assert.Throws<IOException>(() => LocalDocumentStorage.FsyncDirectory(-1));
+    }
 }

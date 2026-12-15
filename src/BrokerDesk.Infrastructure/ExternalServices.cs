@@ -115,6 +115,17 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private static extern int unlinkat(int dirfd, string pathname, int flags);
     [DllImport("libc", SetLastError = true)]
     private static extern int close(int fd);
+    [DllImport("libc", SetLastError = true)]
+    private static extern int fsync(int fd);
+
+    /// <summary>Flushes directory metadata so a preceding create/rename in this directory is
+    /// durable across power loss. Throws IOException on failure — callers treat that as a failed
+    /// publication/cleanup trigger, never as success-without-durability.</summary>
+    internal static void FsyncDirectory(int dirFd)
+    {
+        if (fsync(dirFd) < 0)
+            throw new IOException($"fsync of storage directory failed (errno {Marshal.GetLastWin32Error()}).", new Win32Exception(Marshal.GetLastWin32Error()));
+    }
 
     private static void EnsureLinuxOpenat2()
     {
@@ -213,7 +224,12 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
             foreach (var segment in segments)
             {
                 // EEXIST is fine (concurrent creator); any other mkdirat failure surfaces on open below.
-                _ = mkdirat(current, segment, 493); // 0755
+                if (mkdirat(current, segment, 493) == 0) // 0755, actually created by us
+                    FsyncDirectory(current); // persist the new directory entry before descending
+                else if (Marshal.GetLastWin32Error() is not (17 /*EEXIST*/))
+                {
+                    // Creation failed for another reason; let openat2 below produce the precise error.
+                }
                 var next = OpenBeneath(current, segment, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
                 if (ownsCurrent) close(current);
                 current = next;
@@ -261,6 +277,15 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                         }
                         if (!TryRenameNoReplace(dirFd, tempName, storedName))
                             continue; // EEXIST on final name (astronomically unlikely): temp cleanup below via finally-like path
+                        try
+                        {
+                            FsyncDirectory(dirFd); // persist the rename itself before anyone can reference the file
+                        }
+                        catch
+                        {
+                            _ = unlinkat(dirFd, storedName, 0); // durability unproven: withdraw our own publication
+                            throw;
+                        }
                         return $"{tenantSegment}/{storedName}";
                     }
                     catch
@@ -291,6 +316,37 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         {
             var fd = OpenBeneath(rootFd, string.Join("/", segments), O_RDONLY | O_CLOEXEC);
             return Task.FromResult<Stream>(new FileStream(new SafeFileHandle(fd, ownsHandle: true), FileAccess.Read));
+        }
+        finally { close(rootFd); }
+    }
+
+    public Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        var tenantSegment = tenantId.ToString("D");
+        var rootFd = OpenRootFd();
+        try
+        {
+            int dirFd;
+            try { dirFd = OpenBeneath(rootFd, tenantSegment, O_RDONLY | O_DIRECTORY | O_CLOEXEC); }
+            catch (FileNotFoundException) { return Task.FromResult<IReadOnlyList<StoredFileEntry>>([]); }
+            try
+            {
+                // Enumerate through the opened directory fd (/proc/self/fd): names come from the
+                // pinned directory, so a concurrently swapped path component cannot redirect us.
+                var fdPath = $"/proc/self/fd/{dirFd}";
+                var entries = new List<StoredFileEntry>();
+                foreach (var path in Directory.EnumerateFiles(fdPath))
+                {
+                    var name = Path.GetFileName(path);
+                    var info = new FileInfo(path);
+                    entries.Add(new StoredFileEntry(
+                        $"{tenantSegment}/{name}", info.Length, info.LastWriteTimeUtc, info.LinkTarget is not null));
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                entries.Sort((a, b) => string.CompareOrdinal(a.RelativePath, b.RelativePath));
+                return Task.FromResult<IReadOnlyList<StoredFileEntry>>(entries);
+            }
+            finally { close(dirFd); }
         }
         finally { close(rootFd); }
     }

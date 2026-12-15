@@ -70,6 +70,7 @@ public sealed class BrokerDeskBackgroundService(IServiceProvider services, ILogg
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var tenantContext = (TenantContext)scope.ServiceProvider.GetRequiredService<ITenantContext>();
         var renewals = scope.ServiceProvider.GetRequiredService<RenewalService>();
+        var documents = scope.ServiceProvider.GetRequiredService<DocumentService>();
         var notifications = scope.ServiceProvider.GetRequiredService<NotificationService>();
 
         var tenantIds = await db.Tenants.AsNoTracking().Where(t => t.IsActive).Select(t => t.Id).ToListAsync(ct);
@@ -82,6 +83,14 @@ public sealed class BrokerDeskBackgroundService(IServiceProvider services, ILogg
                 if (created > 0) logger.LogInformation("Renewal scan created {Count} renewal(s) for tenant {TenantId}", created, tenantId);
             }
             catch (Exception ex) { logger.LogError(ex, "Renewal scan failed for tenant {TenantId}", tenantId); }
+            try
+            {
+                var summary = await documents.ReconcileAsync(ct);
+                if (summary.DeletedTempFiles + summary.DeletedOrphanFiles > 0 || summary.MissingReferencedFiles > 0)
+                    logger.LogWarning("Document reconciliation for tenant {TenantId}: deletedTemp={DeletedTemp} deletedOrphans={DeletedOrphans} missingReferenced={Missing} unknownKept={Unknown}",
+                        tenantId, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.MissingReferencedFiles, summary.UnknownFilesKept);
+            }
+            catch (Exception ex) { logger.LogError(ex, "Document reconciliation failed for tenant {TenantId}", tenantId); }
         }
 
         tenantContext.Set(null, null, "background-job", isPlatformAdmin: true);

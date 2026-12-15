@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using BrokerDesk.Domain;
 using Microsoft.EntityFrameworkCore;
 
@@ -339,7 +340,7 @@ public sealed class NotificationService(IApplicationDbContext db, IEmailSender e
         await db.Notifications.AsNoTracking().OrderByDescending(n => n.CreatedAtUtc).Take(take).ToListAsync(ct);
 }
 
-public sealed class DocumentService(IApplicationDbContext db, ITenantContext tenant, IDocumentStorage storage, ITenantUserDirectory userDirectory, IDocumentScanner scanner)
+public sealed class DocumentService(IApplicationDbContext db, ITenantContext tenant, IDocumentStorage storage, ITenantUserDirectory userDirectory, IDocumentScanner scanner, Microsoft.Extensions.Logging.ILogger<DocumentService>? logger = null)
 {
     private static readonly string[] AllowedExtensions = [".pdf", ".png", ".jpg", ".jpeg", ".txt", ".doc", ".docx"];
     public const long MaxBytes = 10 * 1024 * 1024;
@@ -455,6 +456,63 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
         for (var i = 0; i < sample; i++)
             if (bytes[i] == 0x00) return null;
         return "txt";
+    }
+
+    /// <summary>Document reconciliation summary for one tenant-cycle.</summary>
+    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept);
+
+    internal TimeSpan TempMaxAge { get; set; } = TimeSpan.FromHours(24);
+    internal TimeSpan OrphanMaxAge { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// Conservative filesystem/database reconciliation for the current tenant (Round 38):
+    /// - `.tmp-*` files older than <see cref="TempMaxAge"/> are deleted (abandoned uploads).
+    /// - Unreferenced GUID-named files older than <see cref="OrphanMaxAge"/> are deleted
+    ///   (published but the process died before metadata commit).
+    /// - Referenced files (in the DB set), young files (possibly in-flight uploads), symlinks,
+    ///   and any other names are NEVER deleted. Conservative ages make races with in-flight
+    ///   uploads practically impossible; the DB set is re-read per run.
+    /// - Metadata rows whose files are missing are counted and warned (bytes cannot be
+    ///   recreated; rows are left for operator restore-from-backup decisions).
+    /// Idempotent: repeated runs converge to zero deletions. Per-file delete failures are
+    /// logged and skipped (never abort the whole sweep); a cancelled token stops before
+    /// further deletions. Tenant safety: operates only on the current tenant context's
+    /// directory and document set.
+    /// </summary>
+    public async Task<ReconciliationSummary> ReconcileAsync(CancellationToken ct = default)
+    {
+        var tenantId = Guard.RequireTenant(tenant);
+        ct.ThrowIfCancellationRequested();
+        var referenced = await db.Documents.AsNoTracking().Select(d => d.StoragePath).ToListAsync(ct);
+        var referencedSet = new HashSet<string>(referenced, StringComparer.Ordinal);
+        var files = await storage.ListTenantFilesAsync(tenantId, ct);
+        var present = new HashSet<string>(files.Select(f => f.RelativePath), StringComparer.Ordinal);
+        var missing = referencedSet.Count(r => !present.Contains(r));
+        if (missing > 0)
+            logger?.LogWarning("Document reconciliation tenant {TenantId}: {Missing} referenced document file(s) missing from storage", tenantId, missing);
+
+        var deletedTemp = 0; var deletedOrphans = 0; var unknownKept = 0;
+        var now = DateTime.UtcNow;
+        foreach (var file in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (referencedSet.Contains(file.RelativePath)) continue;
+            var name = file.RelativePath[(file.RelativePath.IndexOf('/') + 1)..];
+            var isTemp = name.StartsWith(".tmp-", StringComparison.Ordinal);
+            var isGuidName = Guid.TryParseExact(name, "N", out _);
+            var deletable = !file.IsSymlink && ((isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge));
+            if (!deletable) { unknownKept++; continue; }
+            try
+            {
+                await storage.DeleteAsync(file.RelativePath, ct);
+                if (isTemp) deletedTemp++; else deletedOrphans++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger?.LogWarning(ex, "Document reconciliation could not delete {RelativePath}", file.RelativePath);
+            }
+        }
+        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept);
     }
 
     public async Task<StoredDocument> GetAsync(Guid id, CancellationToken ct = default) =>

@@ -159,11 +159,16 @@ public interface IEmailSender
 }
 
 /// <summary>Storage boundary for uploaded documents. Implementations must keep files outside the web root.</summary>
+public sealed record StoredFileEntry(string RelativePath, long Length, DateTime LastWriteUtc, bool IsSymlink);
+
 public interface IDocumentStorage
 {
     Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default);
     Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default);
     Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default);
+    /// <summary>Lists direct children of the tenant directory (containment-checked, dirfd-based).
+    /// Missing tenant directory yields an empty list. Symlinks are reported, never followed.</summary>
+    Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Malware-scan verdict for an uploaded document. Unavailable means the configured
