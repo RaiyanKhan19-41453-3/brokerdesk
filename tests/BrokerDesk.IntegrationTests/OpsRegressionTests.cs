@@ -1614,4 +1614,54 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(File.Exists(justAged));
         Assert.True(File.Exists(justYoung));
     }
+
+    // TEMPORARY diagnostic v2 (Round 45): reports candidate openat2 syscall numbers.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DiagHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern long DiagSyscallPInvoke(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
+    private delegate long DiagSyscallDelegate(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
+
+    [Fact]
+    public async Task Diag_NativeOpenat2Mechanisms()
+    {
+        if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
+        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
+        foreach (var hdr in new[] { "/usr/include/aarch64-linux-gnu/asm/unistd.h", "/usr/include/asm-generic/unistd.h", "/usr/include/x86_64-linux-gnu/asm/unistd.h" })
+        {
+            try
+            {
+                if (File.Exists(hdr))
+                {
+                    var txt = await File.ReadAllTextAsync(hdr);
+                    var m = System.Text.RegularExpressions.Regex.Match(txt, "__NR_openat2\s+(\d+)");
+                    lines.Add($"header {hdr}: openat2={(m.Success ? m.Groups[1].Value : "notfound")}");
+                }
+            }
+            catch { }
+        }
+        var pathBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
+        var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
+        lines.Add($"glibc openat2 exported: {System.Runtime.InteropServices.NativeLibrary.TryGetExport(libc, "openat2", out _)}");
+        var sdel = Marshal.GetDelegateForFunctionPointer<DiagSyscallDelegate>(System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "syscall"));
+        foreach (var nr in new long[] { 427, 437 })
+        {
+            try
+            {
+                var how = new DiagHow { Flags = 0x80000UL | 0x10000UL, Mode = 0, Resolve = 0 };
+                var fd = sdel(nr, -100, pathBytes, ref how, (ulong)Marshal.SizeOf<DiagHow>());
+                lines.Add($"syscall-delegate nr={nr} fd={fd} errno={Marshal.GetLastWin32Error()}");
+            }
+            catch (Exception ex) { lines.Add($"syscall-delegate nr={nr} threw {ex.GetType().Name}: {ex.Message}"); }
+            try
+            {
+                var how3 = new DiagHow { Flags = 0x80000UL | 0x10000UL, Mode = 0, Resolve = 0 };
+                var fd3 = DiagSyscallPInvoke(nr, -100, pathBytes, ref how3, (ulong)Marshal.SizeOf<DiagHow>());
+                lines.Add($"syscall-pinvoke nr={nr} fd={fd3} errno={Marshal.GetLastWin32Error()}");
+            }
+            catch (Exception ex) { lines.Add($"syscall-pinvoke nr={nr} threw {ex.GetType().Name}: {ex.Message}"); }
+        }
+        Assert.True(false, string.Join(" | ", lines));
+    }
 }
