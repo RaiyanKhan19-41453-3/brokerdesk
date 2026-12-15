@@ -470,8 +470,10 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     /// - Unreferenced GUID-named files older than <see cref="OrphanMaxAge"/> are deleted
     ///   (published but the process died before metadata commit).
     /// - Referenced files (in the DB set), young files (possibly in-flight uploads), symlinks,
-    ///   and any other names are NEVER deleted. Conservative ages make races with in-flight
-    ///   uploads practically impossible; the DB set is re-read per run.
+    ///   and any other names are NEVER deleted. The tenant lock (held for the whole sweep) is the
+    ///   primary exclusion mechanism — uploads cannot be in flight while reconciliation runs;
+    ///   conservative ages are a second layer for process-kill orphans. The DB set is read after
+    ///   lock acquisition, never before.
     /// - Metadata rows whose files are missing are counted and warned (bytes cannot be
     ///   recreated; rows are left for operator restore-from-backup decisions).
     /// Idempotent: repeated runs converge to zero deletions. Per-file delete failures are
@@ -483,6 +485,15 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     {
         var tenantId = Guard.RequireTenant(tenant);
         ct.ThrowIfCancellationRequested();
+        // Round 39: reconciliation runs UNDER the tenant-row lock (same lock uploads hold for
+        // their whole scan->store->metadata transaction), so it can never observe or delete a
+        // file belonging to an in-flight upload. The referenced set is read after lock
+        // acquisition, deletions happen while the lock is held, and the transaction commits at
+        // the end (rollback on any failure releases the lock; filesystem deletions already made
+        // were of objects proven unreferenced under lock — the safe direction). If the reference
+        // query itself fails, nothing has been listed or deleted yet.
+        using var tx = db.BeginTransaction();
+        await db.LockTenantRowAsync(tenantId, ct);
         var referenced = await db.Documents.AsNoTracking().Select(d => d.StoragePath).ToListAsync(ct);
         var referencedSet = new HashSet<string>(referenced, StringComparer.Ordinal);
         var files = await storage.ListTenantFilesAsync(tenantId, ct);
@@ -512,6 +523,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
                 logger?.LogWarning(ex, "Document reconciliation could not delete {RelativePath}", file.RelativePath);
             }
         }
+        await tx.CommitAsync(ct);
         return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept);
     }
 

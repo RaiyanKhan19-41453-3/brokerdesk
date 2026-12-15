@@ -1420,4 +1420,270 @@ public class PostgresHardeningTests : IDisposable
         db.CommissionPayments.Remove(probePayment);
         await db.SaveChangesAsync();
     }
+
+    // ---- Round-39 tenant-locked reconciliation concurrency proofs (real PostgreSQL) ----
+
+    private sealed class GatedStorage(IDocumentStorage inner) : IDocumentStorage
+    {
+        public Func<Task>? OnListAsync;
+        public Func<Task>? AfterSaveAsync;
+        public async Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default)
+        {
+            var path = await inner.SaveAsync(tenantId, content, fileName, cancellationToken);
+            if (AfterSaveAsync is not null) await AfterSaveAsync();
+            return path;
+        }
+        public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
+        public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default) => inner.DeleteAsync(storagePath, cancellationToken);
+        public async Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
+        {
+            if (OnListAsync is not null) await OnListAsync();
+            return await inner.ListTenantFilesAsync(tenantId, cancellationToken);
+        }
+    }
+
+    private sealed class GatedReadStreamPg(byte[] data, TaskCompletionSource started, TaskCompletionSource release) : Stream
+    {
+        private readonly MemoryStream _inner = new(data);
+        private bool _signalled;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_signalled) { _signalled = true; started.TrySetResult(); }
+            await release.Task.WaitAsync(cancellationToken);
+            return await _inner.ReadAsync(buffer, cancellationToken);
+        }
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            await ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken);
+    }
+
+    private sealed class FailingReadStreamPg(byte[] firstChunk) : Stream
+    {
+        private int _step;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_step++ == 0)
+            {
+                var n = Math.Min(firstChunk.Length, buffer.Length);
+                firstChunk.AsSpan(0, n).CopyTo(buffer.Span);
+                return ValueTask.FromResult(n);
+            }
+            throw new IOException("simulated source failure (test)");
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+    }
+
+    private (IServiceProvider Provider, AppDbContext Db, ITenantContext Tenant) ScopeFor(Guid tenantId, Guid userId)
+    {
+        var scope = Factory.Services.CreateScope();
+        var tenant = scope.ServiceProvider.GetRequiredService<ITenantContext>();
+        tenant.Set(tenantId, userId, "pg-recon");
+        return (scope.ServiceProvider, scope.ServiceProvider.GetRequiredService<AppDbContext>(), tenant);
+    }
+
+    private DocumentService DocServiceFor(IServiceProvider provider, AppDbContext db, ITenantContext tenant, IDocumentStorage? storage = null) =>
+        new((IApplicationDbContext)db, tenant,
+            storage ?? provider.GetRequiredService<IDocumentStorage>(),
+            provider.GetRequiredService<ITenantUserDirectory>(),
+            provider.GetRequiredService<IDocumentScanner>());
+
+    private string PlantAgedFile(Guid tenantId, string name, TimeSpan age)
+    {
+        var dir = Path.Combine(Factory.DocsPath, tenantId.ToString("D"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, name);
+        File.WriteAllText(path, "planted");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow - age);
+        return path;
+    }
+
+    private static async Task AwaitWithTimeout(Task task, string what)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.True(done == task, $"{what} did not complete within 30s");
+        await task;
+    }
+
+    private static async Task<T> AwaitWithTimeout<T>(Task<T> task, string what)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.True(done == task, $"{what} did not complete within 30s");
+        return await task;
+    }
+
+    [Fact]
+    public async Task Reconcile_WaitsForUploadHoldingTenantLock_PublishedFileSurvives()
+    {
+        RequirePostgres();
+        var orphanPath = PlantAgedFile(Ids.TenantA, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(30));
+        var (provider, db, tenant) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var inner = provider.GetRequiredService<IDocumentStorage>();
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gated = new GatedStorage(inner) { AfterSaveAsync = async () => { published.TrySetResult(); await release.Task; } };
+        var uploader = DocServiceFor(provider, db, tenant, gated);
+        var upload = uploader.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 held")),
+            "held.pdf", "application/pdf", DocumentCategory.Other, "Customer", Ids.CustomerAId);
+        await AwaitWithTimeout(published.Task, "upload published file (lock held, metadata uncommitted)");
+
+        var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var reconciler = DocServiceFor(provider2, db2, tenant2);
+        var reconcile = reconciler.ReconcileAsync();
+        Assert.False(reconcile.IsCompleted); // blocked on the tenant lock held by the upload tx
+        release.SetResult();
+        var doc = await AwaitWithTimeout(upload, "gated upload");
+        var summary = await AwaitWithTimeout(reconcile, "queued reconciliation");
+        Assert.Equal(1, summary.DeletedOrphanFiles);
+        Assert.False(File.Exists(orphanPath));
+        await using var stream = await uploader.OpenReadAsync(doc.Id);
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        Assert.Equal("%PDF-1.7 held", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+    }
+
+    [Fact]
+    public async Task ReconcileHoldingLock_UploadWaitsThenSucceeds()
+    {
+        RequirePostgres();
+        var orphanPath = PlantAgedFile(Ids.TenantA, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(30));
+        var (provider, db, tenant) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var inner = provider.GetRequiredService<IDocumentStorage>();
+        var listing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gated = new GatedStorage(inner) { OnListAsync = async () => { listing.TrySetResult(); await release.Task; } };
+        var reconciler = DocServiceFor(provider, db, tenant, gated);
+        var reconcile = reconciler.ReconcileAsync();
+        await AwaitWithTimeout(listing.Task, "reconciliation holding lock in listing");
+
+        var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var uploader = DocServiceFor(provider2, db2, tenant2);
+        var upload = uploader.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 later")),
+            "later.pdf", "application/pdf", DocumentCategory.Other, "Customer", Ids.CustomerAId);
+        Assert.False(upload.IsCompleted); // blocked on tenant lock held by reconciliation
+        release.SetResult();
+        var summary = await AwaitWithTimeout(reconcile, "gated reconciliation");
+        Assert.Equal(1, summary.DeletedOrphanFiles);
+        Assert.False(File.Exists(orphanPath));
+        var doc = await AwaitWithTimeout(upload, "queued upload");
+        await using var stream = await uploader.OpenReadAsync(doc.Id);
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        Assert.Equal("%PDF-1.7 later", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+    }
+
+    [Fact]
+    public async Task ConcurrentReconciliations_SameTenant_SerializedExactlyOneDeletesOrphan()
+    {
+        RequirePostgres();
+        var orphanPath = PlantAgedFile(Ids.TenantA, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(30));
+        var (provider, db, tenant) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var inner = provider.GetRequiredService<IDocumentStorage>();
+        var listing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gated = new GatedStorage(inner) { OnListAsync = async () => { listing.TrySetResult(); await release.Task; } };
+        var first = DocServiceFor(provider, db, tenant, gated).ReconcileAsync();
+        await AwaitWithTimeout(listing.Task, "first reconciliation in listing");
+        var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var second = DocServiceFor(provider2, db2, tenant2).ReconcileAsync();
+        Assert.False(second.IsCompleted); // serialized behind the first by the tenant lock
+        release.SetResult();
+        var summaries = await AwaitWithTimeout(Task.WhenAll(first, second), "both reconciliations");
+        Assert.Equal(1, summaries.Sum(s => s.DeletedOrphanFiles));
+        Assert.False(File.Exists(orphanPath));
+    }
+
+    [Fact]
+    public async Task ReconcileCancelWhileWaitingForTenantLock_DeletesNothing()
+    {
+        RequirePostgres();
+        var orphanPath = PlantAgedFile(Ids.TenantA, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(30));
+        var (provider, db, tenant) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var inner = provider.GetRequiredService<IDocumentStorage>();
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gated = new GatedStorage(inner) { AfterSaveAsync = async () => { published.TrySetResult(); await release.Task; } };
+        var upload = DocServiceFor(provider, db, tenant, gated).UploadAsync(
+            new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 held2")),
+            "held2.pdf", "application/pdf", DocumentCategory.Other, "Customer", Ids.CustomerAId);
+        await AwaitWithTimeout(published.Task, "upload holding lock");
+        var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var reconciler = DocServiceFor(provider2, db2, tenant2);
+        using var cts = new CancellationTokenSource();
+        var reconcile = reconciler.ReconcileAsync(cts.Token);
+        Assert.False(reconcile.IsCompleted);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await AwaitWithTimeout(reconcile, "cancelled reconciliation"));
+        Assert.True(File.Exists(orphanPath)); // nothing deleted while merely waiting for the lock
+        release.SetResult();
+        var doc = await AwaitWithTimeout(upload, "held upload completion");
+        Assert.True(await DocServiceFor(provider, db, tenant).OpenReadAsync(doc.Id) is not null);
+    }
+
+    [Fact]
+    public async Task FailedUploadRollback_ThenReconcileSeesNoPhantomReference()
+    {
+        RequirePostgres();
+        var orphanPath = PlantAgedFile(Ids.TenantA, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(30));
+        var (provider, db, tenant) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var uploader = DocServiceFor(provider, db, tenant);
+        await Assert.ThrowsAsync<IOException>(() => uploader.UploadAsync(
+            new FailingReadStreamPg(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 partial")),
+            "failedupload.pdf", "application/pdf", DocumentCategory.Other, "Customer", Ids.CustomerAId));
+        Assert.False(await db.Documents.AsNoTracking().AnyAsync(d => d.FileName == "failedupload.pdf"));
+        var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var summary = await DocServiceFor(provider2, db2, tenant2).ReconcileAsync();
+        Assert.Equal(0, summary.MissingReferencedFiles); // rollback left no phantom metadata
+        Assert.Equal(1, summary.DeletedOrphanFiles);          // only the planted stale orphan
+        Assert.False(File.Exists(orphanPath));
+    }
+
+    [Fact]
+    public async Task Reconcile_OtherTenantNotBlockedByTenantALock()
+    {
+        RequirePostgres();
+        var orphanB = PlantAgedFile(Ids.TenantB, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(30));
+        var (provider, db, tenant) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
+        var inner = provider.GetRequiredService<IDocumentStorage>();
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gated = new GatedStorage(inner) { AfterSaveAsync = async () => { published.TrySetResult(); await release.Task; } };
+        var uploadA = DocServiceFor(provider, db, tenant, gated).UploadAsync(
+            new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 tenant-a")),
+            "a-held.pdf", "application/pdf", DocumentCategory.Other, "Customer", Ids.CustomerAId);
+        await AwaitWithTimeout(published.Task, "tenant A upload holding its lock");
+        try
+        {
+            var (providerB, dbB, tenantB) = ScopeFor(Ids.TenantB, Ids.FinanceBUserId);
+            var summaryB = await AwaitWithTimeout(DocServiceFor(providerB, dbB, tenantB).ReconcileAsync(), "tenant B reconciliation");
+            Assert.Equal(1, summaryB.DeletedOrphanFiles);
+            Assert.False(File.Exists(orphanB));
+            Assert.False(uploadA.IsCompleted); // A still gated, unaffected
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        var docA = await AwaitWithTimeout(uploadA, "tenant A upload completion");
+        Assert.Equal(Ids.TenantA, docA.TenantId);
+    }
 }
