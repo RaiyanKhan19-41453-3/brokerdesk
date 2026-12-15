@@ -108,7 +108,7 @@ src/
 tests/
   BrokerDesk.UnitTests/       domain calculators, money rules, state machines (19 tests)
   BrokerDesk.IntegrationTests/ auth, authorization, tenant isolation, IDOR, payments→commission, documents,
-                              security/financial/notification/document regression suites + PostgreSQL smoke (54)
+                              security/financial/notification/document regression suites + real-PostgreSQL smoke/concurrency/hardening suites (247; CI also runs the ops subset natively on ARM64)
   BrokerDesk.E2ETests/        5 end-to-end business scenarios over the real HTTP pipeline (5)
 docs/                         domain guides, glossary, workflows, financial model, architecture,
                               database design, security, .NET learning guide, ADRs, demo script, limitations

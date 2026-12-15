@@ -1329,3 +1329,30 @@ Actor-TOCTOU proof limitation (§15.5); agreement catalogue snapshot semantics (
 
 ### Remaining limitations (round 3)
 TOCTOU proof limitation in §14.4 (structural fix + sequential/concurrent evidence, no mid-request instrumentation); allocation/void concurrency is proven functionally on PostgreSQL, not load-tested; SQLite suites remain non-evidence for locking (by design). No production-readiness or compliance claim is made.
+
+---
+
+## Final Release Candidate Closure — post-Round-47 (final planned engineering pass; no further numbered rounds)
+
+### Decision: B — RELEASE CANDIDATE — ACCEPTED WITH EXPLICIT LIMITATIONS
+No confirmed P0 or P1 blockers remain for the explicitly supported deployment profile (below). Remaining P2/P3 items are documented with mitigations. This section is deliberately unnumbered: per the closure mandate, no Round 48 or further hardening cycle follows from it.
+
+### Audit performed
+Starting state verified: HEAD = documentation baseline `114bceddc183f219d05e02655f5878d5f1be502a`, implementation baseline `51fd592fb2f909f32d4e068497d533bd9b3911a8` present as ancestor, clean tree, no divergence. The full application was re-inspected beyond the filesystem subsystem: startup/auth pipeline and authorization policies (`Program.cs`), controllers and their policies, tenant query filters and write-side guard (`AppDbContext` — no `IgnoreQueryFilters` anywhere in `src`), parameterized raw SQL (row locks only, `{0}` parameters), account flows (enumeration-resistant forgot-password, activation gating), secrets/configuration (production compose requires env-provided secrets, loopback-only port, `cap_drop: ALL`; demo defaults exist only in development files and Production startup refuses demo seeding), migrations (9 migrations on PostgreSQL), health checks, logging scoping, and the complete CI workflow. `dotnet list package --vulnerable` (incl. transitive) at closure: **no vulnerable packages** in any project.
+
+### Findings
+- **P0: none confirmed. P1: none confirmed.** No reproducible cross-tenant exposure, privilege escalation, financial-integrity defect, broken essential workflow, or deployment/backup/recovery failure was found; 47 rounds of regression suites stand as evidence.
+- **P2 (documented, non-blocking):** (1) intermittent SQLite nested-transaction flake in parallel full-suite runs (known cause: shared-cache SQLite under parallel load; PostgreSQL suites unaffected; release CI reruns on the same SHA — never hidden by skips/retries in code); (2) single-instance topology only (in-process jobs, per-instance rate limiting, local-volume storage); (3) malware scanning operator-supplied and disabled by default (explicit operator choice, runbook §6.1); (4) unauthenticated `/health` (statuses only — restrict at proxy); (5) at-least-once email (duplicate possible only in the SMTP-accept→completion crash window); (6) no live carrier/bank integrations, demo rating/tax placeholders — core workflows record manual carrier/bank references by design; (7) ARM64 evidence scoped to the ops suite on the native runner, full suite on x86-64; (8) stepwise old-schema upgrade exercised via fresh-DB migrations + backup/restore E2E rather than a synthetic old-version upgrade.
+- **P2 corrected in this closure (documentation only):** stale test counts and outdated claims in `README.md` (integration “54”), `IMPLEMENTATION_STATUS.md` (“78 tests”), and `docs/known-limitations.md` (superseded “no virus scanning”, “SQLite-only” testing, and DB-only health descriptions) updated to the verified current state (271 tests; optional startup-validated scanner; real-PostgreSQL suites in CI; DB+storage health checks).
+- **P3 (retained, not implemented):** public tenant-name list on customer registration (by design), CSP `style-src 'unsafe-inline'`, password policy not requiring symbols, dev-only demo credentials in development files. None materially affects release safety.
+
+### Verification evidence at closure
+- Local full suite on the docs baseline HEAD (Docker): unit 19/19 · integration 247/247 · E2E 5/5 — **271 passed, 0 failed, 0 skipped**; running app `/health` Healthy and login page served.
+- CI on implementation baseline `51fd592…`: workflow **49624837640 ✅** (both jobs; §57). CI on documentation baseline `114bced…`: workflow **49625852191 ✅** (both jobs). Production Docker build, PostgreSQL smoke/concurrency (8/8), production-image smoke, disaster-recovery E2E, native ABI compiler probes, and native ARM64 ops suite (64/64) all pass within those runs.
+- This closure section lands in a documentation-only commit whose CI run (both jobs, incl. native ARM64) is recorded in the final closure report; no code changed after the implementation baseline.
+
+### Supported profile (exact)
+Single-instance, self-hosted deployment: Linux glibc containers on x86-64 (full suite) or aarch64 (ops/fs suite + ABI probe), PostgreSQL 16, kernel ≥ 5.11, TLS-terminating trusted reverse proxy with forwarded headers, operator-provisioned first admin, scheduled off-host restore-tested backups, operator-configured SMTP/scan/legal settings per runbook §§2–3. Not supported: multi-instance/multi-replica, non-glibc or non-Linux hosts, other architectures, plain-HTTP production serving, regulated live-money operation without the §35.1 prerequisites evidenced in the target environment.
+
+### Stop condition
+Verification is complete. No further code changes, audits, or numbered rounds follow from this closure. Remaining P2/P3 items above are the accepted limitations of the release candidate, not a backlog.

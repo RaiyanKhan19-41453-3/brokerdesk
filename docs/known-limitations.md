@@ -1,6 +1,6 @@
 # BrokerDesk — Known Limitations & Honest Gaps
 
-Last reviewed: 2026-12-12. Nothing below is hidden; several items are deliberate v1 boundaries documented in ADRs.
+Last reviewed: 2026-12-16 (final release-candidate closure). Nothing below is hidden; several items are deliberate v1 boundaries documented in ADRs.
 
 ## Integrations (none fabricated)
 
@@ -11,7 +11,7 @@ Last reviewed: 2026-12-12. Nothing below is hidden; several items are deliberate
 ## Documents & files
 
 - Storage is a local Docker volume (`LocalDocumentStorage`). The `IDocumentStorage` seam allows MinIO/S3 later (ADR-003), but multi-replica deployments need that swap — a single container's volume is the v1 assumption.
-- No virus scanning, image processing, or PDF generation libraries. Quotations/receipts/statements are printable HTML (browser print → PDF). Uploads validate size (while streaming, 10 MB cap) and content signatures against extensions, but signature checks are not malware scanning — a commercial deployment still needs AV scanning at ingestion.
+- Malware scanning is operator-supplied and **disabled unless configured**: uploads always validate size (while streaming, 10 MB cap) and content signatures against extensions (signature checks are not malware scanning). An operator may enable `DocumentScanner:*` with their own scanner executable (startup-validated; stdin-bytes contract, fail-closed verdicts — runbook §6.1); leaving it disabled is an explicit no-scanning operator choice. No image processing or PDF generation libraries either: quotations/receipts/statements are printable HTML (browser print → PDF).
 - Notification dispatch is at-least-once (durable claim/lease/retry/dead-letter protocol; a crash between SMTP acceptance and the completion update can re-send — documented, regression-tested). Exactly-once email is not claimed.
 
 ## Background processing
@@ -31,12 +31,12 @@ Last reviewed: 2026-12-12. Nothing below is hidden; several items are deliberate
 - Timestamps stored UTC; UI displays UTC-labelled times (tenant timezone is stored on the tenant but display conversion is partial — listed as backlog in `IMPLEMENTATION_STATUS.md`).
 - Production profile expects a TLS terminator in front with `ForwardedHeaders` enabled for the trusted proxy (round 20; HTTPS redirection logs a warning when no HTTPS port is bound in the container). Full topology, prerequisites and procedures: `docs/production-runbook.md`.
 - Auth rate limit is per-instance fixed-window; behind multiple replicas use gateway limiting.
-- Health check covers the DB context only (not SMTP/storage), appropriate for liveness/readiness of the web tier.
+- Health check covers the database and document-storage root (names/statuses only, no exception text; not SMTP), appropriate for liveness/readiness of the web tier. The endpoint is unauthenticated by design — restrict it at the proxy (runbook §8).
 
 ## Testing limits
 
 - E2E tests drive the real MVC/HTTP pipeline through `WebApplicationFactory` (TestServer) — they do **not** automate a real browser (no Playwright). Browser-only behaviours (JS enhancements) are progressive-only and manually verifiable.
-- Integration/E2E tests run on SQLite (provider swapped), so PostgreSQL-specific behaviours (e.g. `numeric` semantics, concurrent unique-key contention) are verified by the Docker/dev run and migrations rather than in the test suite.
+- Most integration/E2E tests run on SQLite (provider swapped), but PostgreSQL-specific behaviours (`numeric` semantics, row-lock interleavings, tenant-lock contention) are additionally proven by dedicated real-PostgreSQL suites (smoke, concurrency, hardening) that run in CI against a real database and fail loudly if their connection-string env var is unset. SQLite evidence is never presented as PostgreSQL lock proof. The native ARM64 CI job runs the filesystem/ops subset on a real aarch64 runner; the full suite runs on x86-64.
 - Token bucket: auth rate-limit default (10/min) is raised in tests via `RateLimiting:AuthPermitLimit`.
 
 ## Dependencies
