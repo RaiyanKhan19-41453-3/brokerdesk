@@ -93,51 +93,30 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     [StructLayout(LayoutKind.Sequential)]
     private struct OpenHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
 
-    // openat2 syscall numbers differ by ABI: x86-64 = 437, aarch64 (asm-generic) = 427.
-    // (Using 437 on aarch64 invokes memfd_secret and fails EINVAL - found by the native
-    // ARM64 CI diagnostic in Round 45; both numbers verified against kernel uapi tables.)
+    // openat2 is syscall 437 on BOTH x86-64 and aarch64 (asm-generic unistd.h; the native
+    // ARM64 CI runner's own /usr/include/asm-generic/unistd.h says 437 and diag v9 proved
+    // relative openat2(437) beneath-opens work natively on ARM64. An intermediate Round-45
+    // "correction" to 427 was wrong and is reverted on that evidence.)
     private static readonly long Openat2SyscallNumber = RuntimeInformation.ProcessArchitecture switch
     {
         Architecture.X64 => 437,
-        Architecture.Arm64 => 427,
+        Architecture.Arm64 => 437,
         var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat2 on x86_64/aarch64 (this host: {arch}); refusing fallback to lexical-only checks.")
     };
 
-    // Native calls go through function pointers obtained via NativeLibrary (Round 45):
-    // P/Invoke directly to variadic libc functions (open/syscall) mis-marshals on aarch64
-    // (proven by the native ARM64 CI job). Prefer the glibc openat2/renameat2 wrappers when
-    // exported; otherwise fall back to libc syscall() invoked through a FIXED-prototype
-    // delegate (integer/pointer args occupy the same registers on SysV x86-64 and AAPCS64).
-    private delegate int Openat2Delegate(int dirfd, byte[] path, ref OpenHow how, ulong size);
-    private delegate int Renameat2Delegate(int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
-    private delegate long SyscallOpenat2Delegate(long number, int dirfd, byte[] path, ref OpenHow how, ulong size);
-    private delegate long SyscallOpenatDelegate(long number, int dirfd, byte[] path, int flags, int mode);
-
-    // openat syscall numbers: x86-64 = 257, aarch64 = 56. Used ONLY for opening the storage
-    // root by absolute path: native ARM64 CI proved openat2 with an absolute pathname returns
-    // EINVAL there while openat works (relative openat2 beneath-opening is unaffected).
-    private static readonly long OpenatSyscallNumber = RuntimeInformation.ProcessArchitecture switch
-    {
-        Architecture.X64 => 257,
-        Architecture.Arm64 => 56,
-        var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat on x86_64/aarch64 (this host: {arch}).")
-    };
-
-    private delegate long SyscallRenameat2Delegate(long number, int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
-
-    private static readonly IntPtr LibcHandle = NativeLibrary.Load("libc.so.6");
-    private static readonly Openat2Delegate? GlibcOpenat2 =
-        NativeLibrary.TryGetExport(LibcHandle, "openat2", out var openat2Ptr)
-            ? Marshal.GetDelegateForFunctionPointer<Openat2Delegate>(openat2Ptr) : null;
-    private static readonly Renameat2Delegate? GlibcRenameat2 =
-        NativeLibrary.TryGetExport(LibcHandle, "renameat2", out var renameat2Ptr)
-            ? Marshal.GetDelegateForFunctionPointer<Renameat2Delegate>(renameat2Ptr) : null;
-    private static readonly SyscallOpenat2Delegate LibcSyscallOpenat2 =
-        Marshal.GetDelegateForFunctionPointer<SyscallOpenat2Delegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
-    private static readonly SyscallRenameat2Delegate LibcSyscallRenameat2 =
-        Marshal.GetDelegateForFunctionPointer<SyscallRenameat2Delegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
-    private static readonly SyscallOpenatDelegate LibcSyscallOpenat =
-        Marshal.GetDelegateForFunctionPointer<SyscallOpenatDelegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
+    // Native calls use fixed-prototype P/Invoke declarations (Round 45). NativeLibrary
+    // function-pointer delegates were tried first, but native ARM64 CI diagnostics proved
+    // they mis-marshal on aarch64 (delegate calls returned -1 with errno 0 while identical
+    // P/Invoke calls succeeded on the same runner; glibc also exports no openat2 wrapper).
+    // libc syscall()/openat() are variadic in C, but declared here with fixed prototypes
+    // matching our exact argument counts; the CLR marshals those correctly on both SysV
+    // x86-64 and AAPCS64 (diag v9: every P/Invoke mechanism green on both arches).
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern long SyscallOpenat2(long number, int dirfd, byte[] path, ref OpenHow how, ulong size);
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern long SyscallRenameat2(long number, int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int OpenatPInvoke(int dirfd, byte[] path, int flags);
 
     private static int Openat2Beneath(int dirFd, string relativePath, int flags, uint mode)
     {
@@ -149,9 +128,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         var pathBytes = new byte[System.Text.Encoding.UTF8.GetByteCount(relativePath) + 1];
         System.Text.Encoding.UTF8.GetBytes(relativePath, pathBytes);
         pathBytes[^1] = 0;
-        return GlibcOpenat2 is not null
-            ? GlibcOpenat2(dirFd, pathBytes, ref how, (ulong)Marshal.SizeOf<OpenHow>())
-            : (int)LibcSyscallOpenat2(Openat2SyscallNumber, dirFd, pathBytes, ref how, (ulong)Marshal.SizeOf<OpenHow>());
+        var fd = SyscallOpenat2(Openat2SyscallNumber, dirFd, pathBytes, ref how, (ulong)Marshal.SizeOf<OpenHow>());
+        return fd > int.MaxValue ? -1 : (int)fd;
     }
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int mkdirat(int dirfd, string pathname, uint mode);
@@ -194,11 +172,12 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     {
         EnsureLinuxOpenat2();
         Directory.CreateDirectory(options.Value.RootPath);
-        // NOTE: do not P/Invoke libc open() here — it is variadic and mis-marshals on aarch64
-        // (found by the native ARM64 CI job, Round 45). The raw openat2 syscall with
-        // AT_FDCWD + absolute path + resolve=0 follows the root itself if it is an operator
-        // symlink (intended), which is exactly the documented root contract.
-        var fdLong = LibcSyscallOpenat(OpenatSyscallNumber, AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), O_RDONLY | O_CLOEXEC, 0);
+        // Root open: fixed-prototype P/Invoke openat with AT_FDCWD + absolute path follows
+        // the root itself if it is an operator symlink (intended), exactly the documented
+        // root contract. O_DIRECTORY is not requested (that kernel rejects the bit; see
+        // Openat2Beneath) — directory-ness is verified via fstat below. Diag v9 proved this
+        // exact call works natively on both x86-64 and ARM64.
+        var fdLong = OpenatPInvoke(AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fdLong < 0)
             throw new IOException($"Cannot open document storage root '{options.Value.RootPath}'.", new Win32Exception(Marshal.GetLastWin32Error()));
         if (!IsDirectoryFd((int)fdLong))
@@ -243,9 +222,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     /// with a fresh name); other failures throw.</summary>
     private static bool TryRenameNoReplace(int dirFd, string oldName, string newName)
     {
-        var ret = GlibcRenameat2 is not null
-            ? GlibcRenameat2(dirFd, NullTerminated(oldName), dirFd, NullTerminated(newName), 1)
-            : (int)LibcSyscallRenameat2(Renameat2SyscallNumber, dirFd, NullTerminated(oldName), dirFd, NullTerminated(newName), 1);
+        var ret = SyscallRenameat2(Renameat2SyscallNumber, dirFd, NullTerminated(oldName), dirFd, NullTerminated(newName), 1);
         if (ret == 0) return true;
         var errno = Marshal.GetLastWin32Error();
         if (errno == 17) return false; // EEXIST
