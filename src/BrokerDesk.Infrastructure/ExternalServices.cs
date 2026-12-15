@@ -219,7 +219,16 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int fstatat(int dirfd, string path, byte[] buf, int flags);
 
-    private static int ModeOffset => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 16 : 24;
+    // Linux struct stat ABI (kernel uapi asm-generic/stat.h + x86-64 asm/stat.h):
+    //   st_dev@0, st_ino@8, st_mode@16 (aarch64) / @24 (x86-64), st_rdev@32/40,
+    //   st_size@48 (both), st_atime@72, st_mtim.tv_sec@88, st_mtim.tv_nsec@96 (both).
+    // Verified empirically on x86-64 (exact-value tests) and by the native ARM64 CI job.
+    private static int ModeOffset => RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.Arm64 => 16,
+        Architecture.X64 => 24,
+        var arch => throw new PlatformNotSupportedException($"Unsupported architecture {arch} for struct stat parsing (supported: X64, Arm64 Linux).")
+    };
 
     private static bool ModeIsRegularFile(byte[] statBuf) =>
         statBuf.Length > ModeOffset + 3 && (BitConverter.ToUInt32(statBuf, ModeOffset) & 0xF000) == 0x8000;
@@ -232,11 +241,11 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     }
 
     // struct stat layout: x86_64 st_mtim.tv_sec at 88 (atime 72/80, mtime 88/96); aarch64 at 80 (atime 64/72, mtime 80/88).
-    private static int MtimeOffset => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 80 : 88;
+    private static int MtimeOffset => 88; // st_mtim.tv_sec — identical on x86-64 and aarch64 (Round-45 correction)
 
     /// <summary>lstat-equivalent via fstatat(AT_SYMLINK_NOFOLLOW): mode + mtime of the entry
     /// itself (never its target). Returns false if the entry cannot be stat'ed.</summary>
-    private static int SizeOffset => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 40 : 48;
+    private static int SizeOffset => 48; // st_size — identical on x86-64 and aarch64 (Round-45 correction)
 
     /// <summary>Single fstatat observation (mode, size, mtime) of one entry — classification and
     /// metadata come from the SAME no-follow stat, never a second path-based lookup that could
@@ -249,7 +258,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         mode = BitConverter.ToUInt32(buf, ModeOffset);
         size = BitConverter.ToInt64(buf, SizeOffset);
         var sec = BitConverter.ToInt64(buf, MtimeOffset);
-        try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime; } catch { /* out-of-range timestamps clamp to epoch */ }
+        var nsec = BitConverter.ToInt64(buf, MtimeOffset + 8);
+        try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime.AddTicks(nsec / 100); } catch { /* out-of-range timestamps clamp to epoch */ }
         return true;
     }
 

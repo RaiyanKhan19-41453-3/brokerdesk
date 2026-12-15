@@ -1526,4 +1526,87 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         }
         finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
     }
+
+    [Fact]
+    public async Task Listing_MetadataExactValues_SizeAndNanosecondMtime()
+    {
+        // Round-45 ABI regression: wrong struct-stat offsets (the ARM64 size/mtime fields)
+        // would read atime-nsec / wrong fields and produce wildly wrong size/time. Controlled
+        // distinct atime vs mtime makes any field mix-up obvious.
+        var root = Directory.CreateDirectory("/tmp/bd-" + Guid.NewGuid().ToString("N")[..8]).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var dir = Path.Combine(root, tenant.ToString("D"));
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "sized.bin");
+            var content = new byte[12345];
+            Array.Fill(content, (byte)'A');
+            await File.WriteAllBytesAsync(path, content);
+            var mtime = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc).AddTicks(1234567); // .1234567s
+            var atime = new DateTime(2019, 6, 7, 8, 9, 10, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(path, mtime);
+            File.SetLastAccessTimeUtc(path, atime);
+            var emptyPath = Path.Combine(dir, "empty.bin");
+            File.WriteAllBytes(emptyPath, []);
+            File.SetLastWriteTimeUtc(emptyPath, mtime);
+
+            var listing = await storage.ListTenantFilesAsync(tenant);
+            var entry = Assert.Single(listing.Files, e => e.RelativePath.EndsWith("sized.bin"));
+            Assert.Equal(StoredEntryKind.RegularFile, entry.Kind);
+            Assert.Equal(12345, entry.Length);
+            Assert.True(Math.Abs((entry.LastWriteUtc - mtime).TotalMilliseconds) < 1,
+                $"mtime mismatch: got {entry.LastWriteUtc:o}, want {mtime:o} (atime was {atime:o})");
+            var empty = Assert.Single(listing.Files, e => e.RelativePath.EndsWith("empty.bin"));
+            Assert.Equal(0, empty.Length);
+            Assert.True(Math.Abs((empty.LastWriteUtc - mtime).TotalMilliseconds) < 1);
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task Listing_SymlinkMetadataDescribesLinkItself()
+    {
+        var root = Directory.CreateDirectory("/tmp/bd-" + Guid.NewGuid().ToString("N")[..8]).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-out-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var dir = Path.Combine(root, tenant.ToString("D"));
+            Directory.CreateDirectory(dir);
+            var target = Path.Combine(outside, "target.bin");
+            await File.WriteAllBytesAsync(target, new byte[999]);
+            var targetTime = new DateTime(2018, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(target, targetTime);
+            var linkPath = Path.Combine(dir, "link.bin");
+            File.CreateSymbolicLink(linkPath, target);
+            var listing = await storage.ListTenantFilesAsync(tenant);
+            var entry = Assert.Single(listing.Files, e => e.RelativePath.EndsWith("link.bin"));
+            Assert.Equal(StoredEntryKind.Symlink, entry.Kind);
+            Assert.False(entry.IsRegularFile);
+            Assert.True(entry.LastWriteUtc > targetTime.AddDays(365), "symlink mtime must be the link's own, not its target's");
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task Reconcile_RetentionBoundary_AgedByControlledMtime()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        await service.ReconcileAsync(); // baseline
+        var dir = TenantDir(_ids.TenantA);
+        var justAged = WriteAged(dir, Guid.NewGuid().ToString("N"), "x", TimeSpan.FromDays(7) + TimeSpan.FromHours(1));
+        var justYoung = WriteAged(dir, Guid.NewGuid().ToString("N"), "x", TimeSpan.FromDays(7) - TimeSpan.FromHours(1));
+        var summary = await service.ReconcileAsync();
+        Assert.Equal(1, summary.DeletedOrphanFiles);
+        Assert.False(File.Exists(justAged));
+        Assert.True(File.Exists(justYoung));
+    }
 }

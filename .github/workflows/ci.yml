@@ -101,3 +101,16 @@ jobs:
         run: |
           docker rm -f brokerdesk-prod-smoke >/dev/null 2>&1 || true
           docker compose down -v || true
+
+  # Native ARM64 execution (Round 45): exercises the real aarch64 struct stat layout and
+  # syscalls on a native ARM64 runner - cross-compilation alone would not prove the ABI.
+  filesystem-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Native ARM64 filesystem metadata, storage and reconciliation tests
+        run: |
+          dotnet test tests/BrokerDesk.IntegrationTests/BrokerDesk.IntegrationTests.csproj --nologo             --filter "FullyQualifiedName~Storage_|FullyQualifiedName~Reconcile_|FullyQualifiedName~DeleteRegular_|FullyQualifiedName~ExternalScanner_|FullyQualifiedName~Listing_"
