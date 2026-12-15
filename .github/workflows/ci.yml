@@ -112,5 +112,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Native ARM64 filesystem metadata, storage and reconciliation tests
+        env:
+          # Bare-metal runner has no /data volumes: point DataProtection keys at a temp dir
+          # (startup writability probe must pass). Document storage root is overridden by the
+          # test factories to their own temp dirs.
+          DataProtection__KeysPath: ${{ runner.temp }}/dp-keys
         run: |
-          dotnet test tests/BrokerDesk.IntegrationTests/BrokerDesk.IntegrationTests.csproj --nologo             --filter "FullyQualifiedName~Storage_|FullyQualifiedName~Reconcile_|FullyQualifiedName~DeleteRegular_|FullyQualifiedName~ExternalScanner_|FullyQualifiedName~Listing_"
+          dotnet test tests/BrokerDesk.IntegrationTests/BrokerDesk.IntegrationTests.csproj --nologo --filter "FullyQualifiedName~OpsRegressionTests"
