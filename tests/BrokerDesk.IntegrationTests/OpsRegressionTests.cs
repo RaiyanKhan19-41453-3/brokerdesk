@@ -1638,7 +1638,8 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
             System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "syscall"));
         // root fd via openat syscall (56) absolute, flags=0 (proven in v3/v6)
         var absBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
-        var rootFd = sdel(56, -100, absBytes, ref new DiagHow2(), 24UL);
+        var how0 = new DiagHow2 { Flags = 0UL, Mode = 0, Resolve = 0 };
+        var rootFd = sdel(56, -100, absBytes, ref how0, 24UL);
         lines.Add($"rootfd56={rootFd} errno={Errno()}");
         if (rootFd >= 0)
         {
