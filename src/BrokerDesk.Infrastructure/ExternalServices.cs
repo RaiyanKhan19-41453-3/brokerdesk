@@ -93,10 +93,13 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     [StructLayout(LayoutKind.Sequential)]
     private struct OpenHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
 
+    // openat2 syscall numbers differ by ABI: x86-64 = 437, aarch64 (asm-generic) = 427.
+    // (Using 437 on aarch64 invokes memfd_secret and fails EINVAL - found by the native
+    // ARM64 CI diagnostic in Round 45; both numbers verified against kernel uapi tables.)
     private static readonly long Openat2SyscallNumber = RuntimeInformation.ProcessArchitecture switch
     {
         Architecture.X64 => 437,
-        Architecture.Arm64 => 437,
+        Architecture.Arm64 => 427,
         var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat2 on x86_64/aarch64 (this host: {arch}); refusing fallback to lexical-only checks.")
     };
 
