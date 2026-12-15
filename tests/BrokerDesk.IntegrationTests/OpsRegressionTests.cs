@@ -1076,7 +1076,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         // reconciliation assertions were vacuous.)
         var (db, tenant) = await TenantDbAsync();
         var service = DocService(db, tenant);
-        await service.ReconcileAsync(); // baseline clean shared tenant dir
+        for (var i = 0; i < 10; i++) { var pre = await service.ReconcileAsync(); if (pre.DeletedOrphanFiles + pre.DeletedTempFiles == 0) break; } // baseline clean shared tenant dir
         var dir = TenantDir(_ids.TenantA);
         Directory.CreateDirectory(dir);
         var fifoName = Guid.NewGuid().ToString("N");
@@ -1228,7 +1228,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         var (db, tenant) = await TenantDbAsync();
         var service = DocService(db, tenant);
-        await service.ReconcileAsync(); // baseline
+        for (var i = 0; i < 10; i++) { var pre = await service.ReconcileAsync(); if (pre.DeletedOrphanFiles + pre.DeletedTempFiles == 0) break; } // baseline clean
         var dir = TenantDir(_ids.TenantA);
         var referenced = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 keep-large")),
             "keep-large.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
@@ -1301,6 +1301,10 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         using var ms = new MemoryStream();
         await stream.CopyToAsync(ms);
         Assert.Equal("%PDF-1.7 keep12k", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+        // Leave no planted orphans behind for sibling tests sharing this tenant directory.
+        foreach (var leftover in Directory.GetFiles(dir))
+            if (Guid.TryParseExact(Path.GetFileName(leftover), "N", out _) && !File.Exists(Path.Combine(_factory.DocsPath, referenced.StoragePath.Replace('/', Path.DirectorySeparatorChar))))
+                File.Delete(leftover);
     }
 
     // ---- Round-44 descriptor ownership + adversarial deletion ----
