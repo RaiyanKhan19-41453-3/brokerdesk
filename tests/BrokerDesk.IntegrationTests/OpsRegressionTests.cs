@@ -607,4 +607,195 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         var early = await scanner.ScanAsync("a.pdf", big);
         Assert.NotEqual(DocumentScanVerdict.Clean, early.Verdict);
     }
+
+    // ---- Round-37 storage collision / atomic publication tests ----
+
+    private sealed class GatedReadStream(byte[] data, TaskCompletionSource started, TaskCompletionSource release) : Stream
+    {
+        private readonly MemoryStream _inner = new(data);
+        private bool _signalled;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_signalled) { _signalled = true; started.TrySetResult(); }
+            await release.Task.WaitAsync(cancellationToken);
+            return await _inner.ReadAsync(buffer, cancellationToken);
+        }
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            await ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken);
+    }
+
+    private sealed class FailingReadStream(byte[] firstChunk) : Stream
+    {
+        private int _step;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_step++ == 0)
+            {
+                var n = Math.Min(firstChunk.Length, buffer.Length);
+                firstChunk.AsSpan(0, n).CopyTo(buffer.Span);
+                return ValueTask.FromResult(n);
+            }
+            throw new IOException("simulated source failure (test)");
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+    }
+
+    private static async Task WithTimeout(Task task, string what)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10)));
+        Assert.True(done == task, $"{what} did not complete within 10s");
+        await task;
+    }
+
+    private static async Task<T> WithTimeout<T>(Task<T> task, string what)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10)));
+        Assert.True(done == task, $"{what} did not complete within 10s");
+        return await task;
+    }
+
+    private static LocalDocumentStorage StorageFor(string root) =>
+        new(Options.Create(new DocumentStorageOptions { RootPath = root }));
+
+    private static async Task<string> ReadAllTextAsync(LocalDocumentStorage storage, string path)
+    {
+        await using var stream = await storage.OpenReadAsync(path);
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        return System.Text.Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    [Fact]
+    public async Task Storage_SameFilenameSequential_DistinctPathsContentIntactNeverTruncated()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var first = await storage.SaveAsync(tenant, new MemoryStream("ORIGINAL-LONG-CONTENT"u8.ToArray()), "report.pdf");
+            var second = await storage.SaveAsync(tenant, new MemoryStream("x"u8.ToArray()), "report.pdf");
+            Assert.NotEqual(first, second);
+            Assert.Equal("ORIGINAL-LONG-CONTENT", await ReadAllTextAsync(storage, first)); // not truncated by second save
+            Assert.Equal("x", await ReadAllTextAsync(storage, second));
+            Assert.DoesNotContain("report.pdf", first); // physical name independent of user filename, opaque
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task Storage_ConcurrentSameFilename_DistinctPathsNoOverwriteOrCorruption()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var startedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var startedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var saveA = storage.SaveAsync(tenant, new GatedReadStream("AAAA-content"u8.ToArray(), startedA, release), "same.pdf");
+            var saveB = storage.SaveAsync(tenant, new GatedReadStream("BBBB-content"u8.ToArray(), startedB, release), "same.pdf");
+            await WithTimeout(Task.WhenAll(startedA.Task, startedB.Task), "both gated uploads inside copy");
+            Assert.False(saveA.IsCompleted); Assert.False(saveB.IsCompleted); // genuinely overlapping
+            release.SetResult();
+            var paths = await WithTimeout(Task.WhenAll(saveA, saveB), "concurrent saves");
+            Assert.NotEqual(paths[0], paths[1]);
+            Assert.Equal("AAAA-content", await ReadAllTextAsync(storage, paths[0]));
+            Assert.Equal("BBBB-content", await ReadAllTextAsync(storage, paths[1]));
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task Storage_CancelledWrite_LeavesNoObjectAndRetrySucceeds()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var neverRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cts = new CancellationTokenSource();
+            var save = storage.SaveAsync(tenant, new GatedReadStream("partial-data"u8.ToArray(), started, neverRelease), "cancel.pdf", cts.Token);
+            await WithTimeout(started.Task, "gated write start");
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await save);
+            // No completed object and no temp leftover anywhere under the root.
+            var leftovers = Directory.Exists(root) ? Directory.GetFiles(root, "*", SearchOption.AllDirectories) : [];
+            Assert.Empty(leftovers);
+            // Retry after failure works and yields a readable object.
+            var ok = await storage.SaveAsync(tenant, new MemoryStream("recovered"u8.ToArray()), "cancel.pdf");
+            Assert.Equal("recovered", await ReadAllTextAsync(storage, ok));
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task Storage_FailedWrite_CleansOwnTempOnly_OtherObjectIntact()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var good = await storage.SaveAsync(tenant, new MemoryStream("good-content"u8.ToArray()), "shared.pdf");
+            await Assert.ThrowsAsync<IOException>(() =>
+                storage.SaveAsync(tenant, new FailingReadStream("partial"u8.ToArray()), "shared.pdf"));
+            Assert.Equal("good-content", await ReadAllTextAsync(storage, good)); // untouched
+            var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
+            Assert.Single(files); // only the good object; failed attempt's temp was cleaned
+            Assert.Equal(good.Replace('/', Path.DirectorySeparatorChar), files[0][root.Length..].TrimStart(Path.DirectorySeparatorChar));
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task Upload_DuplicateFilenames_SeparateMetadataAndDownloads()
+    {
+        // Service-level duplicate-filename regression (sequential form): two uploads named
+        // dup.pdf must produce two metadata rows with distinct opaque storage paths, the
+        // original filename preserved as display metadata, and independent contents.
+        // Byte-level overlap concurrency is proven at the storage layer
+        // (Storage_ConcurrentSameFilename_*); at the service level same-tenant uploads
+        // serialise on the tenant row lock on PostgreSQL (and SQLite permits one writer).
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var pdf1 = System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 first-contents");
+        var pdf2 = System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 second");
+        var doc1 = await service.UploadAsync(new MemoryStream(pdf1), "dup.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        var doc2 = await service.UploadAsync(new MemoryStream(pdf2), "dup.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        Assert.NotEqual(doc1.StoragePath, doc2.StoragePath);
+        Assert.All(new[] { doc1, doc2 }, d => Assert.Equal("dup.pdf", d.FileName));
+        Assert.All(new[] { doc1, doc2 }, d => Assert.DoesNotContain("dup.pdf", d.StoragePath));
+        foreach (var (doc, expected) in new[] { (doc1, pdf1), (doc2, pdf2) })
+        {
+            await using var stream = await service.OpenReadAsync(doc.Id);
+            using var ms = new MemoryStream();
+            await stream.CopyToAsync(ms);
+            Assert.Equal(expected, ms.ToArray());
+        }
+    }
 }

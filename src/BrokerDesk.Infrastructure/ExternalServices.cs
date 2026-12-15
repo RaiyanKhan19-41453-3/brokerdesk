@@ -145,12 +145,52 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         return segments;
     }
 
+    private const int O_EXCL = 128;
+
+    private static readonly long Renameat2SyscallNumber = RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.X64 => 316,
+        Architecture.Arm64 => 276,
+        var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux renameat2 on x86_64/aarch64 (this host: {arch}).")
+    };
+
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern long syscallVar(long number, int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
+
+    private static byte[] NullTerminated(string value)
+    {
+        var bytes = new byte[System.Text.Encoding.UTF8.GetByteCount(value) + 1];
+        System.Text.Encoding.UTF8.GetBytes(value, bytes);
+        return bytes;
+    }
+
+    /// <summary>Atomic rename within <paramref name="dirFd"/> that fails instead of overwriting
+    /// when the destination exists (RENAME_NOREPLACE=1). Returns false on EEXIST (caller retries
+    /// with a fresh name); other failures throw.</summary>
+    private static bool TryRenameNoReplace(int dirFd, string oldName, string newName)
+    {
+        var ret = syscallVar(Renameat2SyscallNumber, dirFd, NullTerminated(oldName), dirFd, NullTerminated(newName), 1);
+        if (ret == 0) return true;
+        var errno = Marshal.GetLastWin32Error();
+        if (errno == 17) return false; // EEXIST
+        if (errno is 18 or 40 or 20 or 22 or 36)
+            throw new InvalidOperationException("Invalid storage path.");
+        throw new IOException($"Publishing stored document failed (errno {errno}).", new Win32Exception(errno));
+    }
+
+    private sealed class StorageObjectExistsException : IOException
+    {
+        public StorageObjectExistsException() : base("storage object already exists") { }
+    }
+
     private static int OpenBeneath(int dirFd, string relative, int flags, uint mode = 0)
     {
         var fd = Openat2Beneath(dirFd, relative, flags, mode);
         if (fd < 0)
         {
             var errno = Marshal.GetLastWin32Error();
+            if (errno == 17) // EEXIST — caller (SaveAsync) retries with a fresh name
+                throw new StorageObjectExistsException();
             // EXDEV (18, escaped beneath), ELOOP (40, symlink), ENOTDIR (20), EINVAL (22): containment/format refusal.
             if (errno is 18 or 40 or 20 or 22 or 36 /*ENAMETOOLONG*/)
                 throw new InvalidOperationException("Invalid storage path.");
@@ -190,8 +230,14 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     public async Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default)
     {
-        var safeName = Path.GetFileName(fileName);
-        if (string.IsNullOrWhiteSpace(safeName)) safeName = "document.bin";
+        // Collision-resistant physical naming (Round 37): the on-disk name is a fresh GUID and
+        // NEVER derived from the user-supplied fileName (kept only as DB display metadata by the
+        // caller). Publication is atomic: bytes go to a GUID temp object in the tenant directory
+        // (O_CREAT|O_EXCL), are flushed to disk, then renameat2(RENAME_NOREPLACE) publishes them
+        // under the final GUID name. A failed/cancelled write unlinks only its own temp object;
+        // a process kill mid-write can orphan a ".tmp-*" file (recognisable, inert — see runbook
+        // orphan strategy) but can never produce a partial or overwritten final document.
+        _ = fileName; // intentionally unused for the physical path
         var tenantSegment = tenantId.ToString("D");
         var rootFd = OpenRootFd();
         try
@@ -199,16 +245,42 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
             var dirFd = OpenOrCreateDirectoryFd(rootFd, [tenantSegment]);
             try
             {
-                var fd = OpenBeneath(dirFd, safeName, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420); // 0644
-                using (var file = new FileStream(new SafeFileHandle(fd, ownsHandle: true), FileAccess.Write))
+                for (var attempt = 0; attempt < 8; attempt++)
                 {
-                    await content.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
+                    var storedName = Guid.NewGuid().ToString("N");
+                    var tempName = ".tmp-" + Guid.NewGuid().ToString("N");
+                    int fd;
+                    try { fd = OpenBeneath(dirFd, tempName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 420); } // 0644
+                    catch (StorageObjectExistsException) { continue; }
+                    try
+                    {
+                        using (var file = new FileStream(new SafeFileHandle(fd, ownsHandle: true), FileAccess.Write))
+                        {
+                            await content.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
+                            file.Flush(flushToDisk: true);
+                        }
+                        if (!TryRenameNoReplace(dirFd, tempName, storedName))
+                            continue; // EEXIST on final name (astronomically unlikely): temp cleanup below via finally-like path
+                        return $"{tenantSegment}/{storedName}";
+                    }
+                    catch
+                    {
+                        // Remove ONLY this attempt's temp object; never touches any final document.
+                        _ = unlinkat(dirFd, tempName, 0);
+                        throw;
+                    }
+                    finally
+                    {
+                        // Rename consumed the temp name on success; on EEXIST-retry the temp file
+                        // still exists and must not linger.
+                        _ = unlinkat(dirFd, tempName, 0);
+                    }
                 }
+                throw new IOException("Could not allocate a unique storage name after repeated attempts.");
             }
             finally { close(dirFd); }
         }
         finally { close(rootFd); }
-        return $"{tenantSegment}/{safeName}";
     }
 
     public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default)
