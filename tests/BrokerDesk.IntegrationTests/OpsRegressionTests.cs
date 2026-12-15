@@ -941,6 +941,12 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
         public Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) => inner.ListTenantFilesAsync(tenantId, cancellationToken);
         public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
+        public async Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default)
+        {
+            var outcome = await inner.DeleteRegularFileAsync(storagePath, cancellationToken);
+            if (outcome == DocumentDeleteOutcome.Deleted && Interlocked.Increment(ref _deletes) >= cancelAtCount) cancelAfter.Cancel();
+            return outcome;
+        }
         public async Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
         {
             await inner.DeleteAsync(storagePath, cancellationToken);
@@ -1048,6 +1054,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
         public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default) => inner.DeleteAsync(storagePath, cancellationToken);
         public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
+        public Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default) => inner.DeleteRegularFileAsync(storagePath, cancellationToken);
         public async Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
         {
             var result = await inner.ListTenantFilesAsync(tenantId, cancellationToken);
@@ -1089,7 +1096,8 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         {
             var summary = await service.ReconcileAsync();
             Assert.Equal(0, summary.DeletedOrphanFiles);
-            Assert.True(summary.UnknownFilesKept >= 2, $"expected FIFO+socket counted unknown-kept, got {summary.UnknownFilesKept}");
+            Assert.True(summary.SpecialFilesRetained >= 2, $"expected FIFO+socket counted special-retained, got {summary.SpecialFilesRetained}");
+            Assert.True(summary.DirectoriesRetained >= 1, $"expected GUID directory counted retained, got {summary.DirectoriesRetained}");
             Assert.True(File.Exists(fifoPath));
             Assert.True(File.Exists(socketPath));
             Assert.True(Directory.Exists(guidDir));
@@ -1235,5 +1243,63 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.Equal(4500, totals);
         var referencedPath = Path.Combine(_factory.DocsPath, referenced.StoragePath.Replace('/', Path.DirectorySeparatorChar));
         Assert.True(File.Exists(referencedPath));
+    }
+
+    [Fact]
+    public async Task Reconcile_DirectoryAccounting_NestedDirsCountedNotTraversed()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var baseline = await service.ReconcileAsync();
+        var dir = TenantDir(_ids.TenantA);
+        var guidDir = Path.Combine(dir, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(guidDir);
+        var nestedFile = Path.Combine(guidDir, "nested.txt");
+        await File.WriteAllTextAsync(nestedFile, "nested");
+        File.SetLastWriteTimeUtc(guidDir, DateTime.UtcNow.AddDays(-30));
+        var storage = new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath }));
+        var listing = await storage.ListTenantFilesAsync(_ids.TenantA);
+        Assert.Contains(listing.Files, e => e.Kind == StoredEntryKind.Directory && e.RelativePath.EndsWith(Path.GetFileName(guidDir)));
+        Assert.DoesNotContain(listing.Files, e => e.RelativePath.Contains("nested.txt")); // not traversed into
+        var summary = await service.ReconcileAsync();
+        Assert.True(summary.DirectoriesRetained > baseline.DirectoriesRetained);
+        Assert.Equal(0, summary.DeletedOrphanFiles);
+        Assert.True(Directory.Exists(guidDir));
+        Assert.True(File.Exists(nestedFile));
+        Directory.Delete(guidDir, true);
+    }
+
+    [Fact]
+    public async Task Reconcile_VeryLargeTenant_ConvergesAcrossCappedSweeps()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        await service.ReconcileAsync(); // baseline clean
+        var dir = TenantDir(_ids.TenantA);
+        Directory.CreateDirectory(dir);
+        var referenced = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 keep12k")),
+            "keep12k.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        const int orphanCount = 12000;
+        for (var i = 0; i < orphanCount; i++)
+            WriteAged(dir, Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30));
+
+        var totalDeleted = 0;
+        var incompleteSeen = false;
+        for (var sweep = 0; sweep < 5; sweep++)
+        {
+            var s = await service.ReconcileAsync();
+            totalDeleted += s.DeletedOrphanFiles;
+            incompleteSeen |= s.SweepIncomplete;
+            Assert.Equal(0, s.FailedDeletions);
+            if (s.DeletedOrphanFiles == 0) break;
+        }
+        Assert.Equal(orphanCount, totalDeleted);
+        Assert.True(incompleteSeen); // early sweeps hit the 20x200 batch cap and reported incomplete
+        var referencedPath = Path.Combine(_factory.DocsPath, referenced.StoragePath.Replace('/', Path.DirectorySeparatorChar));
+        Assert.True(File.Exists(referencedPath));
+        await using var stream = await service.OpenReadAsync(referenced.Id);
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        Assert.Equal("%PDF-1.7 keep12k", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
     }
 }

@@ -89,15 +89,15 @@ public sealed class BrokerDeskBackgroundService(IServiceProvider services, ILogg
                 var sweepStarted = DateTime.UtcNow;
                 var summary = await documents.ReconcileAsync(ct);
                 var sweepMs = (long)(DateTime.UtcNow - sweepStarted).TotalMilliseconds;
-                var noteworthy = summary.DeletedTempFiles + summary.DeletedOrphanFiles + summary.FailedDeletions + summary.SuspiciousSkipped + summary.UnknownFilesKept + summary.InspectionFailures > 0
+                var noteworthy = summary.DeletedTempFiles + summary.DeletedOrphanFiles + summary.FailedDeletions + summary.SuspiciousSkipped + summary.UnknownFilesKept + summary.InspectionFailures + summary.DirectoriesRetained + summary.SymlinksRetained + summary.SpecialFilesRetained + summary.CandidatesFound > 0
                     || summary.MissingReferencedFiles > 0 || summary.SweepIncomplete;
-                const string completionTemplate = "Document reconciliation for tenant {TenantId} completed in {DurationMs}ms: enumerated={Enumerated} batches={Batches} incomplete={Incomplete} deletedTemp={DeletedTemp} deletedOrphans={DeletedOrphans} failedDeletions={Failed} suspiciousSkipped={Suspicious} inspectionFailures={InspectionFailures} missingReferenced={Missing} unknownKept={Unknown}";
+                const string completionTemplate = "Document reconciliation for tenant {TenantId} completed in {DurationMs}ms: enumerated={Enumerated} batches={Batches} incomplete={Incomplete} candidates={Candidates} deletedTemp={DeletedTemp} deletedOrphans={DeletedOrphans} failedDeletions={Failed} suspiciousSkipped={Suspicious} inspectionFailures={InspectionFailures} missingReferenced={Missing} unknownKept={Unknown} directoriesRetained={Directories} symlinksRetained={Symlinks} specialRetained={Special}";
                 if (noteworthy)
                     logger.LogWarning(completionTemplate,
-                        tenantId, sweepMs, summary.FilesEnumerated, summary.BatchesProcessed, summary.SweepIncomplete, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.FailedDeletions, summary.SuspiciousSkipped, summary.InspectionFailures, summary.MissingReferencedFiles, summary.UnknownFilesKept);
+                        tenantId, sweepMs, summary.FilesEnumerated, summary.BatchesProcessed, summary.SweepIncomplete, summary.CandidatesFound, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.FailedDeletions, summary.SuspiciousSkipped, summary.InspectionFailures, summary.MissingReferencedFiles, summary.UnknownFilesKept, summary.DirectoriesRetained, summary.SymlinksRetained, summary.SpecialFilesRetained);
                 else
                     logger.LogInformation(completionTemplate,
-                        tenantId, sweepMs, summary.FilesEnumerated, summary.BatchesProcessed, summary.SweepIncomplete, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.FailedDeletions, summary.SuspiciousSkipped, summary.InspectionFailures, summary.MissingReferencedFiles, summary.UnknownFilesKept);
+                        tenantId, sweepMs, summary.FilesEnumerated, summary.BatchesProcessed, summary.SweepIncomplete, summary.CandidatesFound, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.FailedDeletions, summary.SuspiciousSkipped, summary.InspectionFailures, summary.MissingReferencedFiles, summary.UnknownFilesKept, summary.DirectoriesRetained, summary.SymlinksRetained, summary.SpecialFilesRetained);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { logger.LogError(ex, "Document reconciliation failed for tenant {TenantId}", tenantId); }

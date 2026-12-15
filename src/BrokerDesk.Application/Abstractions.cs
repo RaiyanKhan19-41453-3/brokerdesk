@@ -159,7 +159,13 @@ public interface IEmailSender
 }
 
 /// <summary>Storage boundary for uploaded documents. Implementations must keep files outside the web root.</summary>
-public sealed record StoredFileEntry(string RelativePath, long Length, DateTime LastWriteUtc, bool IsSymlink, bool IsRegularFile);
+public enum StoredEntryKind { RegularFile, Directory, Symlink, Special }
+
+public sealed record StoredFileEntry(string RelativePath, long Length, DateTime LastWriteUtc, bool IsSymlink, bool IsRegularFile, StoredEntryKind Kind);
+
+/// <summary>Outcome of a descriptor-verified regular-file deletion (Round 43): the object was
+/// renamed to a private trash name, identity-checked against the opened descriptor, then unlinked.</summary>
+public enum DocumentDeleteOutcome { Deleted, Missing, NotRegular }
 
 /// <summary>Result of a tenant directory listing: successfully classified entries plus a count of
 /// entries whose metadata could not be safely established (vanished mid-enumeration, stat
@@ -179,6 +185,11 @@ public interface IDocumentStorage
     /// path; false if absent; throws InvalidOperationException for non-regular objects
     /// (FIFO/device/socket/directory) so callers can classify them as suspicious.</summary>
     Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default);
+    /// <summary>Deletes the object at a stored relative path ONLY if it is (still) a regular file:
+    /// opens it dirfd-relative (no-symlinks, non-blocking), verifies type+identity, renames it to a
+    /// private trash name, re-verifies identity, then unlinks. Missing -> Missing; swapped-in
+    /// non-regular or identity-mismatched objects are restored to their name and reported NotRegular.</summary>
+    Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Malware-scan verdict for an uploaded document. Unavailable means the configured

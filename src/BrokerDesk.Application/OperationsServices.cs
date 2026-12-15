@@ -459,7 +459,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     }
 
     /// <summary>Document reconciliation summary for one tenant-cycle.</summary>
-    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions, int SuspiciousSkipped, int FilesEnumerated, int BatchesProcessed, int InspectionFailures, bool SweepIncomplete);
+    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions, int SuspiciousSkipped, int FilesEnumerated, int BatchesProcessed, int InspectionFailures, bool SweepIncomplete, int DirectoriesRetained, int SymlinksRetained, int SpecialFilesRetained, int CandidatesFound);
 
     internal TimeSpan TempMaxAge { get; set; } = TimeSpan.FromHours(24);
     internal TimeSpan OrphanMaxAge { get; set; } = TimeSpan.FromDays(7);
@@ -510,19 +510,26 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
 
         var now = DateTime.UtcNow;
         var candidates = new List<(StoredFileEntry File, bool IsTemp)>();
-        var unknownKept = 0;
+        var unknownKept = 0; var directoriesRetained = 0; var symlinksRetained = 0; var specialFilesRetained = 0;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
+            // Non-regular entries are accounted by kind and are never candidates (Round 43).
+            switch (file.Kind)
+            {
+                case StoredEntryKind.Directory: directoriesRetained++; continue;
+                case StoredEntryKind.Symlink: symlinksRetained++; continue;
+                case StoredEntryKind.Special: specialFilesRetained++; continue;
+            }
             if (snapshotSet.Contains(file.RelativePath)) continue;
             var name = file.RelativePath[(file.RelativePath.IndexOf('/') + 1)..];
             var isTemp = name.StartsWith(".tmp-", StringComparison.Ordinal);
             var isGuidName = Guid.TryParseExact(name, "N", out _);
-            var eligible = file.IsRegularFile && !file.IsSymlink && ((isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge));
+            var eligible = (isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge);
             if (eligible) candidates.Add((file, isTemp)); else unknownKept++;
         }
         if (candidates.Count == 0)
-            return new ReconciliationSummary(0, 0, missing, unknownKept, 0, 0, files.Count, 0, listing.InspectionFailures, false);
+            return new ReconciliationSummary(0, 0, missing, unknownKept, 0, 0, files.Count, 0, listing.InspectionFailures, false, directoriesRetained, symlinksRetained, specialFilesRetained, 0);
 
         var deletedTemp = 0; var deletedOrphans = 0; var failedDeletions = 0; var suspiciousSkipped = 0; var batchesProcessed = 0;
         for (var batchStart = 0; batchStart < candidates.Count && batchStart / BatchSize < MaxBatches; batchStart += BatchSize)
@@ -539,15 +546,21 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
                 if (referencedNowSet.Contains(file.RelativePath)) continue; // became referenced since snapshot: never delete
                 try
                 {
-                    // Existence/type recheck INSIDE the per-file isolation boundary: a special
-                    // file swapped in since enumeration is classified suspicious (skipped),
-                    // a vanished file is skipped, and neither aborts the batch.
-                    bool exists;
-                    try { exists = await storage.ExistsAsync(file.RelativePath, ct); }
-                    catch (InvalidOperationException) { suspiciousSkipped++; continue; }
-                    if (!exists) continue; // already gone (e.g. concurrent sweep): don't double-count
-                    await storage.DeleteAsync(file.RelativePath, ct);
-                    if (isTemp) deletedTemp++; else deletedOrphans++;
+                    // Descriptor-verified delete (Round 43): type + identity are rechecked on the
+                    // opened object and the rename-to-trash identity check guards the unlink, so
+                    // a candidate swapped after enumeration is preserved, never miscounted.
+                    var outcome = await storage.DeleteRegularFileAsync(file.RelativePath, ct);
+                    switch (outcome)
+                    {
+                        case DocumentDeleteOutcome.Deleted:
+                            if (isTemp) deletedTemp++; else deletedOrphans++;
+                            break;
+                        case DocumentDeleteOutcome.Missing:
+                            break; // already gone (e.g. concurrent sweep): don't double-count
+                        case DocumentDeleteOutcome.NotRegular:
+                            suspiciousSkipped++;
+                            break;
+                    }
                 }
                 catch (OperationCanceledException) { throw; } // caller cancellation propagates, never a counted failure
                 catch (Exception ex)
@@ -559,7 +572,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
             await tx.CommitAsync(ct);
         }
         var sweepIncomplete = batchesProcessed * BatchSize < candidates.Count;
-        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions, suspiciousSkipped, files.Count, batchesProcessed, listing.InspectionFailures, sweepIncomplete);
+        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions, suspiciousSkipped, files.Count, batchesProcessed, listing.InspectionFailures, sweepIncomplete, directoriesRetained, symlinksRetained, specialFilesRetained, candidates.Count);
     }
 
     internal int BatchSize { get; set; } = 200;

@@ -1440,6 +1440,11 @@ public class PostgresHardeningTests : IDisposable
             await inner.DeleteAsync(storagePath, cancellationToken);
         }
         public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
+        public async Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default)
+        {
+            if (OnDeleteAsync is not null) await OnDeleteAsync();
+            return await inner.DeleteRegularFileAsync(storagePath, cancellationToken);
+        }
         public Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) =>
             inner.ListTenantFilesAsync(tenantId, cancellationToken);
     }

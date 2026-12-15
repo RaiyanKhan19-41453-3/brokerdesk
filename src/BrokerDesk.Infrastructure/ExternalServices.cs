@@ -212,11 +212,20 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         return fstat(fd, buf) == 0 && ModeIsRegularFile(buf);
     }
 
-    private static bool EntryIsRegularFile(int dirFd, string name)
+    // struct stat layout: x86_64 st_mtim.tv_sec at 88 (atime 72/80, mtime 88/96); aarch64 at 80 (atime 64/72, mtime 80/88).
+    private static int MtimeOffset => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 80 : 88;
+
+    /// <summary>lstat-equivalent via fstatat(AT_SYMLINK_NOFOLLOW): mode + mtime of the entry
+    /// itself (never its target). Returns false if the entry cannot be stat'ed.</summary>
+    private static bool TryStatEntry(int dirFd, string name, out uint mode, out DateTime lastWriteUtc)
     {
         var buf = new byte[144];
-        // AT_SYMLINK_NOFOLLOW (0x100): classify the entry itself, never its target.
-        return fstatat(dirFd, name, buf, 0x100) == 0 && ModeIsRegularFile(buf);
+        mode = 0; lastWriteUtc = DateTime.UnixEpoch;
+        if (fstatat(dirFd, name, buf, 0x100) != 0) return false; // AT_SYMLINK_NOFOLLOW
+        mode = BitConverter.ToUInt32(buf, ModeOffset);
+        var sec = BitConverter.ToInt64(buf, MtimeOffset);
+        try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime; } catch { /* out-of-range timestamps clamp to epoch */ }
+        return true;
     }
 
     private static int OpenBeneath(int dirFd, string relative, int flags, uint mode = 0)
@@ -350,6 +359,82 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         finally { close(rootFd); }
     }
 
+    /// <summary>
+    /// Descriptor-verified deletion (Round 43): opens the candidate dirfd-relative with
+    /// NO_SYMLINKS + O_NONBLOCK, verifies it is a regular file and records its (dev,ino),
+    /// renames it to a private GUID trash name, re-verifies the renamed object's identity from
+    /// the still-open descriptor, then unlinks the trash name and fsyncs the directory.
+    /// A swap between check and unlink can therefore at worst move a foreign regular file to the
+    /// trash name — identity mismatch restores it under its original name and reports
+    /// NotRegular instead of deleting it. (A privileged volume writer who can also replace the
+    /// trash name in the tiny window after rename is outside the defended threat model;
+    /// see report §53.)
+    /// </summary>
+    public Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var segments = SplitAndValidate(storagePath);
+        var rootFd = OpenRootFd();
+        try
+        {
+            int dirFd;
+            try { dirFd = OpenOrCreateDirectoryFdReadOnly(rootFd, segments[..^1]); }
+            catch (FileNotFoundException) { return Task.FromResult(DocumentDeleteOutcome.Missing); }
+            try
+            {
+                var fileName = segments[^1];
+                int fd;
+                try { fd = OpenBeneath(dirFd, fileName, O_RDONLY | O_CLOEXEC); }
+                catch (FileNotFoundException) { return Task.FromResult(DocumentDeleteOutcome.Missing); }
+                try
+                {
+                    if (!IsRegularFileFd(fd))
+                        return Task.FromResult(DocumentDeleteOutcome.NotRegular);
+                    var before = new byte[144];
+                    if (fstat(fd, before) != 0)
+                        throw new IOException("fstat of deletion candidate failed.", new Win32Exception(Marshal.GetLastWin32Error()));
+                    var devBefore = BitConverter.ToUInt64(before, 0);
+                    var inoBefore = BitConverter.ToUInt64(before, 8);
+                    var trashName = ".del-" + Guid.NewGuid().ToString("N");
+                    if (!TryRenameNoReplace(dirFd, fileName, trashName))
+                        throw new IOException("Renaming deletion candidate to trash name failed (destination exists).");
+                    try
+                    {
+                        var renamedOk = TryStatEntry(dirFd, trashName, out var mode, out _)
+                            && (mode & 0xF000) == 0x8000;
+                        var after = new byte[144];
+                        var identityOk = renamedOk && fstatat(dirFd, trashName, after, 0x100) == 0
+                            && BitConverter.ToUInt64(after, 0) == devBefore
+                            && BitConverter.ToUInt64(after, 8) == inoBefore;
+                        if (!identityOk)
+                        {
+                            // Object was swapped between open and rename: put it back, delete nothing.
+                            _ = TryRenameNoReplace(dirFd, trashName, fileName);
+                            return Task.FromResult(DocumentDeleteOutcome.NotRegular);
+                        }
+                        if (unlinkat(dirFd, trashName, 0) < 0)
+                        {
+                            var errno = Marshal.GetLastWin32Error();
+                            if (errno == 2) return Task.FromResult(DocumentDeleteOutcome.Missing);
+                            throw new IOException($"Deleting stored document failed (errno {errno}).", new Win32Exception(errno));
+                        }
+                        FsyncDirectory(dirFd);
+                        return Task.FromResult(DocumentDeleteOutcome.Deleted);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Containment refusal during rename/stat: leave the (possibly renamed)
+                        // object where it is for operator inspection rather than guessing.
+                        throw;
+                    }
+                }
+                finally { close(fd); }
+            }
+            finally { close(dirFd); }
+        }
+        finally { close(rootFd); }
+    }
+
     public Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
     {
         var tenantSegment = tenantId.ToString("D");
@@ -371,17 +456,35 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                 var fdPath = $"/proc/self/fd/{dirFd}";
                 var entries = new List<StoredFileEntry>();
                 var inspectionFailures = 0;
-                foreach (var path in Directory.EnumerateFiles(fdPath))
+                // Enumerate ALL entry types (Round 43): directories/symlinks/special files are
+                // discovered and counted, never traversed into and never deleted.
+                foreach (var path in Directory.EnumerateFileSystemEntries(fdPath))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
                         var name = Path.GetFileName(path);
-                        var info = new FileInfo(path);
-                        var isSymlink = info.LinkTarget is not null;
-                        var isRegular = !isSymlink && EntryIsRegularFile(dirFd, name);
+                        if (!TryStatEntry(dirFd, name, out var mode, out var mtimeUtc))
+                        {
+                            inspectionFailures++; // vanished or unstat-able mid-enumeration: retained, never a candidate
+                            continue;
+                        }
+                        var kind = (mode & 0xF000) switch
+                        {
+                            0x8000 => StoredEntryKind.RegularFile,
+                            0x4000 => StoredEntryKind.Directory,
+                            0xA000 => StoredEntryKind.Symlink,
+                            _ => StoredEntryKind.Special
+                        };
+                        var isSymlink = kind == StoredEntryKind.Symlink;
+                        var length = 0L;
+                        if (kind == StoredEntryKind.RegularFile)
+                        {
+                            var info = new FileInfo(path);
+                            length = info.Length; // may throw if vanished between stat and here -> inspection failure below
+                        }
                         entries.Add(new StoredFileEntry(
-                            $"{tenantSegment}/{name}", info.Length, info.LastWriteTimeUtc, isSymlink, isRegular));
+                            $"{tenantSegment}/{name}", length, mtimeUtc, isSymlink, kind == StoredEntryKind.RegularFile, kind));
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception) { inspectionFailures++; }
