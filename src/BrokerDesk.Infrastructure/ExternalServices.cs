@@ -115,8 +115,6 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         return fd > int.MaxValue ? -1 : (int)fd;
     }
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
-    private static extern int open(string pathname, int flags);
-    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int mkdirat(int dirfd, string pathname, uint mode);
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int unlinkat(int dirfd, string pathname, int flags);
@@ -157,10 +155,15 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     {
         EnsureLinuxOpenat2();
         Directory.CreateDirectory(options.Value.RootPath);
-        var fd = open(options.Value.RootPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0)
+        // NOTE: do not P/Invoke libc open() here — it is variadic and mis-marshals on aarch64
+        // (found by the native ARM64 CI job, Round 45). The raw openat2 syscall with
+        // AT_FDCWD + absolute path + resolve=0 follows the root itself if it is an operator
+        // symlink (intended), which is exactly the documented root contract.
+        var how = new OpenHow { Flags = (ulong)(O_RDONLY | O_DIRECTORY | O_CLOEXEC), Mode = 0, Resolve = 0 };
+        var fdLong = syscall(Openat2SyscallNumber, AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), ref how, (ulong)Marshal.SizeOf<OpenHow>());
+        if (fdLong < 0)
             throw new IOException($"Cannot open document storage root '{options.Value.RootPath}'.", new Win32Exception(Marshal.GetLastWin32Error()));
-        return fd;
+        return (int)fdLong;
     }
 
     /// <summary>Lexical first gate: stored paths are always relative, forward-slash separated,
