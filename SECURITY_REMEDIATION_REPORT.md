@@ -1119,6 +1119,49 @@ Containment semantics are unchanged throughout: beneath-root opens still use `op
 - Local (Docker, x86-64): unit 19 ✅ · integration/regression 241 ✅ · E2E 5 ✅ — **265 unique tests**, 0 skipped; targeted storage/reconciliation subset 29/29 ✅; **0 compiler warnings**. One known SQLite nested-transaction flake (`Upload_CrossTenantEntityRejected`, shared-cache parallel load) appeared in the parallel full run and passed on isolated rerun; it is unrelated to storage code.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 56. Round-46 addendum — explicit native ABI/runtime support boundary, refreshed stat documentation, fail-closed metadata validation
+
+Baselines verified present in history: implementation `9346d67dd9ed939ec30acb081d929b51537cf3ef`, documentation `89bed25f09de2e2ce5b11174ea8f1a8b61af344c` (= HEAD at round start; no newer commits, no divergence).
+
+### 56.1 Supported matrix and ABI assumptions (explicit)
+`LocalDocumentStorage` parses raw glibc `struct stat` buffers from `fstat`/`fstatat` using fixed offsets. CPU architecture alone does not guarantee that layout — the libc's `struct stat` definition does — so the supported contract is now stated and enforced as a matrix, not assumed:
+
+| Dimension | Supported | Unsupported behaviour |
+|---|---|---|
+| OS | Linux | `PlatformNotSupportedException` before any path is opened |
+| Architecture | x86-64, aarch64 | `PlatformNotSupportedException` from the offset/syscall helpers |
+| libc | glibc (`libc.so.6` exporting `gnu_get_libc_version`) | `PlatformNotSupportedException` (e.g. musl-based images) |
+| Kernel | ≥ 5.11 (`openat2`/`renameat2` available) | Beneath-opens fail closed at the syscall; there is no lexical fallback |
+
+Validated combinations are the production image (`mcr.microsoft.com/dotnet/aspnet:10.0`, Debian/glibc) on x86-64 and the native `ubuntu-24.04-arm` glibc runner in CI. Universal Linux compatibility is **not** claimed: other architectures, other libcs, and other kernel/libc combinations are outside the matrix even if their layouts happen to coincide. Detection needs no new dependency: glibc is identified by its SONAME plus the glibc-only `gnu_get_libc_version` export (`NativeLibrary.TryLoad`/`TryGetExport`, BCL only), cached once per process; detection failure resolves to “unsupported”, never to a guess. There is no runtime struct-layout self-probe: layout correctness on the supported matrix is proven by the exact-value native tests (§55.2) running on both architectures in CI, and anything off-matrix fails at the gate instead of being parsed speculatively.
+
+Assumed glibc `struct stat` layout (144 bytes on both architectures): `st_dev@0`, `st_ino@8`, `st_mode@24` (x86-64) / `@16` (aarch64), `st_size@48`, `st_mtim.tv_sec@88`, `st_mtim.tv_nsec@96`. Syscall numbers (unchanged in Round 46): `openat2` 437 on both, `renameat2` 316 (x86-64) / 276 (aarch64).
+
+### 56.2 Corrections made
+- **Stale/contradictory ABI comments removed.** Comments near `ModeOffset`/`MtimeOffset`/`SizeOffset`, the syscall-number fields, the P/Invoke declarations, `Openat2Beneath`, and `OpenRootFd` now describe the actual implementation (supported glibc layouts, syscall numbers, fixed-prototype P/Invoke as the mechanism of record, `O_DIRECTORY` stripped + verified via `fstat`). Historical diagnostic narrative (per-diagnostic results, the reverted 427 hypothesis, “that kernel rejects…”) was removed from code comments; the evidence trail remains in §55 of this report. No comment any longer describes ARM64 mtime at 80 or size at 40.
+- **Fail-closed runtime gate.** `EnsureSupportedNativeRuntime()` (Linux + architecture + glibc, via *For helpers that throw `PlatformNotSupportedException` directly) is checked in `OpenRootFd()` before every storage operation, replacing the OS-only check. Unsupported-architecture failures are now clean `PlatformNotSupportedException`s rather than type-initialisation wraps from throwing static field initialisers (syscall numbers/`ModeOffset` are now resolved through internal `*For(Architecture)` helpers; values unchanged).
+- **Buffer discipline.** The magic `144` is now `StatBufferSize` at all five `fstat`/`fstatat` sites (regular-file and directory descriptor verification, listing stat, deletion identity stats), and directory-mode extraction uses a `ModeIsDirectory` helper with the same explicit length guard as `ModeIsRegularFile`, so no offset read can silently exceed the buffer.
+- **Invalid metadata no longer masquerades as aged.** `TryStatEntry` previously clamped out-of-range timestamps to the Unix epoch and still reported success — an epoch mtime looks ancient and could make a file deletion-eligible. It now returns `false` (entry counted as an inspection failure and retained) for negative `st_size`, `tv_nsec` outside `[0, 999999999]`, or a timestamp outside the representable range.
+- **Round-45 behaviour preserved.** Beneath-root kernel containment (`RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS`), descriptor-verified deletion with identity re-check, no-overwrite restoration, trash-collision safety, dup ownership/no-double-close, bounded-batch multi-sweep reconciliation, and cancellation semantics are unchanged; no syscall numbers or invocation mechanisms changed.
+
+### 56.3 Tests
+Existing coverage retained in full (exact-value size/mtime incl. empty file and distinct atime, symlink-own-metadata, dangling symlink, directory accounting/not traversed, FIFO/socket/device classification, retention boundary, large-tenant bounded batches and multi-sweep convergence, all Round-44 adversarial deletion cases). Added in `OpsRegressionTests`:
+- `NativeAbi_SupportedArchitectures_HaveExactOffsetsAndSyscallNumbers` — pins mode offsets (24/16) and syscall numbers (437/437, 316/276).
+- `NativeAbi_UnsupportedArchitecture_FailsClosed` — x86/Arm (32-bit) throw `PlatformNotSupportedException` from every helper.
+- `NativeRuntime_SupportedEnvironment_PassesGate` — the runtime gate passes on the supported glibc images (x86-64 container and native ARM64 CI runner); on an unsupported libc it throws by design, which is the documented off-matrix signal.
+
+### 56.4 Evidence
+- Implementation commit `6baa12d24f19e30ded1d539762693ffa6f4c73ee` ↔ workflow **49609916049 ✅** — both jobs green on that exact SHA: `build-and-test` (job 152776068789) and native `filesystem-arm64` (job 152776068174, `ubuntu-24.04-arm` runner image; log confirms `linux-arm64` runtime — native execution, not cross-compilation).
+- CI x86-64 (full suite in the production-equivalent container): unit 19/19 ✅ · integration 244/244 ✅ · E2E 5/5 ✅ — **268 unique tests**, 0 skipped; PostgreSQL smoke+concurrency step 8/8 ✅; production Docker build, production-image smoke, and end-to-end disaster-recovery steps ✅.
+- CI native ARM64: `OpsRegressionTests` **61/61 ✅** (58 prior + 3 new ABI-boundary tests), 0 skipped.
+- Local (Docker, x86-64): focused ABI/listing tests 5/5 ✅; storage+reconcile+deletion subset 34/34 ✅; solution build ✅.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 46)
+The gate identifies glibc and architecture, but cannot prove a given glibc/kernel pair’s `struct stat` layout beyond the validated matrix — off-matrix glibc variants remain unsupported by contract even though the gate would admit them (exact-value CI coverage is the practical guard, and it runs on both supported architectures). ARM64 evidence remains the `ubuntu-24.04-arm` runner + `OpsRegressionTests` scope (full suite on ARM64 not run). A glibc-compatibility shim that forged `gnu_get_libc_version` would pass the gate; no such environment is in the supported matrix. Prior limitations (§§25–45) stand; verdict unchanged: **Accepted with limitations (controlled staging)**. No production-readiness or compliance claim is made.
+
 ### Remaining limitations (round 45)
 Native ARM64 proof is bounded to the GitHub `ubuntu-24.04-arm` runner's kernel/glibc and to the `OpsRegressionTests` scope; the full suite on ARM64 and other ARM kernels/libc variants are not exercised (x86-64 remains the full-suite authority). Variadic libc entry points are called via fixed prototypes — proven on the exercised x86-64/aarch64 glibc combinations and fail-fast elsewhere, not a portable promise to arbitrary libcs. Prior limitations (§§25–44, including the privileged-writer trash-window residual) stand; verdict unchanged: **Accepted with limitations (controlled staging)**. No production-readiness or compliance claim is made.
 
