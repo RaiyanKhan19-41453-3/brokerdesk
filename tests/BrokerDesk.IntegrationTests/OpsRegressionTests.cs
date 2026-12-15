@@ -1615,13 +1615,11 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.True(File.Exists(justYoung));
     }
 
-    // TEMPORARY diagnostic v5 (Round 45): flag-matrix isolation for ARM64 EINVAL.
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DiagHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
+    // TEMPORARY diagnostic v6 (Round 45): isolate open mechanisms on ARM64.
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int DiagOpenatPInvoke(int dirfd, byte[] path, int flags);
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-    private static extern long DiagSyscallPInvoke(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
-    private delegate int DiagOpenatWrapperDelegate(int dirfd, byte[] path, int flags);
-    private delegate long DiagSyscallDelegate(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
+    private static extern long DiagSyscallPInvoke2(long number, int dirfd, byte[] path, int flags, int mode);
     private delegate IntPtr DiagErrnoLocationDelegate();
 
     [Fact]
@@ -1629,35 +1627,25 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
-        await File.WriteAllTextAsync(Path.Combine(dir, "probe.txt"), "x");
+        var filePath = Path.Combine(dir, "probe.txt");
+        await File.WriteAllTextAsync(filePath, "x");
         var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
-        var absBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
         var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
         var errnoLoc = Marshal.GetDelegateForFunctionPointer<DiagErrnoLocationDelegate>(
             System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "__errno_location"));
         int Errno() => Marshal.ReadInt32(errnoLoc());
-        var sdel = Marshal.GetDelegateForFunctionPointer<DiagSyscallDelegate>(System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "syscall"));
-        long openatNr = 56;
-        foreach (var (label, flags) in new[] { ("O_RDONLY", 0), ("+DIR", 0x10000), ("+CLOEXEC", 0x80000), ("+DIR+CLOEXEC", 0x90000), ("+NONBLOCK", 0x800) })
-        {
-            var how = new DiagHow { Flags = (ulong)flags, Mode = 0, Resolve = 0 };
-            var fd = sdel(openatNr, -100, absBytes, ref how, (ulong)Marshal.SizeOf<DiagHow>());
-            lines.Add($"openat-syscall-delegate[{label}] fd={fd} errno={Errno()}");
-        }
-        foreach (var resolve in new ulong[] { 0, 8, 14 })
-        {
-            var how = new DiagHow { Flags = 0x90000UL, Mode = 0, Resolve = resolve };
-            var fd = sdel(437, -100, absBytes, ref how, 24UL);
-            lines.Add($"openat2-absolute resolve={resolve} fd={fd} errno={Errno()}");
-        }
-        try
-        {
-            var odel = Marshal.GetDelegateForFunctionPointer<DiagOpenatWrapperDelegate>(
-                System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "openat"));
-            var fdx = odel(-100, absBytes, 0x90000);
-            lines.Add($"glibc-openat3 fd={fdx} errno={Errno()}");
-        }
-        catch (Exception ex) { lines.Add($"glibc-openat3 threw {ex.GetType().Name}: {ex.Message}"); }
+        var dirBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
+        var fileBytes = System.Text.Encoding.UTF8.GetBytes(filePath + "\0");
+        // Managed open of file + dir (control)
+        try { using var fh = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read); lines.Add($"managed-file-open ok"); } catch (Exception ex) { lines.Add($"managed-file-open threw {ex.GetType().Name}: {ex.Message}"); }
+        try { using var fh = File.OpenHandle(dir, FileMode.Open, FileAccess.Read); lines.Add($"managed-dir-open ok"); } catch (Exception ex) { lines.Add($"managed-dir-open threw {ex.GetType().Name}: {ex.Message}"); }
+        // P/Invoke openat fixed-proto on FILE (O_RDONLY) and DIR (O_RDONLY|O_DIRECTORY)
+        var f1 = DiagOpenatPInvoke(-100, fileBytes, 0); lines.Add($"pinvoke-openat-file fd={f1} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
+        var f2 = DiagOpenatPInvoke(-100, dirBytes, 0x10000); lines.Add($"pinvoke-openat-dir flags=DIR fd={f2} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
+        var f3 = DiagOpenatPInvoke(-100, dirBytes, 0); lines.Add($"pinvoke-openat-dir flags=0 fd={f3} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
+        // P/Invoke syscall openat (56)
+        var f4 = DiagSyscallPInvoke2(56, -100, dirBytes, 0x10000, 0); lines.Add($"pinvoke-syscall56-dir fd={f4} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
+        var f5 = DiagSyscallPInvoke2(56, -100, fileBytes, 0, 0); lines.Add($"pinvoke-syscall56-file fd={f5} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
         Assert.Fail(string.Join(" | ", lines));
     }
 }
