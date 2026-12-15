@@ -67,10 +67,12 @@ public sealed class DocumentStorageOptions
 /// below the root are rejected outright (this layout never creates legitimate links); the root
 /// path itself may be a symlink (operator mount choice) and is opened once per operation.
 ///
-/// Platform boundary: Linux (containers) with openat2 support (kernel ≥ 5.11). On any other
-/// platform/syscall absence the storage fails closed with PlatformNotSupportedException rather
-/// than degrading to lexical-only checks. Lexical validation (.. segments, rooted paths) is kept
-/// as a cheap first gate.
+/// Supported runtime boundary: Linux with glibc on x86-64 or aarch64, kernel ≥ 5.11
+/// (openat2). The raw <c>struct stat</c> parser below assumes the glibc layouts for those
+/// two architectures (see the ABI comment at <c>ModeOffset</c> and report §56). Unsupported
+/// OS/architecture/libc environments fail closed with <see cref="PlatformNotSupportedException"/>
+/// before any path is opened — there is no managed path-based fallback. Lexical validation
+/// (.. segments, rooted paths) is kept as a cheap first gate.
  /// </summary>
 public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> options) : IDocumentStorage
 {
@@ -93,24 +95,23 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     [StructLayout(LayoutKind.Sequential)]
     private struct OpenHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
 
-    // openat2 is syscall 437 on BOTH x86-64 and aarch64 (asm-generic unistd.h; the native
-    // ARM64 CI runner's own /usr/include/asm-generic/unistd.h says 437 and diag v9 proved
-    // relative openat2(437) beneath-opens work natively on ARM64. An intermediate Round-45
-    // "correction" to 427 was wrong and is reverted on that evidence.)
-    private static readonly long Openat2SyscallNumber = RuntimeInformation.ProcessArchitecture switch
+    // Syscall numbers for the supported architectures (kernel UAPI tables: x86-64 and
+    // asm-generic aarch64): openat2 is 437 on both; renameat2 is 316 (x86-64) / 276
+    // (aarch64). Any other architecture fails closed via the *For helpers below.
+    internal static long Openat2SyscallNumberFor(Architecture arch) => arch switch
     {
         Architecture.X64 => 437,
         Architecture.Arm64 => 437,
-        var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat2 on x86_64/aarch64 (this host: {arch}); refusing fallback to lexical-only checks.")
+        _ => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat2 on x86_64/aarch64 (this host: {arch}); refusing fallback to lexical-only checks.")
     };
 
-    // Native calls use fixed-prototype P/Invoke declarations (Round 45). NativeLibrary
-    // function-pointer delegates were tried first, but native ARM64 CI diagnostics proved
-    // they mis-marshal on aarch64 (delegate calls returned -1 with errno 0 while identical
-    // P/Invoke calls succeeded on the same runner; glibc also exports no openat2 wrapper).
-    // libc syscall()/openat() are variadic in C, but declared here with fixed prototypes
-    // matching our exact argument counts; the CLR marshals those correctly on both SysV
-    // x86-64 and AAPCS64 (diag v9: every P/Invoke mechanism green on both arches).
+    private static long Openat2SyscallNumber => Openat2SyscallNumberFor(RuntimeInformation.ProcessArchitecture);
+
+    // Native calls use fixed-prototype P/Invoke declarations whose argument counts match
+    // each call site exactly (libc syscall()/openat() are variadic in C). Do not replace
+    // these with NativeLibrary function-pointer delegates: that mechanism proved unreliable
+    // on aarch64 in native testing (report §55/§56), whereas these declarations are
+    // exercised on both supported architectures by the native test suites.
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern long SyscallOpenat2(long number, int dirfd, byte[] path, ref OpenHow how, ulong size);
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
@@ -120,10 +121,11 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     private static int Openat2Beneath(int dirFd, string relativePath, int flags, uint mode)
     {
-        // O_DIRECTORY is intentionally NOT passed to the kernel: the native ARM64 CI kernel
-        // rejects that flag bit with EINVAL even for genuine directories (Round 45 diag v7),
-        // while plain opens + fstat verification work everywhere. Directory-ness is therefore
-        // verified from the opened descriptor below, not requested from the syscall.
+        // O_DIRECTORY is stripped from the flags passed to openat2; directory-ness is
+        // verified afterwards via fstat on the opened descriptor (see OpenBeneath). This
+        // keeps one uniform open path on both supported architectures without depending on
+        // O_DIRECTORY handling in openat2, and the descriptor check preserves the
+        // directory-only contract.
         var how = new OpenHow { Flags = (ulong)((flags & ~O_DIRECTORY) | O_NONBLOCK), Mode = mode, Resolve = ResolveBeneathNoSymlinksNoMagic };
         var pathBytes = new byte[System.Text.Encoding.UTF8.GetByteCount(relativePath) + 1];
         System.Text.Encoding.UTF8.GetBytes(relativePath, pathBytes);
@@ -162,21 +164,53 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
             throw new IOException($"fsync of storage directory failed (errno {Marshal.GetLastWin32Error()}).", new Win32Exception(Marshal.GetLastWin32Error()));
     }
 
-    private static void EnsureLinuxOpenat2()
+    // glibc detection (no external dependency): glibc's SONAME is libc.so.6 and only glibc
+    // exports gnu_get_libc_version. The struct-stat layouts assumed below are the glibc
+    // x86-64/aarch64 layouts; a non-glibc libc (e.g. musl) is unsupported and must fail
+    // closed here rather than risk misparsing raw stat buffers. The probe result is cached
+    // for the process; detection failures resolve to "unsupported", never to a guess.
+    private static readonly bool GlibcDetected = ProbeGlibc();
+
+    private static bool ProbeGlibc()
+    {
+        try
+        {
+            if (!NativeLibrary.TryLoad("libc.so.6", out var libc))
+                return false;
+            try { return NativeLibrary.TryGetExport(libc, "gnu_get_libc_version", out _); }
+            finally { NativeLibrary.Free(libc); }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or IOException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Fail-closed supported-runtime gate, checked before the storage root is opened on
+    /// every operation: Linux + x86-64/aarch64 + glibc (see <see cref="GlibcDetected"/>).
+    /// Unsupported environments throw <see cref="PlatformNotSupportedException"/>; there is
+    /// deliberately no managed path-based fallback.</summary>
+    internal static void EnsureSupportedNativeRuntime()
     {
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            throw new PlatformNotSupportedException("LocalDocumentStorage requires Linux openat2 containment (production containers are Linux); refusing fallback to lexical-only checks.");
+            throw new PlatformNotSupportedException("LocalDocumentStorage requires Linux openat2 containment (production containers are Linux/glibc); refusing fallback to lexical-only checks.");
+        var arch = RuntimeInformation.ProcessArchitecture;
+        _ = Openat2SyscallNumberFor(arch); // throws PlatformNotSupportedException on unsupported architectures
+        _ = Renameat2SyscallNumberFor(arch);
+        _ = ModeOffsetFor(arch);
+        if (!GlibcDetected)
+            throw new PlatformNotSupportedException("LocalDocumentStorage requires a glibc-based Linux image (libc.so.6 exporting gnu_get_libc_version); the detected libc is unsupported — refusing to parse raw struct stat buffers with unverified layouts.");
     }
 
     private int OpenRootFd()
     {
-        EnsureLinuxOpenat2();
+        EnsureSupportedNativeRuntime();
         Directory.CreateDirectory(options.Value.RootPath);
         // Root open: fixed-prototype P/Invoke openat with AT_FDCWD + absolute path follows
         // the root itself if it is an operator symlink (intended), exactly the documented
-        // root contract. O_DIRECTORY is not requested (that kernel rejects the bit; see
-        // Openat2Beneath) — directory-ness is verified via fstat below. Diag v9 proved this
-        // exact call works natively on both x86-64 and ARM64.
+        // root contract. O_DIRECTORY is not requested — directory-ness is verified via
+        // fstat below (see Openat2Beneath).
         var fdLong = OpenatPInvoke(AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fdLong < 0)
             throw new IOException($"Cannot open document storage root '{options.Value.RootPath}'.", new Win32Exception(Marshal.GetLastWin32Error()));
@@ -203,12 +237,14 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     private const int O_EXCL = 128;
 
-    private static readonly long Renameat2SyscallNumber = RuntimeInformation.ProcessArchitecture switch
+    internal static long Renameat2SyscallNumberFor(Architecture arch) => arch switch
     {
         Architecture.X64 => 316,
         Architecture.Arm64 => 276,
-        var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux renameat2 on x86_64/aarch64 (this host: {arch}).")
+        _ => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux renameat2 on x86_64/aarch64 (this host: {arch}).")
     };
+
+    private static long Renameat2SyscallNumber => Renameat2SyscallNumberFor(RuntimeInformation.ProcessArchitecture);
 
     private static byte[] NullTerminated(string value)
     {
@@ -241,47 +277,60 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int fstatat(int dirfd, string path, byte[] buf, int flags);
 
-    // Linux struct stat ABI (kernel uapi asm-generic/stat.h + x86-64 asm/stat.h):
-    //   st_dev@0, st_ino@8, st_mode@16 (aarch64) / @24 (x86-64), st_rdev@32/40,
-    //   st_size@48 (both), st_atime@72, st_mtim.tv_sec@88, st_mtim.tv_nsec@96 (both).
-    // Verified empirically on x86-64 (exact-value tests) and by the native ARM64 CI job.
-    private static int ModeOffset => RuntimeInformation.ProcessArchitecture switch
+    // Supported struct stat ABI — the glibc layouts for the two supported architectures
+    // (kernel UAPI asm/stat.h for x86-64, asm-generic/stat.h for aarch64). Both are
+    // 144 bytes in size, which is StatBufferSize below. Field offsets used here:
+    //   st_dev@0, st_ino@8, st_mode@24 (x86-64) / @16 (aarch64), st_nlink@16 (x86-64) / @20 (aarch64),
+    //   st_rdev@40 (x86-64) / @32 (aarch64), st_size@48, st_mtim.tv_sec@88, st_mtim.tv_nsec@96.
+    // Only st_mode differs between the architectures. The supported-runtime gate
+    // (EnsureSupportedNativeRuntime) ensures these layouts are only ever applied on
+    // Linux + x86-64/aarch64 + glibc; exact-value native tests cover the offsets
+    // (report §56). The explicit buffer-length guards in the ModeIs* helpers ensure a
+    // short buffer can never be read out of bounds.
+    private const int StatBufferSize = 144;
+    private const int SizeOffset = 48;   // st_size — @48 on both supported architectures
+    private const int MtimeOffset = 88;  // st_mtim.tv_sec — @88 (tv_nsec @96) on both supported architectures
+
+    internal static int ModeOffsetFor(Architecture arch) => arch switch
     {
         Architecture.Arm64 => 16,
         Architecture.X64 => 24,
-        var arch => throw new PlatformNotSupportedException($"Unsupported architecture {arch} for struct stat parsing (supported: X64, Arm64 Linux).")
+        _ => throw new PlatformNotSupportedException($"Unsupported architecture {arch} for struct stat parsing (supported: X64, Arm64 Linux/glibc).")
     };
+
+    private static int ModeOffset => ModeOffsetFor(RuntimeInformation.ProcessArchitecture);
 
     private static bool ModeIsRegularFile(byte[] statBuf) =>
         statBuf.Length > ModeOffset + 3 && (BitConverter.ToUInt32(statBuf, ModeOffset) & 0xF000) == 0x8000;
 
+    private static bool ModeIsDirectory(byte[] statBuf) =>
+        statBuf.Length > ModeOffset + 3 && (BitConverter.ToUInt32(statBuf, ModeOffset) & 0xF000) == 0x4000;
+
     private static bool IsRegularFileFd(int fd)
     {
-        if (!OperatingSystem.IsLinux()) return false; // unreachable in practice: storage ops are Linux-gated
-        var buf = new byte[144];
+        if (!OperatingSystem.IsLinux()) return false; // unreachable in practice: storage ops are runtime-gated
+        var buf = new byte[StatBufferSize];
         return fstat(fd, buf) == 0 && ModeIsRegularFile(buf);
     }
 
-    // struct stat layout: st_mtim.tv_sec at 88 and tv_nsec at 96 on BOTH x86-64 and aarch64 (Round-45 correction; see ModeOffset comment above).
-    private static int MtimeOffset => 88; // st_mtim.tv_sec — identical on x86-64 and aarch64 (Round-45 correction)
-
-    /// <summary>lstat-equivalent via fstatat(AT_SYMLINK_NOFOLLOW): mode + mtime of the entry
-    /// itself (never its target). Returns false if the entry cannot be stat'ed.</summary>
-    private static int SizeOffset => 48; // st_size — identical on x86-64 and aarch64 (Round-45 correction)
-
     /// <summary>Single fstatat observation (mode, size, mtime) of one entry — classification and
     /// metadata come from the SAME no-follow stat, never a second path-based lookup that could
-    /// follow a swapped-in symlink (Round 44).</summary>
+    /// follow a swapped-in symlink. Returns false (entry treated as uninspectable and retained)
+    /// if the entry cannot be stat'ed or its metadata is outside valid ranges (negative size,
+    /// nanoseconds outside [0, 999999999], or a timestamp outside the representable range) —
+    /// invalid metadata must never masquerade as a plausible aged file.</summary>
     private static bool TryStatEntry(int dirFd, string name, out uint mode, out long size, out DateTime lastWriteUtc)
     {
-        var buf = new byte[144];
+        var buf = new byte[StatBufferSize];
         mode = 0; size = 0; lastWriteUtc = DateTime.UnixEpoch;
         if (fstatat(dirFd, name, buf, 0x100) != 0) return false; // AT_SYMLINK_NOFOLLOW
         mode = BitConverter.ToUInt32(buf, ModeOffset);
         size = BitConverter.ToInt64(buf, SizeOffset);
         var sec = BitConverter.ToInt64(buf, MtimeOffset);
         var nsec = BitConverter.ToInt64(buf, MtimeOffset + 8);
-        try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime.AddTicks(nsec / 100); } catch { /* out-of-range timestamps clamp to epoch */ }
+        if (size < 0 || nsec is < 0 or > 999_999_999) return false;
+        try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime.AddTicks(nsec / 100); }
+        catch (ArgumentOutOfRangeException) { return false; }
         return true;
     }
 
@@ -311,8 +360,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private static bool IsDirectoryFd(int fd)
     {
         if (!OperatingSystem.IsLinux()) return false;
-        var buf = new byte[144];
-        return fstat(fd, buf) == 0 && (BitConverter.ToUInt32(buf, ModeOffset) & 0xF000) == 0x4000;
+        var buf = new byte[StatBufferSize];
+        return fstat(fd, buf) == 0 && ModeIsDirectory(buf);
     }
 
     /// <summary>Creates (0755) and opens each directory component beneath <paramref name="startFd"/>
@@ -460,7 +509,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                 {
                     if (!IsRegularFileFd(fd))
                         return DocumentDeleteOutcome.NotRegular;
-                    var before = new byte[144];
+                    var before = new byte[StatBufferSize];
                     if (fstat(fd, before) != 0)
                         throw new IOException("fstat of deletion candidate failed.", new Win32Exception(Marshal.GetLastWin32Error()));
                     var devBefore = BitConverter.ToUInt64(before, 0);
@@ -473,7 +522,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                     {
                         var renamedOk = TryStatEntry(dirFd, trashName, out var mode, out _, out _)
                             && (mode & 0xF000) == 0x8000;
-                        var after = new byte[144];
+                        var after = new byte[StatBufferSize];
                         var identityOk = renamedOk && fstatat(dirFd, trashName, after, 0x100) == 0
                             && BitConverter.ToUInt64(after, 0) == devBefore
                             && BitConverter.ToUInt64(after, 8) == inoBefore;

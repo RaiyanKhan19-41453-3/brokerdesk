@@ -1614,4 +1614,42 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(File.Exists(justAged));
         Assert.True(File.Exists(justYoung));
     }
+
+    // Round-46 native ABI contract: the raw struct-stat parser and syscall numbers are
+    // only defined for Linux/glibc on x86-64 and aarch64. These pin the exact supported
+    // values and prove unsupported architectures fail closed (PlatformNotSupportedException)
+    // instead of silently interpreting memory with wrong offsets.
+
+    [Fact]
+    public void NativeAbi_SupportedArchitectures_HaveExactOffsetsAndSyscallNumbers()
+    {
+        Assert.Equal(24, LocalDocumentStorage.ModeOffsetFor(Architecture.X64));
+        Assert.Equal(16, LocalDocumentStorage.ModeOffsetFor(Architecture.Arm64));
+        Assert.Equal(437, LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.X64));
+        Assert.Equal(437, LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.Arm64));
+        Assert.Equal(316, LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.X64));
+        Assert.Equal(276, LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.Arm64));
+    }
+
+    [Fact]
+    public void NativeAbi_UnsupportedArchitecture_FailsClosed()
+    {
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.ModeOffsetFor(Architecture.X86));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.ModeOffsetFor(Architecture.Arm));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.X86));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.Arm));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.X86));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.Arm));
+    }
+
+    [Fact]
+    public void NativeRuntime_SupportedEnvironment_PassesGate()
+    {
+        // Runs on the glibc x86-64 container image and on the native ARM64 (glibc) CI
+        // runner. On an unsupported libc/architecture this gate throws
+        // PlatformNotSupportedException by design — the test failing there is the signal
+        // that the environment is outside the documented support matrix (report §56),
+        // not a silent pass with an unverified struct layout.
+        LocalDocumentStorage.EnsureSupportedNativeRuntime();
+    }
 }
