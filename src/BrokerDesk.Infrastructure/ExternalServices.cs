@@ -111,6 +111,20 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private delegate int Openat2Delegate(int dirfd, byte[] path, ref OpenHow how, ulong size);
     private delegate int Renameat2Delegate(int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
     private delegate long SyscallOpenat2Delegate(long number, int dirfd, byte[] path, ref OpenHow how, ulong size);
+    private delegate long SyscallOpenatDelegate(long number, int dirfd, byte[] path, int flags, int mode);
+
+    // openat syscall numbers: x86-64 = 257, aarch64 = 56. Used ONLY for opening the storage
+    // root by absolute path: native ARM64 CI proved openat2 with an absolute pathname returns
+    // EINVAL there while openat works (relative openat2 beneath-opening is unaffected).
+    private static readonly long OpenatSyscallNumber = RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.X64 => 257,
+        Architecture.Arm64 => 56,
+        var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat on x86_64/aarch64 (this host: {arch}).")
+    };
+
+    private static readonly SyscallOpenatDelegate LibcSyscallOpenat =
+        Marshal.GetDelegateForFunctionPointer<SyscallOpenatDelegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
     private delegate long SyscallRenameat2Delegate(long number, int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
 
     private static readonly IntPtr LibcHandle = NativeLibrary.Load("libc.so.6");
@@ -180,10 +194,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         // (found by the native ARM64 CI job, Round 45). The raw openat2 syscall with
         // AT_FDCWD + absolute path + resolve=0 follows the root itself if it is an operator
         // symlink (intended), which is exactly the documented root contract.
-        var how = new OpenHow { Flags = (ulong)(O_RDONLY | O_DIRECTORY | O_CLOEXEC), Mode = 0, Resolve = 0 };
-        var fdLong = GlibcOpenat2 is not null
-            ? GlibcOpenat2(AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), ref how, (ulong)Marshal.SizeOf<OpenHow>())
-            : LibcSyscallOpenat2(Openat2SyscallNumber, AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), ref how, (ulong)Marshal.SizeOf<OpenHow>());
+        var fdLong = LibcSyscallOpenat(OpenatSyscallNumber, AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
         if (fdLong < 0)
             throw new IOException($"Cannot open document storage root '{options.Value.RootPath}'.", new Win32Exception(Marshal.GetLastWin32Error()));
         return (int)fdLong;
