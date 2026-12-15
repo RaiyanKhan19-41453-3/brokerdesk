@@ -952,6 +952,33 @@ New: stale temp deleted / young temp kept / stale orphan deleted / young orphan 
 - Local (Docker): unit 19 ✅ · integration/regression 212 ✅ · E2E 5 ✅ — **236 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 49. Round-39 addendum — reconciliation now runs under the tenant-row lock; held-lock PostgreSQL proofs
+
+Baseline verified: HEAD `62e6af6ebff0503319518c5594de88fd1a452332` = remote `main`, clean tree; Round-38 commits confirmed ancestors.
+
+### 49.1 The race and the fix
+Round-38 `ReconcileAsync` read the referenced set (no lock), enumerated files, and deleted by age alone. Age thresholds made deletion of an in-flight upload's file practically impossible but **not structurally excluded**: nothing in PostgreSQL prevented a reconcile sweep from observing a pre-commit state and acting on it, and the guarantee rested on timing margins rather than synchronisation. `ReconcileAsync` now follows the exact upload protocol: `BeginTransaction` → `LockTenantRowAsync(tenantId)` → read referenced set → enumerate → delete eligible objects **while the lock is held** → commit. Deletions therefore cannot interleave with any upload for that tenant (uploads hold the same lock from transaction start through metadata commit, including scan and storage windows). Ordering is identical everywhere (tenant lock is always first; no other lock ordering exists in the document path), so no deadlock cycle is introduced. Reads/downloads intentionally remain lock-free (immutable objects; a concurrent reconcile cannot delete a referenced file, and unreferenced-object deletion cannot affect a download of a referenced object). There is no user-facing document delete (documents are immutable once stored); the only deletions are compensating unlinks inside the upload's own lock+transaction and reconciliation's eligible-object deletions — both now lock-coordinated. If the reference query fails, nothing has been listed or deleted; if cancellation arrives while waiting for the lock, it propagates with zero deletions; if a filesystem deletion fails mid-sweep it is logged and skipped (idempotent retry next cycle); if the process dies mid-sweep, the transaction rolls back (releasing the lock) and already-deleted objects were proven unreferenced under lock — the safe direction, retried harmlessly next cycle.
+
+### 49.2 Deterministic PostgreSQL proofs (held-lock, gated storage/streams)
+New tests in `PostgresHardeningTests` (separate DbContexts/scopes, `TaskCompletionSource` gates, no sleeps-as-sync):
+- **Upload holds lock** (gated after publication, metadata uncommitted): reconciliation invoked concurrently is provably incomplete until release; after commit it deletes only the planted stale orphan and the published file survives readable.
+- **Reconciliation holds lock** (gated in listing): upload invoked concurrently remains incomplete until release; then succeeds; orphan deleted by the reconciler.
+- **Two concurrent reconciliations, same tenant:** second blocks on the lock; orphan deleted exactly once across both (sum of summaries = 1).
+- **Cancel while waiting for the lock:** `OperationCanceledException`, stale orphan still present afterwards (nothing deleted while merely waiting).
+- **Failed upload rollback:** mid-stream failure → no metadata row; subsequent reconciliation reports zero missing references and removes only the planted orphan.
+- **Cross-tenant parallelism:** tenant B reconciliation completes (and deletes B's orphan) while tenant A's upload still holds A's lock — locks are per-tenant, no global serialization.
+All Round-38 reconciliation guarantees (age thresholds, referenced/symlink/unknown protection, missing-row counting, idempotence) are preserved and still pass on SQLite; the new proofs run on real PostgreSQL.
+
+### 49.3 Evidence
+- Implementation commit `aeaa325d97c4715c853364f05a1aa93026b62870` ↔ workflow **49510996270 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 218 ✅ · E2E 5 ✅ — **242 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 39)
+Filesystem deletions inside the lock are not transactional with PostgreSQL (a rollback cannot resurrect a deleted orphan — by construction only objects proven unreferenced under lock + age are deleted, so the safe direction holds; a crash mid-sweep is retried idempotently next cycle). The sweep holds the tenant lock for its duration (bounded by file count × unlink latency; uploads for that tenant wait — documented in runbook). Prior limitations (§§25–38) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 38)
 Durability rests on host filesystem `fsync` honesty (not directly provable in CI — failure injection covers the error paths, success-path ordering is code-verified + live-tested); FS/DB are still not jointly atomic (compensating deletes + conservative reconciliation bounds the window, documented in runbook §13); orphan cleanup lags by design (24h/7d thresholds). Prior limitations (§§25–37) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 
