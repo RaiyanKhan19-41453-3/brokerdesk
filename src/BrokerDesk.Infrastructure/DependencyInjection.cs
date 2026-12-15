@@ -13,6 +13,7 @@ public static class DependencyInjection
     {
         services.Configure<SmtpOptions>(config.GetSection("Smtp"));
         services.Configure<DocumentStorageOptions>(config.GetSection("DocumentStorage"));
+        services.Configure<DocumentScannerOptions>(config.GetSection("DocumentScanner"));
         services.Configure<SeedData.DemoPasswords>(config.GetSection("Seed:DemoPasswords"));
 
         services.AddScoped<ITenantContext, TenantContext>();
@@ -20,6 +21,7 @@ public static class DependencyInjection
         services.AddScoped<IApplicationDbContext>(sp => sp.GetRequiredService<AppDbContext>());
         services.AddScoped<IEmailSender, SmtpEmailSender>();
         services.AddScoped<IDocumentStorage, LocalDocumentStorage>();
+        services.AddScoped<IDocumentScanner, ExternalCommandDocumentScanner>();
         if (!string.Equals(config["BackgroundJobs:Enabled"], "false", StringComparison.OrdinalIgnoreCase))
             services.AddHostedService<BrokerDeskBackgroundService>();
         return services;

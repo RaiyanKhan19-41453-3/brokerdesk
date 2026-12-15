@@ -11,7 +11,7 @@ using Microsoft.EntityFrameworkCore;
 namespace BrokerDesk.Web.Controllers;
 
 [Authorize]
-public class AccountController(SignInManager<ApplicationUser> signIn, UserManager<ApplicationUser> users, AppDbContext db, NotificationService notifications, ITenantContext tenantContext) : Controller
+public class AccountController(SignInManager<ApplicationUser> signIn, UserManager<ApplicationUser> users, AppDbContext db, NotificationService notifications, ITenantContext tenantContext, ILogger<AccountController> logger) : Controller
 {
     [AllowAnonymous, EnableRateLimiting("auth")]
     public IActionResult Login(string? returnUrl = null)
@@ -27,12 +27,15 @@ public class AccountController(SignInManager<ApplicationUser> signIn, UserManage
         var user = await users.FindByEmailAsync(model.Email.Trim());
         if (user is null || !user.IsActive)
         {
+            logger.LogWarning("Failed login attempt for unknown/inactive account {Email} from {RemoteIp}", model.Email.Trim(), HttpContext.Connection.RemoteIpAddress);
             ModelState.AddModelError(string.Empty, "Invalid email or password.");
             return View(model);
         }
         var result = await signIn.PasswordSignInAsync(user, model.Password, model.RememberMe, lockoutOnFailure: true);
         if (!result.Succeeded)
         {
+            logger.LogWarning("Failed login for {Email} from {RemoteIp} (LockedOut={LockedOut}, NotAllowed={NotAllowed})",
+                model.Email.Trim(), HttpContext.Connection.RemoteIpAddress, result.IsLockedOut, result.IsNotAllowed);
             // IsNotAllowed covers unconfirmed-email accounts (RequireConfirmedAccount) — safe to
             // surface specifically only after credentials verify against this account.
             var message = result.IsLockedOut ? "This account is locked out. Try again later."

@@ -958,4 +958,23 @@ public class ProductionHardeningTests
         Assert.Equal(1, tracking.Created);
         Assert.Equal(1, tracking.Disposed);
     }
+
+    [Fact]
+    public async Task FailedLogin_IsLoggedWithoutPassword()
+    {
+        using var factory = new ProdFactory();
+        await TestSeed.SeedAsync(factory.Services);
+        var capture = new CapturingLogProvider();
+        factory.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>().AddProvider(capture);
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+        var token = await HttpTestHelpers.AntiforgeryTokenAsync(client, "/Account/Login");
+        var response = await client.PostAsync("/Account/Login", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["Email"] = "owner-a@test.local", ["Password"] = "WrongPass123!",
+            ["RememberMe"] = "false", ["__RequestVerificationToken"] = token
+        }));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode); // back to form with error
+        Assert.Contains(capture.Entries, e => e.Contains("Failed login", StringComparison.Ordinal));
+        Assert.DoesNotContain(capture.Entries, e => e.Contains("WrongPass123!", StringComparison.Ordinal));
+    }
 }

@@ -339,7 +339,7 @@ public sealed class NotificationService(IApplicationDbContext db, IEmailSender e
         await db.Notifications.AsNoTracking().OrderByDescending(n => n.CreatedAtUtc).Take(take).ToListAsync(ct);
 }
 
-public sealed class DocumentService(IApplicationDbContext db, ITenantContext tenant, IDocumentStorage storage, ITenantUserDirectory userDirectory)
+public sealed class DocumentService(IApplicationDbContext db, ITenantContext tenant, IDocumentStorage storage, ITenantUserDirectory userDirectory, IDocumentScanner scanner)
 {
     private static readonly string[] AllowedExtensions = [".pdf", ".png", ".jpg", ".jpeg", ".txt", ".doc", ".docx"];
     public const long MaxBytes = 10 * 1024 * 1024;
@@ -393,6 +393,14 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
             "txt" => "text/plain", "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "doc" => "application/msword", _ => "application/octet-stream"
         };
+        // Malware scan BEFORE storage: infected files are never persisted, and an unavailable
+        // scanner (when enabled) rejects the upload fail-closed. See ExternalCommandDocumentScanner.
+        var scan = await scanner.ScanAsync(fileName, bytes, ct);
+        if (scan.Verdict == DocumentScanVerdict.Infected)
+            throw new BusinessException("Document rejected: malware was detected in the uploaded file.");
+        if (scan.Verdict == DocumentScanVerdict.Unavailable)
+            throw new BusinessException("Document scanning is unavailable; upload rejected. Contact your administrator.");
+
         var path = await storage.SaveAsync(tenantId, new MemoryStream(bytes), fileName, ct);
         var doc = new StoredDocument
         {

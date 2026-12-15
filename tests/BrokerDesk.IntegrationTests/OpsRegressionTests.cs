@@ -215,9 +215,16 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
 
     // ---------- Documents ----------
 
-    private DocumentService DocService(AppDbContext db, ITenantContext tenant) =>
+    private sealed class FakeScanner(DocumentScanVerdict verdict) : IDocumentScanner
+    {
+        public Task<DocumentScanResult> ScanAsync(string fileName, byte[] content, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DocumentScanResult(verdict, "fake"));
+    }
+
+    private DocumentService DocService(AppDbContext db, ITenantContext tenant, IDocumentScanner? scanner = null) =>
         new((IApplicationDbContext)db, tenant, new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })),
-            _factory.Services.GetRequiredService<ITenantUserDirectory>());
+            _factory.Services.GetRequiredService<ITenantUserDirectory>(),
+            scanner ?? new ExternalCommandDocumentScanner(Options.Create(new DocumentScannerOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance));
 
     [Fact]
     public async Task Upload_SpoofedContentRejected_NoRowNoFile()
@@ -322,5 +329,78 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
 
         var after = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
         Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task Upload_ScannerInfected_RejectedNoRowNoFile()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant, new FakeScanner(DocumentScanVerdict.Infected));
+        var before = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 evil")),
+                "evil.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId));
+        Assert.Contains("malware", ex.Message);
+        Assert.False(await db.Documents.AsNoTracking().AnyAsync(d => d.FileName == "evil.pdf"));
+        var after = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories).Length : 0;
+        Assert.Equal(before, after); // unscanned/infected bytes never reach storage
+    }
+
+    [Fact]
+    public async Task Upload_ScannerUnavailable_FailsClosedNoRowNoFile()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant, new FakeScanner(DocumentScanVerdict.Unavailable));
+        var ex = await Assert.ThrowsAsync<BusinessException>(() =>
+            service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 maybe")),
+                "maybe.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId));
+        Assert.Contains("scanning is unavailable", ex.Message);
+        Assert.False(await db.Documents.AsNoTracking().AnyAsync(d => d.FileName == "maybe.pdf"));
+    }
+
+    [Fact]
+    public async Task Upload_ScannerClean_Accepted()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant, new FakeScanner(DocumentScanVerdict.Clean));
+        var doc = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 clean")),
+            "clean.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        Assert.True(await db.Documents.AsNoTracking().AnyAsync(d => d.Id == doc.Id));
+    }
+
+    private static ExternalCommandDocumentScanner CommandScanner(string scriptBody, int timeoutSeconds = 30)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-scan-" + Guid.NewGuid().ToString("N")));
+        var path = Path.Combine(dir.FullName, "scanner.sh");
+        File.WriteAllText(path, "#!/bin/sh" + Environment.NewLine + scriptBody + Environment.NewLine);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        return new ExternalCommandDocumentScanner(
+            Options.Create(new DocumentScannerOptions { Enabled = true, Command = path, TimeoutSeconds = timeoutSeconds }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
+    }
+
+    [Fact]
+    public async Task ExternalScanner_ExitCodeMappingAndTimeoutKill()
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 x");
+        Assert.Equal(DocumentScanVerdict.Clean, (await CommandScanner("cat >/dev/null").ScanAsync("a.pdf", bytes)).Verdict);
+        Assert.Equal(DocumentScanVerdict.Infected, (await CommandScanner("cat >/dev/null; exit 1").ScanAsync("a.pdf", bytes)).Verdict);
+        Assert.Equal(DocumentScanVerdict.Unavailable, (await CommandScanner("cat >/dev/null; exit 2").ScanAsync("a.pdf", bytes)).Verdict);
+        var missing = new ExternalCommandDocumentScanner(
+            Options.Create(new DocumentScannerOptions { Enabled = true, Command = "/nonexistent/scanner-xyz" }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
+        Assert.Equal(DocumentScanVerdict.Unavailable, (await missing.ScanAsync("a.pdf", bytes)).Verdict);
+        var hang = CommandScanner("sleep 10", timeoutSeconds: 1);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var timed = await hang.ScanAsync("a.pdf", bytes);
+        sw.Stop();
+        Assert.Equal(DocumentScanVerdict.Unavailable, timed.Verdict);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8), $"hanging scanner was not killed promptly ({sw.Elapsed})");
+        var disabled = new ExternalCommandDocumentScanner(
+            Options.Create(new DocumentScannerOptions { Enabled = false }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
+        Assert.Equal(DocumentScanVerdict.Clean, (await disabled.ScanAsync("a.pdf", bytes)).Verdict);
     }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Mail;
 using BrokerDesk.Application;
@@ -95,3 +96,76 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     }
 }
 
+
+public sealed class DocumentScannerOptions
+{
+    /// <summary>False (default) = scanning not configured; uploads proceed after signature/size
+    /// validation only. This is an operator safety decision (see runbook) — never claim scanning
+    /// exists unless Enabled with a working Command.</summary>
+    public bool Enabled { get; set; }
+    /// <summary>Executable invoked with the file bytes on stdin (no shell). Exit 0 = clean,
+    /// 1 = infected, anything else = unavailable. E.g. clamdscan --stream.</summary>
+    public string? Command { get; set; }
+    public int TimeoutSeconds { get; set; } = 30;
+}
+
+/// <summary>
+/// Provider-neutral external-command scanner. Fails closed: missing command, spawn failure,
+/// timeout (process tree killed), or unexpected exit code all yield Unavailable, which the
+/// upload path rejects. When disabled it returns Clean immediately (operator opted out —
+/// documented as no scanning, never as protection).
+/// </summary>
+public sealed class ExternalCommandDocumentScanner(IOptions<DocumentScannerOptions> options, ILogger<ExternalCommandDocumentScanner> logger) : IDocumentScanner
+{
+    public async Task<DocumentScanResult> ScanAsync(string fileName, byte[] content, CancellationToken cancellationToken = default)
+    {
+        var o = options.Value;
+        if (!o.Enabled)
+            return new DocumentScanResult(DocumentScanVerdict.Clean, "scanner disabled by configuration");
+        if (string.IsNullOrWhiteSpace(o.Command))
+        {
+            logger.LogWarning("Document scanner enabled but no command configured; rejecting upload");
+            return new DocumentScanResult(DocumentScanVerdict.Unavailable, "no scanner command configured");
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(o.TimeoutSeconds <= 0 ? 30 : o.TimeoutSeconds));
+        Process? proc = null;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = o.Command,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            proc = Process.Start(psi) ?? throw new InvalidOperationException("scanner process did not start");
+            await proc.StandardInput.BaseStream.WriteAsync(content, cts.Token);
+            proc.StandardInput.Close();
+            await proc.WaitForExitAsync(cts.Token);
+            return proc.ExitCode switch
+            {
+                0 => new DocumentScanResult(DocumentScanVerdict.Clean, null),
+                1 => new DocumentScanResult(DocumentScanVerdict.Infected, "scanner reported malware"),
+                var code => new DocumentScanResult(DocumentScanVerdict.Unavailable, $"scanner exit code {code}")
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { /* process already gone */ }
+            logger.LogWarning("Document scanner timed out or was cancelled; rejecting upload fail-closed");
+            return new DocumentScanResult(DocumentScanVerdict.Unavailable, "scanner timeout/cancelled");
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Document scanner unavailable");
+            return new DocumentScanResult(DocumentScanVerdict.Unavailable, ex.GetType().Name);
+        }
+        finally
+        {
+            proc?.Dispose();
+        }
+    }
+}

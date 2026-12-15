@@ -166,6 +166,20 @@ public interface IDocumentStorage
     Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default);
 }
 
+/// <summary>Malware-scan verdict for an uploaded document. Unavailable means the configured
+/// scanner could not produce a verdict (missing command, timeout, unexpected exit) — uploads
+/// are rejected fail-closed in that state when scanning is enabled.</summary>
+public enum DocumentScanVerdict { Clean, Infected, Unavailable }
+
+public sealed record DocumentScanResult(DocumentScanVerdict Verdict, string? Detail);
+
+/// <summary>Scans uploaded document bytes before they are stored. Implementations must never
+/// return Clean for content they did not actually scan (when enabled).</summary>
+public interface IDocumentScanner
+{
+    Task<DocumentScanResult> ScanAsync(string fileName, byte[] content, CancellationToken cancellationToken = default);
+}
+
 public sealed class BusinessException : Exception
 {
     public BusinessException(string message) : base(message) { }
