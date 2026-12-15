@@ -804,6 +804,29 @@ Plus all Round-30 lifecycle tests (single-flight under gated stall, cancel-befor
 - Local (Docker): unit 19 ✅ · integration/regression 180 ✅ · E2E 5 ✅ — **204 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**. One full-suite attempt failed 36 PostgreSQL tests with `28P01 password authentication failed` because the paused-DB exercise's exported test `POSTGRES_PASSWORD` leaked into `run-tests.sh`'s connection string in the same shell session; with a clean environment the identical suite passed in full (reported here rather than silently rerun — the failure was environmental, in the test harness invocation, not the code).
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 42. Round-32 addendum — concurrency evidence corrected: genuine in-flight sharing now proven
+
+### 42.1 The evidence gap
+`DbHealth_ConcurrentCallersShareScopeCreationFailure_ThenRecover` (Round 31) invoked callers sequentially against a probe whose failure (scope creation) completes **synchronously**: the first caller published, failed, and cached the result before later callers executed. It therefore proved cache-plus-recovery behaviour, not concurrent in-flight sharing — while its name claimed the latter. Scope creation is synchronous by nature, so sharing of *its* failure can only ever be cache-mediated; the honest concurrent-sharing proof belongs at a probe stage with a genuine await point.
+
+### 42.2 Corrected tests (deterministic, overlapping by construction)
+- `DbHealth_ConcurrentCallersShareInFlightSuccessfulProbe_ExactlyOneRuns`: five callers are invoked (each runs synchronously to its attach point) while the single gated probe is provably still running — started-signal observed, all five tasks asserted incomplete, invocation count exactly 1 — then the gate opens and all five receive Healthy from that one probe.
+- `DbHealth_ConcurrentCallersShareInFlightFailedProbe_ThenRecover`: same structure with the gated probe throwing after release: all four callers receive Unhealthy from the single underlying invocation; a later call recovers to Healthy (count becomes 2 — no poisoning).
+- Sequential scope-creation failure/recovery remains covered by its accurately-scoped Round-31 test; it is no longer labelled as a concurrency proof. No `Task.Delay` is used for synchronization (bounded waits only as hang protection); the earlier Round-30 gated-stall test remains valid on the same basis.
+
+### 42.3 Production refinement
+The probe runner now starts **after** releasing `_gate`: publication (TCS assignment) happens under the lock, but the probe's synchronous prefix (scope creation, connect attempt) no longer executes while holding it. Guarantees are unchanged — assignment-before-start still prevents stale-task resurrection, identity-checked clearing still prevents poisoning, and late joiners attach to the already-published task even before the runner starts. All 12 `DbHealth_` lifecycle tests pass against the refined implementation, including the real-PostgreSQL reachable/unreachable legs.
+
+### 42.4 Evidence
+- Implementation commit `d435456e20f55fa7c9e3f1270e85da4f9a7c2318` ↔ workflow **49477387990 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 181 ✅ · E2E 5 ✅ — **205 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 32)
+In-flight sharing is proven at the probe-listener level with gated delegates and, for the driver leg, by the real-PostgreSQL reachable/unreachable tests plus Round-29/30 paused-container exercises; a gated *driver-level* stall cannot be injected into Npgsql from xUnit without a controllable proxy, so that specific overlap-under-stall remains live-probe evidence rather than an automated assertion. Prior limitations (§§25–31) stand.
+
 ### Remaining limitations (round 31)
 Unchanged from §40: if Npgsql ignores cancellation during a stall, the single shared probe continues to its driver timeout in the background (bounded to one; callers are protected, the operation is not forcibly aborted — never claimed otherwise). The 1s memoisation can delay transitions by ≤1s. Prior limitations (§§25–30) stand.
 

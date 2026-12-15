@@ -189,8 +189,9 @@ docker run --rm -v brokerdesk-prod_dataprotection:/data/dataprotection alpine sh
 `/health` returns JSON with a per-component breakdown (Round 29), e.g.
 `{"status":"Unhealthy","checks":[{"name":"database","status":"Unhealthy"},{"name":"documents","status":"Healthy"}]}`
 — exception text is never included (diagnostics are in the logs). The database probe is
-single-flight with a ~3s budget (Rounds 30–31): concurrent health requests share one underlying
-probe (results memoised for ~1s), so repeated probes during an outage cannot pile up
+single-flight with a ~3s budget (Rounds 30–32): concurrent health requests share one genuinely
+in-flight underlying probe — proven by gated tests where all callers attach before the probe is
+released — (results memoised for ~1s), so repeated probes during an outage cannot pile up
 background operations or exhaust the connection pool — at most one probe connection is held
 while it settles. Publication is race-safe (the in-flight holder is published before the probe
 starts and cleared identity-checked on completion), and every created scope is disposed
