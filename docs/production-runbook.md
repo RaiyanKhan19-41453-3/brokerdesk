@@ -409,10 +409,14 @@ performed or verified by anything in this repository.
   strategy cannot wrap the explicit transactions the services use, so transient DB failures
   surface as errors/5xx for restart-and-retry at the infrastructure level. Do not re-add
   `EnableRetryOnFailure` without wrapping units of work in an execution strategy.
-- Uploads publish via a GUID temp object + atomic rename; a process kill mid-write can orphan a
-  hidden `.tmp-*` file inside a tenant directory (never a partial final document). Deleting stale
-  `.tmp-*` files older than your longest upload window is safe cleanup; GUID-named final objects
-  are never touched by that rule.
+- Uploads publish via a GUID temp object + atomic rename, with the file flushed before publication
+  and the tenant directory flushed after, so a *completed* upload is durable across power loss on
+  filesystems honouring `fsync` (Round 38). A process kill mid-write can still orphan a hidden
+  `.tmp-*` file, and a kill after publication but before metadata commit can orphan a complete
+  GUID file. The background cycle reconciles per tenant: `.tmp-*` older than 24h and unreferenced
+  GUID files older than 7 days are deleted; referenced files, young files, symlinks and unknown
+  names are never auto-deleted; metadata rows with missing files are counted and warned (restore
+  those bytes from backup). Do not hand-delete GUID finals by age — let reconciliation do it.
 - `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
   passwords) must never be used in a Production deployment; startup now refuses demo seeding in
   Production, but `ASPNETCORE_ENVIRONMENT=Development` in production would bypass several

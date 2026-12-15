@@ -932,6 +932,29 @@ Sequential same-filename saves → distinct paths, first content untruncated, ph
 - Local (Docker): unit 19 ✅ · integration/regression 206 ✅ · E2E 5 ✅ — **230 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; E2E disaster-recovery drill re-verified locally after the storage rewrite.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 48. Round-38 addendum — crash-durable publication (directory fsync) and conservative reconciliation
+
+Baseline verified: HEAD `880ee3e610ca602084ee75a68777c6d6030a049f` = remote `main`, clean tree.
+
+### 48.1 Durability protocol (exactly what is now guaranteed)
+Ordering per upload, all dirfd-relative under the Round-36 containment: create tenant directory (`mkdirat`) → **fsync parent directory** (new directory entry durable) → create temp object (`O_CREAT|O_EXCL`) → write → **file fsync before publication** (existing `Flush(flushToDisk:true)`) → close → `renameat2(RENAME_NOREPLACE)` → **fsync tenant directory** (rename durable). If the directory fsync fails, the just-published own object is unlinked and the save throws — durability is never silently claimed; a failed file flush likewise propagates and the temp is unlinked. What this buys: on a filesystem honouring `fsync` semantics, a completed upload (returned path) survives sudden power loss with contents and name intact. What it does not buy: protection against storage media failure, filesystem corruption, or hosts whose storage stack lies about flush (documented assumption); a kill *between* rename and directory-fsync can still lose the new entry entirely (save had not returned, no metadata exists — consistent state, retryable upload).
+
+### 48.2 Reconciliation (existing background cycle, per tenant)
+`DocumentService.ReconcileAsync`, invoked from `BrokerDeskBackgroundService` inside the per-tenant loop (same tenant-context discipline as renewal scans; failures logged per tenant and do not affect other tenants or notification dispatch). Rules are deliberately conservative: `.tmp-*` deleted only when older than 24h; unreferenced GUID-named finals only when older than 7d; referenced files, young files, symlinks, and unknown names are **never** deleted. Metadata rows with missing files are counted and warned, never mutated (bytes cannot be recreated; restore-from-backup is the repair path). DB-query failure propagates to the per-tenant catch. Cancellation stops the sweep before further deletions. Repeated runs are idempotent (second run deletes nothing). Orphan inventory: (a) kill during temp write → `.tmp-*` (24h rule); (b) kill after rename before metadata commit → complete GUID orphan (7d rule; in-flight window is seconds, margin is days); (c) metadata-without-file → counted/warned only. Deletion lifecycle: the application has no user-facing document delete; the only deletions are compensating unlinks of objects the same request just created (upload failure paths), which cannot touch referenced or foreign objects by construction (own GUID names only).
+
+### 48.3 Tests (deterministic; real filesystem + DB state asserted)
+New: stale temp deleted / young temp kept / stale orphan deleted / young orphan kept / referenced-aged kept / legacy-unknown kept / symlink kept, with summary counts and an idempotent second run; missing-referenced-file counted with row untouched; cancelled token deletes nothing; in-flight gated storage write survives a concurrent reconciliation (temp exists mid-write, `DeletedTempFiles=0`, completes byte-identical after release); other-tenant orphan untouched while reconciling a different tenant; directory-fsync invalid-fd raises `IOException` (failure-path unit evidence — a full power-loss simulation is not possible in CI and is not claimed). One test-design correction during development: service-level uploads read the full stream before storage, so temp-overlap is proven at the storage layer, and an earlier draft that overlapped two service uploads on one SQLite context was restructured (shared-cache SQLite cannot run concurrent write transactions; PostgreSQL serialises via the tenant lock).
+
+### 48.4 Evidence
+- Implementation commit `496415a2d82df3b6d8fa23262f012d8a28ab2961` ↔ workflow **49506941213 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 212 ✅ · E2E 5 ✅ — **236 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 38)
+Durability rests on host filesystem `fsync` honesty (not directly provable in CI — failure injection covers the error paths, success-path ordering is code-verified + live-tested); FS/DB are still not jointly atomic (compensating deletes + conservative reconciliation bounds the window, documented in runbook §13); orphan cleanup lags by design (24h/7d thresholds). Prior limitations (§§25–37) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 37)
 FS/DB non-atomicity is inherent (compensating delete + orphan-temp pruning documented; a kill between storage and metadata can orphan a complete-but-unreferenced GUID file, which backup sets capture harmlessly). Scanner and containment guarantees from Rounds 34–36 stand unchanged. Prior limitations (§§25–36) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 
