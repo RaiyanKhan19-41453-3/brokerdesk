@@ -1614,4 +1614,50 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(File.Exists(justAged));
         Assert.True(File.Exists(justYoung));
     }
+
+    // TEMPORARY diagnostic v4 (Round 45): isolate root-open mechanism on ARM64.
+    private delegate int DiagOpenatWrapperDelegate(int dirfd, byte[] path, int flags);
+    private delegate long DiagSyscallOpenatDelegate(long number, int dirfd, byte[] path, int flags, int mode);
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int DiagOpenatPInvoke(int dirfd, byte[] path, int flags);
+
+    [Fact]
+    public async Task Diag_NativeOpenat2Mechanisms()
+    {
+        if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
+        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
+        var pathBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
+        const int flags = 0x80000 | 0x10000; // O_CLOEXEC|O_DIRECTORY, O_RDONLY=0
+        var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
+        try
+        {
+            var del = Marshal.GetDelegateForFunctionPointer<DiagOpenatWrapperDelegate>(
+                System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "openat"));
+            var fd = del(-100, pathBytes, flags);
+            lines.Add($"glibc-openat-delegate fd={fd} errno={Marshal.GetLastWin32Error()}");
+        }
+        catch (Exception ex) { lines.Add($"glibc-openat-delegate threw {ex.GetType().Name}: {ex.Message}"); }
+        try
+        {
+            var sdel = Marshal.GetDelegateForFunctionPointer<DiagSyscallOpenatDelegate>(System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "syscall"));
+            long nr = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? 56 : 257;
+            var fd2 = sdel(nr, -100, pathBytes, flags, 0);
+            lines.Add($"syscall-openat-delegate nr={nr} fd={fd2} errno={Marshal.GetLastWin32Error()}");
+        }
+        catch (Exception ex) { lines.Add($"syscall-openat-delegate threw {ex.GetType().Name}: {ex.Message}"); }
+        try
+        {
+            var fd3 = DiagOpenatPInvoke(-100, pathBytes, flags);
+            lines.Add($"openat-pinvoke fd={fd3} errno={Marshal.GetLastWin32Error()}");
+        }
+        catch (Exception ex) { lines.Add($"openat-pinvoke threw {ex.GetType().Name}: {ex.Message}"); }
+        try
+        {
+            var fd4 = File.OpenHandle(dir, FileMode.Open, FileAccess.Read);
+            lines.Add($"managed-File.OpenHandle ok fd={fd4.Fd}"); // not disposed in diag
+        }
+        catch (Exception ex) { lines.Add($"managed-File.OpenHandle threw {ex.GetType().Name}: {ex.Message}"); }
+        Assert.True(false, string.Join(" | ", lines));
+    }
 }

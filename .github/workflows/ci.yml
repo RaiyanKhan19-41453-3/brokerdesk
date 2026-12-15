@@ -117,5 +117,6 @@ jobs:
           # (startup writability probe must pass). Document storage root is overridden by the
           # test factories to their own temp dirs.
           DataProtection__KeysPath: ${{ runner.temp }}/dp-keys
+          BROKERDESK_DIAG_NATIVE: "1"
         run: |
           dotnet test tests/BrokerDesk.IntegrationTests/BrokerDesk.IntegrationTests.csproj --nologo --filter "FullyQualifiedName~OpsRegressionTests"
