@@ -1302,4 +1302,228 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         await stream.CopyToAsync(ms);
         Assert.Equal("%PDF-1.7 keep12k", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
     }
+
+    // ---- Round-44 descriptor ownership + adversarial deletion ----
+
+    [Fact]
+    public async Task Storage_RootLevelDeletes_NoDoubleCloseCorruption()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            await File.WriteAllTextAsync(Path.Combine(root, "rootfile.txt"), "root-content");
+            await File.WriteAllTextAsync(Path.Combine(root, "rootfile2.txt"), "root-content-2");
+            await storage.DeleteAsync("rootfile.txt"); // empty parent chain: helper must not alias rootFd
+            Assert.False(File.Exists(Path.Combine(root, "rootfile.txt")));
+            var outcome = await storage.DeleteRegularFileAsync("rootfile2.txt");
+            Assert.Equal(DocumentDeleteOutcome.Deleted, outcome);
+            Assert.False(File.Exists(Path.Combine(root, "rootfile2.txt")));
+            // Repeated operations after root-level deletes still work (no stale/reused fd damage).
+            var tenant = Guid.NewGuid();
+            var saved = await storage.SaveAsync(tenant, new MemoryStream("after"u8.ToArray()), "ok.txt");
+            Assert.Equal("after", await ReadAllTextAsync(storage, saved));
+            await storage.DeleteAsync(saved);
+            await Assert.ThrowsAsync<FileNotFoundException>(async () => await storage.OpenReadAsync(saved));
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task DeleteRegular_ReplacedBySymlinkOrFifoBeforeOpen_Preserved()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-out-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var dir = Path.Combine(root, tenant.ToString("D"));
+            Directory.CreateDirectory(dir);
+            var secret = Path.Combine(outside, "secret.txt");
+            await File.WriteAllTextAsync(secret, "outside-secret");
+            var linkPath = Path.Combine(dir, "victim.txt");
+            File.CreateSymbolicLink(linkPath, secret);
+            Assert.Equal(DocumentDeleteOutcome.NotRegular, await storage.DeleteRegularFileAsync($"{tenant:D}/victim.txt"));
+            Assert.Equal("outside-secret", await File.ReadAllTextAsync(secret));
+            Assert.True(new FileInfo(linkPath).LinkTarget is not null);
+
+            var fifoPath = Path.Combine(dir, "fifo-victim.txt");
+            MkFifo(fifoPath);
+            var fifoTask = Task.Run(async () => await storage.DeleteRegularFileAsync($"{tenant:D}/fifo-victim.txt"));
+            var winner = await Task.WhenAny(fifoTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(winner == fifoTask, "DeleteRegularFileAsync blocked on a FIFO");
+            Assert.Equal(DocumentDeleteOutcome.NotRegular, await fifoTask);
+            Assert.True(File.Exists(fifoPath));
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task DeleteRegular_SwappedAfterOpenBeforeRename_IdentityMismatchRestoresOriginal()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-out-" + Guid.NewGuid().ToString("N"))).FullName;
+        var trashSeen = (string?)null;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var saved = await storage.SaveAsync(tenant, new MemoryStream("candidate"u8.ToArray()), "cand.txt");
+            var secret = Path.Combine(outside, "secret.txt");
+            await File.WriteAllTextAsync(secret, "outside-secret");
+            var fullPath = Path.Combine(root, saved.Replace('/', Path.DirectorySeparatorChar));
+            LocalDocumentStorage.BeforeRenameForTests = (fileName, trashName) =>
+            {
+                trashSeen = trashName;
+                File.Delete(fullPath);
+                File.CreateSymbolicLink(fullPath, secret);
+                return Task.CompletedTask;
+            };
+            var outcome = await storage.DeleteRegularFileAsync(saved);
+            Assert.Equal(DocumentDeleteOutcome.NotRegular, outcome);
+            // Restoration put the (swapped-in) symlink back under its original name; target intact.
+            Assert.True(new FileInfo(fullPath).LinkTarget is not null);
+            Assert.Equal("outside-secret", await File.ReadAllTextAsync(secret));
+            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(fullPath)!, ".del-*"));
+        }
+        finally
+        {
+            LocalDocumentStorage.BeforeRenameForTests = null;
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task DeleteRegular_RestorationBlocked_TrashPreservedForOperator()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-out-" + Guid.NewGuid().ToString("N"))).FullName;
+        string? trashSeen = null;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var saved = await storage.SaveAsync(tenant, new MemoryStream("candidate"u8.ToArray()), "cand.txt");
+            var secret = Path.Combine(outside, "secret.txt");
+            await File.WriteAllTextAsync(secret, "outside-secret");
+            var fullPath = Path.Combine(root, saved.Replace('/', Path.DirectorySeparatorChar));
+            LocalDocumentStorage.BeforeRenameForTests = (fileName, trashName) =>
+            {
+                trashSeen = trashName;
+                File.Delete(fullPath);
+                File.CreateSymbolicLink(fullPath, secret);
+                return Task.CompletedTask;
+            };
+            LocalDocumentStorage.BeforeRestoreForTests = (fileName, trashName) =>
+            {
+                File.WriteAllText(fullPath, "occupier"); // original name now occupied: restore must not overwrite
+                return Task.CompletedTask;
+            };
+            var outcome = await storage.DeleteRegularFileAsync(saved);
+            Assert.Equal(DocumentDeleteOutcome.NotRegular, outcome);
+            Assert.Equal("occupier", await File.ReadAllTextAsync(fullPath)); // occupier untouched
+            Assert.Equal("outside-secret", await File.ReadAllTextAsync(secret));
+            Assert.NotNull(trashSeen);
+            Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(fullPath)!, trashSeen!))); // residual preserved for operator
+        }
+        finally
+        {
+            LocalDocumentStorage.BeforeRenameForTests = null;
+            LocalDocumentStorage.BeforeRestoreForTests = null;
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task DeleteRegular_TrashCollisionAndUnlinkFailure_FailSafely()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var saved = await storage.SaveAsync(tenant, new MemoryStream("candidate"u8.ToArray()), "cand.txt");
+            var fullPath = Path.Combine(root, saved.Replace('/', Path.DirectorySeparatorChar));
+            var dirPath = Path.GetDirectoryName(fullPath)!;
+            string? trashSeen = null;
+            LocalDocumentStorage.BeforeRenameForTests = (fileName, trashName) =>
+            {
+                trashSeen = trashName;
+                File.WriteAllText(Path.Combine(dirPath, trashName), "collision"); // pre-create trash destination
+                return Task.CompletedTask;
+            };
+            await Assert.ThrowsAsync<IOException>(async () => await storage.DeleteRegularFileAsync(saved));
+            Assert.Equal("candidate", await ReadAllTextAsync(storage, saved)); // original untouched
+            Assert.Equal("collision", await File.ReadAllTextAsync(Path.Combine(dirPath, trashSeen!)));
+            LocalDocumentStorage.BeforeRenameForTests = null;
+
+            // Unlink failure: replace renamed trash object with a directory before unlink.
+            LocalDocumentStorage.BeforeUnlinkForTests = (fileName, trash) =>
+            {
+                var trashPath = Path.Combine(dirPath, trash);
+                File.Delete(trashPath);
+                Directory.CreateDirectory(trashPath);
+                return Task.CompletedTask;
+            };
+            await Assert.ThrowsAsync<IOException>(async () => await storage.DeleteRegularFileAsync(saved));
+            Assert.False(File.Exists(fullPath)); // candidate was renamed away; directory residual remains visible
+            Assert.True(Directory.Exists(Path.Combine(dirPath, trashSeen!)) || Directory.EnumerateDirectories(dirPath).Any());
+        }
+        finally
+        {
+            LocalDocumentStorage.BeforeRenameForTests = null;
+            LocalDocumentStorage.BeforeUnlinkForTests = null;
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task DeleteRegular_MissingAndCancelled_Cases()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            Assert.Equal(DocumentDeleteOutcome.Missing, await storage.DeleteRegularFileAsync($"{tenant:D}/nope.txt"));
+            var saved = await storage.SaveAsync(tenant, new MemoryStream("keep"u8.ToArray()), "keep.txt");
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await storage.DeleteRegularFileAsync(saved, cts.Token));
+            Assert.Equal("keep", await ReadAllTextAsync(storage, saved));
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
+
+    [Fact]
+    public async Task Storage_ConcurrentRootAndNestedDeletes_AllSucceedSafely()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var storage = StorageFor(root);
+            var tenant = Guid.NewGuid();
+            var savedPaths = new List<string>();
+            for (var i = 0; i < 10; i++)
+            {
+                savedPaths.Add(await storage.SaveAsync(tenant, new MemoryStream(System.Text.Encoding.UTF8.GetBytes($"nested-{i}")), $"n{i}.txt"));
+                await File.WriteAllTextAsync(Path.Combine(root, $"root{i}.txt"), $"root-{i}");
+            }
+            var deletes = savedPaths.Select(p => storage.DeleteRegularFileAsync(p))
+                .Concat(Enumerable.Range(0, 10).Select(i => storage.DeleteRegularFileAsync($"root{i}.txt"))).ToList();
+            var outcomes = await Task.WhenAll(deletes);
+            Assert.All(outcomes, o => Assert.Equal(DocumentDeleteOutcome.Deleted, o));
+            Assert.Empty(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+            var after = await storage.SaveAsync(tenant, new MemoryStream("still-works"u8.ToArray()), "after.txt");
+            Assert.Equal("still-works", await ReadAllTextAsync(storage, after));
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
+    }
 }

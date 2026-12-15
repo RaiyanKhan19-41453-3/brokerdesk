@@ -74,6 +74,12 @@ public sealed class DocumentStorageOptions
  /// </summary>
 public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> options) : IDocumentStorage
 {
+    /// <summary>Deterministic race-injection seams for adversarial deletion tests (internal,
+    /// set only by tests; null in production). Hooks receive (originalName, trashName).</summary>
+    internal static Func<string, string, Task>? BeforeRenameForTests;
+    internal static Func<string, string, Task>? BeforeRestoreForTests;
+    internal static Func<string, string, Task>? BeforeUnlinkForTests;
+
     private const int AT_FDCWD = -100;
     private const int O_RDONLY = 0;
     private const int O_WRONLY = 1;
@@ -116,6 +122,19 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private static extern int unlinkat(int dirfd, string pathname, int flags);
     [DllImport("libc", SetLastError = true)]
     private static extern int close(int fd);
+    [DllImport("libc", SetLastError = true)]
+    private static extern int dup(int oldfd);
+
+    /// <summary>Duplicates a descriptor so traversal helpers ALWAYS return a caller-owned fd,
+    /// even for an empty segment chain (where the naive implementation returned the caller's
+    /// startFd itself — closing both then double-closed the same descriptor, a Round-44 find).</summary>
+    private static int DupOrThrow(int fd)
+    {
+        var dupFd = dup(fd);
+        if (dupFd < 0)
+            throw new IOException($"dup() failed (errno {Marshal.GetLastWin32Error()}).", new Win32Exception(Marshal.GetLastWin32Error()));
+        return dupFd;
+    }
     [DllImport("libc", SetLastError = true)]
     private static extern int fsync(int fd);
 
@@ -217,12 +236,18 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     /// <summary>lstat-equivalent via fstatat(AT_SYMLINK_NOFOLLOW): mode + mtime of the entry
     /// itself (never its target). Returns false if the entry cannot be stat'ed.</summary>
-    private static bool TryStatEntry(int dirFd, string name, out uint mode, out DateTime lastWriteUtc)
+    private static int SizeOffset => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 40 : 48;
+
+    /// <summary>Single fstatat observation (mode, size, mtime) of one entry — classification and
+    /// metadata come from the SAME no-follow stat, never a second path-based lookup that could
+    /// follow a swapped-in symlink (Round 44).</summary>
+    private static bool TryStatEntry(int dirFd, string name, out uint mode, out long size, out DateTime lastWriteUtc)
     {
         var buf = new byte[144];
-        mode = 0; lastWriteUtc = DateTime.UnixEpoch;
+        mode = 0; size = 0; lastWriteUtc = DateTime.UnixEpoch;
         if (fstatat(dirFd, name, buf, 0x100) != 0) return false; // AT_SYMLINK_NOFOLLOW
         mode = BitConverter.ToUInt32(buf, ModeOffset);
+        size = BitConverter.ToInt64(buf, SizeOffset);
         var sec = BitConverter.ToInt64(buf, MtimeOffset);
         try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime; } catch { /* out-of-range timestamps clamp to epoch */ }
         return true;
@@ -251,8 +276,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     /// being followed. Caller owns and must close the returned fd.</summary>
     private static int OpenOrCreateDirectoryFd(int startFd, IEnumerable<string> segments)
     {
-        var current = startFd;
-        var ownsCurrent = false;
+        var current = DupOrThrow(startFd);
+        var ownsCurrent = true;
         try
         {
             foreach (var segment in segments)
@@ -370,7 +395,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     /// trash name in the tiny window after rename is outside the defended threat model;
     /// see report §53.)
     /// </summary>
-    public Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default)
+    public async Task<DocumentDeleteOutcome> DeleteRegularFileAsync(string storagePath, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var segments = SplitAndValidate(storagePath);
@@ -379,28 +404,30 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         {
             int dirFd;
             try { dirFd = OpenOrCreateDirectoryFdReadOnly(rootFd, segments[..^1]); }
-            catch (FileNotFoundException) { return Task.FromResult(DocumentDeleteOutcome.Missing); }
+            catch (FileNotFoundException) { return DocumentDeleteOutcome.Missing; }
             try
             {
                 var fileName = segments[^1];
                 int fd;
                 try { fd = OpenBeneath(dirFd, fileName, O_RDONLY | O_CLOEXEC); }
-                catch (FileNotFoundException) { return Task.FromResult(DocumentDeleteOutcome.Missing); }
+                catch (FileNotFoundException) { return DocumentDeleteOutcome.Missing; }
+                catch (InvalidOperationException) { return DocumentDeleteOutcome.NotRegular; } // symlink/special/containment refusal at open: preserve, never delete
                 try
                 {
                     if (!IsRegularFileFd(fd))
-                        return Task.FromResult(DocumentDeleteOutcome.NotRegular);
+                        return DocumentDeleteOutcome.NotRegular;
                     var before = new byte[144];
                     if (fstat(fd, before) != 0)
                         throw new IOException("fstat of deletion candidate failed.", new Win32Exception(Marshal.GetLastWin32Error()));
                     var devBefore = BitConverter.ToUInt64(before, 0);
                     var inoBefore = BitConverter.ToUInt64(before, 8);
                     var trashName = ".del-" + Guid.NewGuid().ToString("N");
+                    if (BeforeRenameForTests is not null) await BeforeRenameForTests(fileName, trashName);
                     if (!TryRenameNoReplace(dirFd, fileName, trashName))
                         throw new IOException("Renaming deletion candidate to trash name failed (destination exists).");
                     try
                     {
-                        var renamedOk = TryStatEntry(dirFd, trashName, out var mode, out _)
+                        var renamedOk = TryStatEntry(dirFd, trashName, out var mode, out _, out _)
                             && (mode & 0xF000) == 0x8000;
                         var after = new byte[144];
                         var identityOk = renamedOk && fstatat(dirFd, trashName, after, 0x100) == 0
@@ -409,17 +436,19 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                         if (!identityOk)
                         {
                             // Object was swapped between open and rename: put it back, delete nothing.
+                            if (BeforeRestoreForTests is not null) await BeforeRestoreForTests(fileName, trashName);
                             _ = TryRenameNoReplace(dirFd, trashName, fileName);
-                            return Task.FromResult(DocumentDeleteOutcome.NotRegular);
+                            return DocumentDeleteOutcome.NotRegular;
                         }
+                        if (BeforeUnlinkForTests is not null) await BeforeUnlinkForTests(fileName, trashName);
                         if (unlinkat(dirFd, trashName, 0) < 0)
                         {
                             var errno = Marshal.GetLastWin32Error();
-                            if (errno == 2) return Task.FromResult(DocumentDeleteOutcome.Missing);
+                            if (errno == 2) return DocumentDeleteOutcome.Missing;
                             throw new IOException($"Deleting stored document failed (errno {errno}).", new Win32Exception(errno));
                         }
                         FsyncDirectory(dirFd);
-                        return Task.FromResult(DocumentDeleteOutcome.Deleted);
+                        return DocumentDeleteOutcome.Deleted;
                     }
                     catch (InvalidOperationException)
                     {
@@ -464,7 +493,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                     try
                     {
                         var name = Path.GetFileName(path);
-                        if (!TryStatEntry(dirFd, name, out var mode, out var mtimeUtc))
+                        if (!TryStatEntry(dirFd, name, out var mode, out var statSize, out var mtimeUtc))
                         {
                             inspectionFailures++; // vanished or unstat-able mid-enumeration: retained, never a candidate
                             continue;
@@ -477,12 +506,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                             _ => StoredEntryKind.Special
                         };
                         var isSymlink = kind == StoredEntryKind.Symlink;
-                        var length = 0L;
-                        if (kind == StoredEntryKind.RegularFile)
-                        {
-                            var info = new FileInfo(path);
-                            length = info.Length; // may throw if vanished between stat and here -> inspection failure below
-                        }
+                        var length = kind == StoredEntryKind.RegularFile ? statSize : 0L;
                         entries.Add(new StoredFileEntry(
                             $"{tenantSegment}/{name}", length, mtimeUtc, isSymlink, kind == StoredEntryKind.RegularFile, kind));
                     }
@@ -553,8 +577,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     /// a missing component yields FileNotFoundException from OpenBeneath.</summary>
     private static int OpenOrCreateDirectoryFdReadOnly(int startFd, string[] segments)
     {
-        var current = startFd;
-        var ownsCurrent = false;
+        var current = DupOrThrow(startFd);
+        var ownsCurrent = true;
         try
         {
             foreach (var segment in segments)
