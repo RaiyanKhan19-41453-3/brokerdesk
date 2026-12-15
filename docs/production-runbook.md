@@ -205,6 +205,13 @@ DocumentScanner__TimeoutSeconds=60
 # clamdscan exit codes map directly: 0 clean, 1 infected, 2 error -> unavailable.
 ```
 
+Startup validation: with scanning enabled the app refuses to start if the command is unset,
+the executable does not exist, or the timeout is outside 1–300s (fix the config; runtime also
+fails closed per-upload). The command is an executable **path only** — invoked directly with no
+shell and no arguments; document bytes arrive on stdin. Scanner stdout/stderr are drained with a
+bounded diagnostic prefix (contents are never logged). Caller cancellation propagates as
+cancellation (no file is stored); scanner timeouts kill the process tree and reject fail-closed.
+
 Verify after enabling: upload a known-clean PDF (accepted) and a file containing the EICAR test
 string if your scanner detects it, or a stub script that always exits 1 (rejected, and confirm
 no file appears under the documents volume). Scanner outages are logged as warnings

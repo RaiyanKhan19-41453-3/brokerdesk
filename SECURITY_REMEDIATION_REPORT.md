@@ -871,6 +871,30 @@ Backup/restore chain re-verified end-to-end this round via the existing suites +
 - Local (Docker): unit 19 ✅ · integration/regression 188 ✅ · E2E 5 ✅ — **212 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings** (one xUnit1031 test-code warning introduced and fixed during development, verified absent in final builds).
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 45. Round-35 addendum — scanner process lifecycle hardened; storage symlink containment added
+
+Baseline verified: HEAD `759373c2309bc0df41efbd3a3999145b01969935` = remote `main`, clean tree.
+
+### 45.1 Defects found and fixed
+1. **Scanner pipe deadlock (P2):** `ExternalCommandDocumentScanner` redirected stdout/stderr but never drained them. A scanner emitting more than a pipe buffer (~64KB) with output blocks until timeout — clean or infected files could be rejected as Unavailable purely from verbose output, and a hostile/verbose scanner binary could stall uploads to the timeout every time. Fix: both streams are drained concurrently from process start through a bounded reader (first 8KB retained as internal diagnostic detail, remainder drained and discarded; document contents are never logged). Deterministic tests with fake executables emitting 2MB stdout (exit 0 → Clean, elapsed-bounded), 2MB stderr (exit 2 → Unavailable), and interleaved both-stream output (exit 1 → Infected) all complete promptly.
+2. **Cancellation conflation (P2):** every `OperationCanceledException` became `Unavailable`, including caller/request cancellation — a cancelled upload could be misreported as a scanner rejection (and, in the disabled-scanner path, cancellation was not even observed). Fix: caller-token cancellation is checked up front and rethrown after process-tree kill and drain completion (drains are always awaited before disposal — no unobserved background tasks); only the scanner's own timeout produces `Unavailable`. Tests prove: caller cancellation propagates as `OperationCanceledException` with the process verifiably dead (pid-file + process-gone poll) and an upload cancelled mid-scan stores **nothing** (no metadata row, no file); scanner timeout returns Unavailable with the process tree killed (pid-verified); ordinary scanner failures still fail closed.
+3. **Enabled-but-misconfigured scanning failed only per-upload (P3):** startup now validates enabled scanner configuration (command required, executable must exist, timeout 1–300s) with actionable `DocumentScanner` errors. The executable-path-only, no-shell, no-user-arguments contract is unchanged and documented; runtime remains fail-closed regardless.
+4. **Storage symlink escape (P3):** `LocalDocumentStorage` containment was purely lexical (`GetFullPath` does not resolve links), so a symlink planted inside the documents root (file or tenant directory) pointing outside would escape it on read/save. Containment now canonicalises the existing prefix (resolving final link targets for files/dirs) and re-checks against the canonical root. Tests: symlinked file read rejected, symlinked tenant-dir save rejected with nothing written outside. (Threat model noted: planting a link requires write access to the volume or DB tampering — defence in depth, not a remotely exploitable path found.)
+5. **Container privileges (P3):** prod compose web now drops all capabilities and sets `no-new-privileges` (verified by the E2E drill against the hardened compose). Postgres is intentionally exempt (its entrypoint drops privileges itself and needs setuid/setgid).
+
+### 45.2 Lifecycle re-audit (no further change justified)
+Upload cancellation between scan/storage/metadata: scan-time cancellation stores nothing (new test); post-storage DB failure still deletes the blob (existing catch path); metadata pointing at a missing file surfaces as a download 500 with audit-first semantics (Round 26/29 evidence) rather than silent success. No document replacement/deletion endpoint exists (documents are immutable once stored — retention is by design, noted here rather than silently assumed). Backup/restore, proxy, health, and background-job behaviours were re-inspected in this round's sweep with no new defect demonstrated; prior evidence stands.
+
+### 45.3 Evidence
+- Implementation commit `5b16e4c5da58d8d4b1a8e288ff4a8c1b94e41104` ↔ workflow **49489463916 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 196 ✅ · E2E 5 ✅ — **220 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; production image build/smoke + E2E recovery drill green in CI and locally after the compose capability change.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 35)
+A scanner that exits early without consuming stdin can turn a would-be Infected verdict into Unavailable (still fail-closed rejection — safe direction, noted). Operator-supplied scanner binaries remain entirely operator-owned (including their sandboxing); disabled scanning remains an explicit operator risk decision. Prior limitations (§§25–34) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 34)
 Real malware scanning exists only when an operator supplies a scanner command and enables it (§44.1) — until then uploads are unscanned by documented operator choice. Backup encryption at rest and off-host replication remain operator responsibilities (integrity is cryptographic via manifest checksums, but confidentiality of backup contents depends on storage protection). Prior limitations (§§25–33) stand. **Verdict remains: Accepted with limitations (controlled staging).**
 
