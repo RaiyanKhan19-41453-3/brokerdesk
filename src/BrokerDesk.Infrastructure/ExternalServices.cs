@@ -1,5 +1,8 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Net.Mail;
 using BrokerDesk.Application;
 using Microsoft.Extensions.Logging;
@@ -53,74 +56,222 @@ public sealed class DocumentStorageOptions
 /// Filesystem document storage on a Docker volume, outside the web root. The IDocumentStorage
 /// boundary allows swapping this for S3/MinIO later without touching business services.
 /// </summary>
+/// <summary>
+/// Filesystem document storage with kernel-enforced containment (Round 36).
+///
+/// All opens go through <c>openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)</c>
+/// relative to a directory fd for the storage root, and directory creation uses <c>mkdirat</c> per
+/// component. The kernel re-validates the entire resolution at open time, so intermediate or
+/// nested symlinks (whether pre-existing, dangling, or swapped in concurrently) cannot redirect
+/// a read/write/delete outside the root — there is no check-then-open race to exploit. Symlinks
+/// below the root are rejected outright (this layout never creates legitimate links); the root
+/// path itself may be a symlink (operator mount choice) and is opened once per operation.
+///
+/// Platform boundary: Linux (containers) with openat2 support (kernel ≥ 5.11). On any other
+/// platform/syscall absence the storage fails closed with PlatformNotSupportedException rather
+/// than degrading to lexical-only checks. Lexical validation (.. segments, rooted paths) is kept
+/// as a cheap first gate.
+ /// </summary>
 public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> options) : IDocumentStorage
 {
-    /// <summary>Canonical containment check with a directory-separator boundary (a naive string-prefix check would let "/data/documents-evil" pass for root "/data/documents").
-    /// Also resolves symlinks in the existing portion of the path (Round 35): a symlink planted
-    /// inside the root (file or tenant directory) that points outside canonicalizes outside the
-    /// canonical root and is rejected, so writes/reads can never escape the storage root through
-    /// a link. The non-existent suffix is appended after canonicalization of its existing parent.</summary>
-    private string ResolveUnderRoot(string relativePath)
+    private const int AT_FDCWD = -100;
+    private const int O_RDONLY = 0;
+    private const int O_WRONLY = 1;
+    private const int O_CREAT = 64;
+    private const int O_TRUNC = 512;
+    private const int O_CLOEXEC = 524288;
+    private const int O_DIRECTORY = 65536;
+    private const ulong ResolveBeneathNoSymlinksNoMagic = 0x08 | 0x04 | 0x02; // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
+
+    // NOTE: no openat2 wrapper symbol is imported directly; we invoke the raw syscall (437 on
+    // x86_64 and aarch64) through libc's syscall() — available on every glibc Linux.
+    [DllImport("libc", SetLastError = true)]
+    private static extern long syscall(long number, int dirfd, byte[] path, ref OpenHow how, ulong size);
+
+    private static readonly long Openat2SyscallNumber = RuntimeInformation.ProcessArchitecture switch
     {
-        var root = Canonicalize(Path.GetFullPath(options.Value.RootPath));
-        var rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
-        var fullPath = Path.GetFullPath(Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar)));
-        var canonical = Canonicalize(fullPath);
-        if (!canonical.StartsWith(rootWithSeparator, StringComparison.Ordinal))
-            throw new InvalidOperationException("Invalid storage path.");
-        return canonical;
+        Architecture.X64 => 437,
+        Architecture.Arm64 => 437,
+        var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat2 on x86_64/aarch64 (this host: {arch}); refusing fallback to lexical-only checks.")
+    };
+
+    private static int Openat2Beneath(int dirFd, string relativePath, int flags, uint mode)
+    {
+        var how = new OpenHow { Flags = (ulong)flags, Mode = mode, Resolve = ResolveBeneathNoSymlinksNoMagic };
+        var pathBytes = new byte[System.Text.Encoding.UTF8.GetByteCount(relativePath) + 1];
+        System.Text.Encoding.UTF8.GetBytes(relativePath, pathBytes);
+        pathBytes[^1] = 0;
+        var fd = syscall(Openat2SyscallNumber, dirFd, pathBytes, ref how, (ulong)Marshal.SizeOf<OpenHow>());
+        return fd > int.MaxValue ? -1 : (int)fd;
+    }
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
+    private static extern int open(string pathname, int flags);
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
+    private static extern int mkdirat(int dirfd, string pathname, uint mode);
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
+    private static extern int unlinkat(int dirfd, string pathname, int flags);
+    [DllImport("libc", SetLastError = true)]
+    private static extern int close(int fd);
+
+    private static void EnsureLinuxOpenat2()
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            throw new PlatformNotSupportedException("LocalDocumentStorage requires Linux openat2 containment (production containers are Linux); refusing fallback to lexical-only checks.");
     }
 
-    /// <summary>Resolves symlinks in the existing prefix of <paramref name="path"/> (file or
-    /// directory), preserving any not-yet-existing suffix verbatim.</summary>
-    private static string Canonicalize(string path)
+    private int OpenRootFd()
     {
-        var existing = path;
-        var suffix = string.Empty;
-        while (!File.Exists(existing) && !Directory.Exists(existing))
+        EnsureLinuxOpenat2();
+        Directory.CreateDirectory(options.Value.RootPath);
+        var fd = open(options.Value.RootPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0)
+            throw new IOException($"Cannot open document storage root '{options.Value.RootPath}'.", new Win32Exception(Marshal.GetLastWin32Error()));
+        return fd;
+    }
+
+    /// <summary>Lexical first gate: stored paths are always relative, forward-slash separated,
+    /// and contain no "." or ".." segments. Kernel containment (below) is the real guarantee;
+    /// this keeps obviously-malformed metadata out early.</summary>
+    private static string[] SplitAndValidate(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+            throw new InvalidOperationException("Invalid storage path.");
+        var segments = relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0 || segments.Any(seg => seg is "." or ".."))
+            throw new InvalidOperationException("Invalid storage path.");
+        return segments;
+    }
+
+    private static int OpenBeneath(int dirFd, string relative, int flags, uint mode = 0)
+    {
+        var fd = Openat2Beneath(dirFd, relative, flags, mode);
+        if (fd < 0)
         {
-            var parent = Path.GetDirectoryName(existing);
-            if (string.IsNullOrEmpty(parent) || parent == existing) break;
-            suffix = existing[parent.Length..] + suffix;
-            existing = parent;
+            var errno = Marshal.GetLastWin32Error();
+            // EXDEV (18, escaped beneath), ELOOP (40, symlink), ENOTDIR (20), EINVAL (22): containment/format refusal.
+            if (errno is 18 or 40 or 20 or 22 or 36 /*ENAMETOOLONG*/)
+                throw new InvalidOperationException("Invalid storage path.");
+            if (errno == 2) // ENOENT
+                throw new FileNotFoundException("Stored document was not found.", relative);
+            throw new IOException($"Opening stored document failed (errno {errno}).", new Win32Exception(errno));
         }
-        string resolved;
-        FileSystemInfo? info = Directory.Exists(existing) ? new DirectoryInfo(existing) : File.Exists(existing) ? new FileInfo(existing) : null;
-        var linkTarget = info?.ResolveLinkTarget(returnFinalTarget: true);
-        resolved = linkTarget?.FullName ?? existing;
-        return resolved + suffix;
+        return fd;
+    }
+
+    /// <summary>Creates (0755) and opens each directory component beneath <paramref name="startFd"/>
+    /// via mkdirat + openat2(no-symlinks): a pre-planted symlink component fails ELOOP instead of
+    /// being followed. Caller owns and must close the returned fd.</summary>
+    private static int OpenOrCreateDirectoryFd(int startFd, IEnumerable<string> segments)
+    {
+        var current = startFd;
+        var ownsCurrent = false;
+        try
+        {
+            foreach (var segment in segments)
+            {
+                // EEXIST is fine (concurrent creator); any other mkdirat failure surfaces on open below.
+                _ = mkdirat(current, segment, 493); // 0755
+                var next = OpenBeneath(current, segment, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (ownsCurrent) close(current);
+                current = next;
+                ownsCurrent = true;
+            }
+            ownsCurrent = false; // ownership transferred to caller
+            return current;
+        }
+        finally
+        {
+            if (ownsCurrent) close(current);
+        }
     }
 
     public async Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default)
     {
         var safeName = Path.GetFileName(fileName);
         if (string.IsNullOrWhiteSpace(safeName)) safeName = "document.bin";
-        var relative = Path.Combine(tenantId.ToString("D"), $"{Guid.NewGuid():N}-{safeName}");
-        var fullPath = ResolveUnderRoot(relative);
-        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-        await using var file = File.Create(fullPath);
-        await content.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
-        return relative.Replace('\\', '/');
+        var tenantSegment = tenantId.ToString("D");
+        var rootFd = OpenRootFd();
+        try
+        {
+            var dirFd = OpenOrCreateDirectoryFd(rootFd, [tenantSegment]);
+            try
+            {
+                var fd = OpenBeneath(dirFd, safeName, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420); // 0644
+                using (var file = new FileStream(new SafeFileHandle(fd, ownsHandle: true), FileAccess.Write))
+                {
+                    await content.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally { close(dirFd); }
+        }
+        finally { close(rootFd); }
+        return $"{tenantSegment}/{safeName}";
     }
 
     public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default)
     {
-        var fullPath = ResolveUnderRoot(storagePath);
-        if (!File.Exists(fullPath))
-            throw new FileNotFoundException("Stored document was not found.", storagePath);
-        Stream stream = File.OpenRead(fullPath);
-        return Task.FromResult(stream);
+        var segments = SplitAndValidate(storagePath);
+        var rootFd = OpenRootFd();
+        try
+        {
+            var fd = OpenBeneath(rootFd, string.Join("/", segments), O_RDONLY | O_CLOEXEC);
+            return Task.FromResult<Stream>(new FileStream(new SafeFileHandle(fd, ownsHandle: true), FileAccess.Read));
+        }
+        finally { close(rootFd); }
     }
 
     public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
     {
-        var fullPath = ResolveUnderRoot(storagePath);
-        if (File.Exists(fullPath))
-            File.Delete(fullPath);
+        var segments = SplitAndValidate(storagePath);
+        var rootFd = OpenRootFd();
+        try
+        {
+            var dirFd = OpenOrCreateDirectoryFdReadOnly(rootFd, segments[..^1]);
+            try
+            {
+                if (unlinkat(dirFd, segments[^1], 0) < 0)
+                {
+                    var errno = Marshal.GetLastWin32Error();
+                    // ENOENT (already gone) and ENOTDIR (parent component not a directory) are no-ops,
+                    // matching best-effort legacy semantics; containment refusals (EXDEV/ELOOP from the
+                    // directory open) already threw above.
+                    if (errno is 2 or 20) return Task.CompletedTask;
+                    throw new IOException($"Deleting stored document failed (errno {errno}).", new Win32Exception(errno));
+                }
+            }
+            finally { close(dirFd); }
+        }
+        finally { close(rootFd); }
         return Task.CompletedTask;
     }
-}
 
+    /// <summary>Opens an existing directory chain beneath the root without creating anything;
+    /// a missing component yields FileNotFoundException from OpenBeneath.</summary>
+    private static int OpenOrCreateDirectoryFdReadOnly(int startFd, string[] segments)
+    {
+        var current = startFd;
+        var ownsCurrent = false;
+        try
+        {
+            foreach (var segment in segments)
+            {
+                var next = OpenBeneath(current, segment, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (ownsCurrent) close(current);
+                current = next;
+                ownsCurrent = true;
+            }
+            ownsCurrent = false;
+            return current;
+        }
+        finally
+        {
+            if (ownsCurrent) close(current);
+        }
+    }
+}
 
 public sealed class DocumentScannerOptions
 {

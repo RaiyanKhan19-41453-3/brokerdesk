@@ -133,11 +133,54 @@ if (builder.Configuration.GetValue<bool>("DocumentScanner:Enabled"))
     var scannerCommand = builder.Configuration["DocumentScanner:Command"];
     if (string.IsNullOrWhiteSpace(scannerCommand))
         throw new InvalidOperationException("DocumentScanner:Enabled is true but DocumentScanner:Command is not configured. Set it to the scanner executable path (see runbook §6.1).");
+    if (Directory.Exists(scannerCommand))
+        throw new InvalidOperationException($"DocumentScanner:Command '{scannerCommand}' is a directory, not an executable file. Point it at the scanner binary itself (see runbook §6.1).");
     if (!File.Exists(scannerCommand))
         throw new InvalidOperationException($"DocumentScanner:Command executable not found: '{scannerCommand}'. Mount/provide the scanner binary in the container or disable scanning explicitly.");
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+    {
+        var mode = File.GetUnixFileMode(scannerCommand);
+        if ((mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0)
+            throw new InvalidOperationException($"DocumentScanner:Command '{scannerCommand}' exists but is not executable (permission bits {Convert.ToString((int)mode, 8)}). Grant execute permission (chmod +x) or fix the mount.");
+        // Format sniff: ELF binary or #! script. Anything else cannot exec on this platform
+        // (e.g. a Windows PE binary or a stray text file) — fail fast instead of per-upload.
+        var header = new byte[4];
+        using (var fs = File.OpenRead(scannerCommand))
+            _ = fs.Read(header, 0, header.Length);
+        var isElf = header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F';
+        var isScript = header[0] == (byte)'#' && header[1] == (byte)'!';
+        if (!isElf && !isScript)
+            throw new InvalidOperationException($"DocumentScanner:Command '{scannerCommand}' is not a recognized executable format (expected an ELF binary or a #! script for this platform).");
+    }
     var scannerTimeout = builder.Configuration.GetValue<int>("DocumentScanner:TimeoutSeconds", 30);
     if (scannerTimeout is < 1 or > 300)
         throw new InvalidOperationException($"DocumentScanner:TimeoutSeconds must be between 1 and 300 (configured: {scannerTimeout}).");
+    // Bounded launch probe with EMPTY stdin (no document content): proves exec actually works
+    // (permission/format/architecture at execve level) without invoking the scanner on payloads.
+    // Any exit code is acceptable — verdicts matter only per-upload; failure to START is not.
+    try
+    {
+        var probeInfo = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = scannerCommand,
+            RedirectStandardInput = true,
+            UseShellExecute = false
+        };
+        using var probe = System.Diagnostics.Process.Start(probeInfo)
+            ?? throw new InvalidOperationException("scanner probe process did not start");
+        probe.StandardInput.Close();
+        var probeBudget = TimeSpan.FromSeconds(Math.Min(scannerTimeout, 30));
+        if (!probe.WaitForExit((int)probeBudget.TotalMilliseconds))
+        {
+            try { probe.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            throw new InvalidOperationException($"DocumentScanner:Command '{scannerCommand}' did not respond to the startup availability probe within {probeBudget.TotalSeconds:0}s (empty stdin). Check the scanner binary and its configuration.");
+        }
+    }
+    catch (InvalidOperationException) { throw; }
+    catch (Exception ex)
+    {
+        throw new InvalidOperationException($"DocumentScanner:Command '{scannerCommand}' cannot be started ({ex.Message}). Check executable format, architecture, and permissions (see runbook §6.1).", ex);
+    }
 }
 builder.Services.Configure<Microsoft.AspNetCore.Antiforgery.AntiforgeryOptions>(o =>
 {

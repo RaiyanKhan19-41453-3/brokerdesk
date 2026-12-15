@@ -1010,4 +1010,60 @@ public class ProductionHardeningTests
         var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
         Assert.Contains("TimeoutSeconds", ex.ToString());
     }
+
+    [Fact]
+    public void ScannerEnabled_NonExecutableFile_FailsFastAtStartup()
+    {
+        var filePath = Path.Combine(Path.GetTempPath(), "bd-noscan-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(filePath, "#!/bin/sh\nexit 0\n");
+        try
+        {
+            using var factory = new ProdFactory(extra: new()
+            {
+                ["DocumentScanner:Enabled"] = "true",
+                ["DocumentScanner:Command"] = filePath
+            });
+            var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+            Assert.Contains("not executable", ex.ToString());
+        }
+        finally { File.Delete(filePath); }
+    }
+
+    [Fact]
+    public void ScannerEnabled_DirectoryAsCommand_FailsFastAtStartup()
+    {
+        var dirPath = Path.Combine(Path.GetTempPath(), "bd-scandir-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dirPath);
+        try
+        {
+            using var factory = new ProdFactory(extra: new()
+            {
+                ["DocumentScanner:Enabled"] = "true",
+                ["DocumentScanner:Command"] = dirPath
+            });
+            var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+            Assert.Contains("directory", ex.ToString());
+        }
+        finally { Directory.Delete(dirPath, true); }
+    }
+
+    [Fact]
+    public void ScannerEnabled_InvalidFormat_FailsFastAtStartup()
+    {
+        var filePath = Path.Combine(Path.GetTempPath(), "bd-badfmt-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(filePath, "this is not an executable format");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            using var factory = new ProdFactory(extra: new()
+            {
+                ["DocumentScanner:Enabled"] = "true",
+                ["DocumentScanner:Command"] = filePath
+            });
+            var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+            Assert.Contains("not a recognized executable format", ex.ToString());
+        }
+        finally { File.Delete(filePath); }
+    }
 }

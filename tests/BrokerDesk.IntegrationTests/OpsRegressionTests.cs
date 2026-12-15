@@ -533,4 +533,78 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
             try { Directory.Delete(outside, true); } catch { /* best effort */ }
         }
     }
+
+    [Fact]
+    public async Task Storage_IntermediateAndNestedSymlinks_Rejected_NormalOpsUnaffected()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-out-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "outside-secret");
+            // Intermediate symlink: root/a -> outside; file beneath it must be rejected.
+            Directory.CreateSymbolicLink(Path.Combine(root, "a"), outside);
+            // Nested: root/b -> root/a (chain) also rejected.
+            Directory.CreateSymbolicLink(Path.Combine(root, "b"), Path.Combine(root, "a"));
+            var storage = new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = root }));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("a/secret.txt"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("b/secret.txt"));
+            // Save beneath symlinked dir rejected, nothing written outside.
+            var linkedTenant = Guid.NewGuid();
+            Directory.CreateSymbolicLink(Path.Combine(root, linkedTenant.ToString("D")), outside);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                storage.SaveAsync(linkedTenant, new MemoryStream("x"u8.ToArray()), "evil.txt"));
+            Assert.Empty(Directory.GetFiles(outside, "evil.txt"));
+            // Delete through symlinked dir rejected; outside file intact.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.DeleteAsync("a/secret.txt"));
+            Assert.Equal("outside-secret", await File.ReadAllTextAsync(Path.Combine(outside, "secret.txt")));
+            // Dangling symlink read rejected (no-symlinks policy), missing plain file -> FileNotFound.
+            File.CreateSymbolicLink(Path.Combine(root, "dangling.txt"), Path.Combine(outside, "missing.txt"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("dangling.txt"));
+            await Assert.ThrowsAsync<FileNotFoundException>(() => storage.OpenReadAsync("nope/missing.txt"));
+            // Deleting a symlink itself removes only the link, never the target.
+            File.CreateSymbolicLink(Path.Combine(root, "selflink.txt"), Path.Combine(outside, "secret.txt"));
+            await storage.DeleteAsync("selflink.txt");
+            Assert.False(File.Exists(Path.Combine(root, "selflink.txt")));
+            Assert.Equal("outside-secret", await File.ReadAllTextAsync(Path.Combine(outside, "secret.txt")));
+            // Normal nested operations still work.
+            var tenant = Guid.NewGuid();
+            var saved = await storage.SaveAsync(tenant, new MemoryStream("roundtrip"u8.ToArray()), "ok.txt");
+            await using var stream = await storage.OpenReadAsync(saved);
+            using var ms = new MemoryStream();
+            await stream.CopyToAsync(ms);
+            Assert.Equal("roundtrip", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+            await storage.DeleteAsync(saved);
+            await Assert.ThrowsAsync<FileNotFoundException>(() => storage.OpenReadAsync(saved));
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task ExternalScanner_RuntimeReplacementAndEarlyExit_FailClosed()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-scan-" + Guid.NewGuid().ToString("N")));
+        var script = Path.Combine(dir.FullName, "scanner.sh");
+        File.WriteAllText(script, "#!/bin/sh" + Environment.NewLine + "cat >/dev/null; exit 0" + Environment.NewLine);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var scanner = new ExternalCommandDocumentScanner(
+            Options.Create(new DocumentScannerOptions { Enabled = true, Command = script, TimeoutSeconds = 10 }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
+        var small = System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 x");
+        Assert.Equal(DocumentScanVerdict.Clean, (await scanner.ScanAsync("a.pdf", small)).Verdict);
+        // Runtime replacement with a failing scanner must fail closed, never fall back to Clean.
+        File.WriteAllText(script, "#!/bin/sh" + Environment.NewLine + "cat >/dev/null; exit 2" + Environment.NewLine);
+        Assert.Equal(DocumentScanVerdict.Unavailable, (await scanner.ScanAsync("a.pdf", small)).Verdict);
+        // Scanner exits immediately without reading stdin; large-ish input cannot be accepted.
+        File.WriteAllText(script, "#!/bin/sh" + Environment.NewLine + "exit 1" + Environment.NewLine);
+        var big = new byte[2_000_000];
+        System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 ").CopyTo(big, 0);
+        var early = await scanner.ScanAsync("a.pdf", big);
+        Assert.NotEqual(DocumentScanVerdict.Clean, early.Verdict);
+    }
 }
