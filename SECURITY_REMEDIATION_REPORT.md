@@ -996,6 +996,31 @@ New: 700-candidate batched sweep with exact counts + idempotent second run; canc
 - Local (Docker): unit 19 ✅ · integration/regression 222 ✅ · E2E 5 ✅ — **246 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions from prior rounds unchanged in scope (suites green within the full run); **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 51. Round-41 addendum — special-file safety, per-candidate failure isolation, multi-sweep convergence
+
+Baseline verified: HEAD `fe5280c3e8a68350c04fa0ce39c909dc10f80f4e` = remote `main`, clean tree.
+
+### 51.1 Defects found and fixed
+1. **FIFO/blocking-open hazard (P2):** `ExistsAsync` (and `OpenReadAsync`) opened paths with plain `O_RDONLY` — opening a FIFO for reading blocks until a writer appears. A GUID-named FIFO planted (or swapped in) in a tenant directory would hang reconciliation's existence recheck **while holding the tenant lock**, and hang a download of a tampered/replaced object. Fix: every storage open now includes `O_NONBLOCK`, and regular-file-ness is verified from the opened descriptor (`fstat`, arch-correct `st_mode` offsets) before an entry is treated as a file; `OpenReadAsync` refuses non-regular objects instead of streaming them. `ExistsAsync` semantics are now precise: true only for regular files, false when absent, `InvalidOperationException` for special objects so callers classify rather than misread them as "gone".
+2. **Failure-isolation/accounting gap (P2):** the batch existence recheck sat *outside* the per-file try — one poisonous candidate (special file, containment refusal) would abort the whole sweep instead of being classified. The recheck is now inside the per-file boundary with three distinct outcomes counted separately: deleted (temp/orphan counters), suspicious-skipped (special/non-regular at recheck, incl. replacement-between-phases), and failed deletions (logged with exception, retried next cycle). Caller/shutdown cancellation still propagates immediately and is never counted as a failure. Summary gained `SuspiciousSkipped`; background log line reports duration + all counters.
+3. **Listing classification (P3):** `ListTenantFilesAsync` now records `IsRegularFile` from `fstatat(AT_SYMLINK_NOFOLLOW)` mode bits — FIFOs, sockets, devices, and symlink entries are never deletion candidates (counted `UnknownFilesKept`), directories with GUID names are not listed as files. An initial `UnixFileMode`-based check was wrong (that enum carries no file-type bits — caught by the new tests, replaced with real `fstat` inspection).
+
+### 51.2 Background-worker resilience (verified)
+Per-tenant isolation proven live: with tenant A's documents path replaced by a regular file (ENOTDIR on listing), a full `RunOnceAsync` cycle still reconciled tenant B (orphan deleted) — renewal and reconciliation failures are caught per tenant with tenant context in log lines, and shutdown cancellation now exits the cycle immediately rather than logging an error per remaining tenant. Single-process sequential execution means same-tenant overlap remains impossible in-process; cross-process sweeps serialize on the tenant lock per batch.
+
+### 51.3 Scalability evidence
+A 4,500-orphan tenant converges across bounded sweeps (4,000 deleted in sweep 1 at the 20×200 cap, remainder in sweep 2, zero in sweep 3) with referenced files intact throughout. Honest remaining bound: phase-1 enumeration and the referenced-path query still materialise per-tenant lists (small records/strings); at brokerage scale (thousands of documents/tenant) this is comfortably bounded and measured by the convergence test — cursor streaming remains future work if a tenant ever reaches six-figure document counts, noted in the runbook rather than built speculatively.
+
+### 51.4 Evidence
+- Implementation commit `f5f0bdf73899179c83c95e7861378201e87c5c2b` ↔ workflow **49528180739 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 226 ✅ · E2E 5 ✅ — **250 unique tests**, 0 skipped; **0 compiler warnings** (two CA1416 platform warnings on the new unix-mode calls were guard-fixed and verified absent).
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 41)
+Special entries are preserved, not acted upon — a FIFO/planted symlink in the volume remains an operator-removal task (logged via counts, runbook §13). Enumeration materialisation is the documented scale bound (§51.3). Prior limitations (§§25–40) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 40)
 Phase-1 enumeration still materialises one small record per file (bounded and measured at test scale — 700 candidates trivial; a 1M-file tenant directory would want cursor streaming, noted as future work rather than built speculatively). Per-batch referenced re-reads are O(referenced) per batch — fine at candidate counts encountered in practice, and batches only engage when candidates exist. Lock hold per batch is bounded by 200 unlinks + one storage-path query. Prior limitations (§§25–39) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 

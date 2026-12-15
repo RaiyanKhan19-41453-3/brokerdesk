@@ -246,6 +246,11 @@ shared probe settles in the background (bounded to one operation; stated plainly
 Probe cancellation is host-shutdown-aware. Startup also probes the DataProtection keys path for writability and fails immediately
 with an actionable message if the volume is missing/unwritable or wrongly owned (app UID 1000).
 
+Special filesystem entries (FIFOs, sockets, devices, directories with file-like names) are classified by
+`fstat` mode and **preserved, never deleted and never opened blocking** (all storage opens are
+non-blocking; Round 41). If reconciliation logs `suspiciousSkipped>0`, inspect those names manually —
+they are in the tenant directory but are not regular documents.
+
 Document storage containment is kernel-enforced (Round 36): opens use
 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` relative to the
 storage root — any symlink below the root (file or directory, planted or raced) is rejected
