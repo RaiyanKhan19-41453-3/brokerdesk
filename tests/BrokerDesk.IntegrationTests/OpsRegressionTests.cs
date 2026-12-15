@@ -1655,9 +1655,9 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         try
         {
             var fd4 = File.OpenHandle(dir, FileMode.Open, FileAccess.Read);
-            lines.Add($"managed-File.OpenHandle ok fd={fd4.Fd}"); // not disposed in diag
+            lines.Add($"managed-File.OpenHandle ok fd={fd4.DangerousGetHandle().ToInt32()}"); // not disposed in diag
         }
         catch (Exception ex) { lines.Add($"managed-File.OpenHandle threw {ex.GetType().Name}: {ex.Message}"); }
-        Assert.True(false, string.Join(" | ", lines));
+        Assert.Fail(string.Join(" | ", lines));
     }
 }
