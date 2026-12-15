@@ -1641,7 +1641,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         foreach (var (label, flags) in new[] { ("O_RDONLY", 0), ("+DIR", 0x10000), ("+CLOEXEC", 0x80000), ("+DIR+CLOEXEC", 0x90000), ("+NONBLOCK", 0x800) })
         {
             var how = new DiagHow { Flags = (ulong)flags, Mode = 0, Resolve = 0 };
-            var fd = sdel(openatNr, -100, absBytes, flags, 0);
+            var fd = sdel(openatNr, -100, absBytes, ref how, (ulong)Marshal.SizeOf<DiagHow>());
             lines.Add($"openat-syscall-delegate[{label}] fd={fd} errno={Errno()}");
         }
         foreach (var resolve in new ulong[] { 0, 8, 14 })
