@@ -205,7 +205,7 @@ DocumentScanner__TimeoutSeconds=60
 # clamdscan exit codes map directly: 0 clean, 1 infected, 2 error -> unavailable.
 ```
 
-Startup validation: with scanning enabled the app refuses to start if the command is unset,
+Startup validation: with scanning enabled the app refuses to start if the command is unset, is a directory, lacks execute permission, is not an ELF/`#!` executable, or fails a bounded empty-stdin launch probe (no document content is used); the binary must exist inside the web container.
 the executable does not exist, or the timeout is outside 1–300s (fix the config; runtime also
 fails closed per-upload). The command is an executable **path only** — invoked directly with no
 shell and no arguments; document bytes arrive on stdin. Scanner stdout/stderr are drained with a
@@ -245,6 +245,13 @@ the probe token during a stall, callers still stop waiting at the budget while t
 shared probe settles in the background (bounded to one operation; stated plainly in §40).
 Probe cancellation is host-shutdown-aware. Startup also probes the DataProtection keys path for writability and fails immediately
 with an actionable message if the volume is missing/unwritable or wrongly owned (app UID 1000).
+
+Document storage containment is kernel-enforced (Round 36): opens use
+`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` relative to the
+storage root — any symlink below the root (file or directory, planted or raced) is rejected
+rather than followed, and reads/writes/deletes cannot escape the root. Linux x86_64/aarch64
+with kernel ≥ 5.11 is required; other platforms fail closed. The root path itself may be a
+symlink (your mount choice); links *below* it are never legitimate in this layout.
 
 `/health` checks database **and** document-storage writability (a missing/unwritable documents
 root returns 503). It does not check SMTP or key-ring contents — verify those per §8/§11.
