@@ -287,7 +287,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     // Linux + x86-64/aarch64 + glibc; exact-value native tests cover the offsets
     // (report §56). The explicit buffer-length guards in the ModeIs* helpers ensure a
     // short buffer can never be read out of bounds.
-    private const int StatBufferSize = 144;
+    internal const int StatBufferSize = 144;
     private const int SizeOffset = 48;   // st_size — @48 on both supported architectures
     private const int MtimeOffset = 88;  // st_mtim.tv_sec — @88 (tv_nsec @96) on both supported architectures
 
@@ -316,18 +316,36 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     /// <summary>Single fstatat observation (mode, size, mtime) of one entry — classification and
     /// metadata come from the SAME no-follow stat, never a second path-based lookup that could
     /// follow a swapped-in symlink. Returns false (entry treated as uninspectable and retained)
-    /// if the entry cannot be stat'ed or its metadata is outside valid ranges (negative size,
-    /// nanoseconds outside [0, 999999999], or a timestamp outside the representable range) —
-    /// invalid metadata must never masquerade as a plausible aged file.</summary>
+    /// if the entry cannot be stat'ed or <see cref="TryDecodeStatMetadata"/> rejects its
+    /// metadata — invalid metadata must never masquerade as a plausible aged file.</summary>
     private static bool TryStatEntry(int dirFd, string name, out uint mode, out long size, out DateTime lastWriteUtc)
     {
         var buf = new byte[StatBufferSize];
         mode = 0; size = 0; lastWriteUtc = DateTime.UnixEpoch;
         if (fstatat(dirFd, name, buf, 0x100) != 0) return false; // AT_SYMLINK_NOFOLLOW
-        mode = BitConverter.ToUInt32(buf, ModeOffset);
-        size = BitConverter.ToInt64(buf, SizeOffset);
-        var sec = BitConverter.ToInt64(buf, MtimeOffset);
-        var nsec = BitConverter.ToInt64(buf, MtimeOffset + 8);
+        return TryDecodeStatMetadata(buf, out mode, out size, out lastWriteUtc);
+    }
+
+    /// <summary>
+    /// Pure decode+validation of one raw <c>struct stat</c> buffer (the supported glibc
+    /// x86-64/aarch64 layout above). Returns false — the caller treats the entry as
+    /// uninspectable and retains it — when the buffer is too short for every consumed
+    /// field, <c>st_size</c> is negative, <c>st_mtim.tv_nsec</c> is outside
+    /// [0, 999999999], or the timestamp is outside the representable range. Nothing is
+    /// clamped: malformed metadata can therefore never surface as the Unix epoch (or any
+    /// other plausible-but-false aged timestamp) and become deletion-eligible. Valid
+    /// pre-epoch (negative-second) timestamps are accepted. Sub-100ns precision is
+    /// truncated by the integer division (a <see cref="DateTime"/> tick is 100ns), so at
+    /// most 99ns is dropped — far below every retention threshold this value feeds.
+    /// Internal for deterministic tests with synthetic buffers (no filesystem races).</summary>
+    internal static bool TryDecodeStatMetadata(ReadOnlySpan<byte> buf, out uint mode, out long size, out DateTime lastWriteUtc)
+    {
+        mode = 0; size = 0; lastWriteUtc = DateTime.UnixEpoch;
+        if (buf.Length < MtimeOffset + 16) return false; // must cover through tv_nsec (and hence mode/size on supported arches)
+        mode = BitConverter.ToUInt32(buf.Slice(ModeOffset, 4));
+        size = BitConverter.ToInt64(buf.Slice(SizeOffset, 8));
+        var sec = BitConverter.ToInt64(buf.Slice(MtimeOffset, 8));
+        var nsec = BitConverter.ToInt64(buf.Slice(MtimeOffset + 8, 8));
         if (size < 0 || nsec is < 0 or > 999_999_999) return false;
         try { lastWriteUtc = DateTimeOffset.FromUnixTimeSeconds(sec).UtcDateTime.AddTicks(nsec / 100); }
         catch (ArgumentOutOfRangeException) { return false; }

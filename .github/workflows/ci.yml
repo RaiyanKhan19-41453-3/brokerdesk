@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify native struct stat ABI (x86-64 compiler probe, Round 47)
+        run: bash scripts/verify-stat-abi.sh
+
       - name: Build production Docker image
         run: docker build -t brokerdesk:ci .
 
@@ -111,6 +114,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Verify native struct stat ABI (ARM64 compiler probe, Round 47)
+        run: bash scripts/verify-stat-abi.sh
       - name: Native ARM64 filesystem metadata, storage and reconciliation tests
         env:
           # Bare-metal runner has no /data volumes: point DataProtection keys at a temp dir

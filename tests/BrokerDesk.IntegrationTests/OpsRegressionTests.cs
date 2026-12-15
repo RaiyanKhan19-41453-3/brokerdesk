@@ -1,4 +1,5 @@
 using BrokerDesk.Application;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using BrokerDesk.Domain;
 using BrokerDesk.Infrastructure;
@@ -6,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using System.Net.Sockets;
+using Xunit.Abstractions;
 
 namespace BrokerDesk.IntegrationTests;
 
@@ -13,13 +15,15 @@ namespace BrokerDesk.IntegrationTests;
 public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
 {
     private readonly BrokerDeskTestFactory _factory;
+    private readonly ITestOutputHelper _output;
     private readonly SeededIds _ids;
     private static SeededIds? _seeded;
     private static readonly SemaphoreSlim SeedGate = new(1, 1);
 
-    public OpsRegressionTests(BrokerDeskTestFactory factory)
+    public OpsRegressionTests(BrokerDeskTestFactory factory, ITestOutputHelper output)
     {
         _factory = factory;
+        _output = output;
         SeedGate.Wait();
         try { _ids = _seeded ??= TestSeed.SeedAsync(factory.Services).GetAwaiter().GetResult(); }
         finally { SeedGate.Release(); }
@@ -1651,5 +1655,112 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         // that the environment is outside the documented support matrix (report §56),
         // not a silent pass with an unverified struct layout.
         LocalDocumentStorage.EnsureSupportedNativeRuntime();
+    }
+
+    // Round-47 invalid-metadata regression coverage. TryDecodeStatMetadata is pure, so
+    // malformed values are exercised directly and deterministically (a real filesystem
+    // cannot be made to return negative sizes or out-of-range nanoseconds). A false
+    // result is exactly what makes ListTenantFilesAsync count the entry as an inspection
+    // failure and retain it — malformed metadata can never become an aged candidate.
+
+    private static byte[] StatBufferWith(long size, long sec, long nsec, uint mode = 0x81A4)
+    {
+        var buf = new byte[LocalDocumentStorage.StatBufferSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buf.AsSpan(LocalDocumentStorage.ModeOffsetFor(RuntimeInformation.ProcessArchitecture), 4), mode);
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(48, 8), size);
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(88, 8), sec);
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(96, 8), nsec);
+        return buf;
+    }
+
+    [Fact]
+    public void NativeMetadata_ValidBoundaries_Accepted()
+    {
+        // Zero-byte file at the epoch with zero nanoseconds.
+        Assert.True(LocalDocumentStorage.TryDecodeStatMetadata(
+            StatBufferWith(0, 0, 0), out var mode, out var size, out var mtime));
+        Assert.Equal(0x81A4u, mode);
+        Assert.Equal(0, size);
+        Assert.Equal(DateTime.UnixEpoch, mtime);
+
+        // Upper legal nanosecond boundary: 999999999ns = 9999999 ticks (0.9999999s).
+        Assert.True(LocalDocumentStorage.TryDecodeStatMetadata(
+            StatBufferWith(12345, 0, 999_999_999), out _, out size, out mtime));
+        Assert.Equal(12345, size);
+        Assert.Equal(DateTime.UnixEpoch.AddTicks(9_999_999), mtime);
+
+        // Valid negative (pre-epoch) timestamp must not be rejected for being negative.
+        Assert.True(LocalDocumentStorage.TryDecodeStatMetadata(
+            StatBufferWith(7, -1, 0), out _, out _, out mtime));
+        Assert.Equal(new DateTime(1969, 12, 31, 23, 59, 59, DateTimeKind.Utc), mtime);
+
+        // Sub-100ns remainder is truncated (documented): 123456789ns -> 1234567 ticks.
+        Assert.True(LocalDocumentStorage.TryDecodeStatMetadata(
+            StatBufferWith(1, 86400, 123_456_789), out _, out _, out mtime));
+        Assert.Equal(DateTime.UnixEpoch.AddDays(1).AddTicks(1_234_567), mtime);
+    }
+
+    [Fact]
+    public void NativeMetadata_InvalidValues_Rejected()
+    {
+        (long Size, long Sec, long Nsec, string Label)[] cases =
+        [
+            (-1, 0, 0, "negative size"),
+            (long.MinValue, 0, 0, "size = long.MinValue"),
+            (0, 0, -1, "negative nanoseconds"),
+            (0, 0, 1_000_000_000, "nanoseconds = 1e9 (above upper legal bound)"),
+            (0, long.MaxValue, 0, "timestamp seconds unrepresentable (max)"),
+            (0, long.MinValue, 0, "timestamp seconds unrepresentable (min)"),
+        ];
+        foreach (var (size, sec, nsec, label) in cases)
+        {
+            Assert.True(
+                !LocalDocumentStorage.TryDecodeStatMetadata(StatBufferWith(size, sec, nsec), out _, out _, out _),
+                $"malformed metadata must be rejected: {label}");
+        }
+
+        // Truncated buffer: too short for the consumed fields must fail closed, not throw.
+        Assert.False(LocalDocumentStorage.TryDecodeStatMetadata(new byte[16], out _, out _, out _));
+    }
+
+    // Round-47 native size verification (in-process sentinel method): glibc fstat writes
+    // exactly sizeof(struct stat) bytes into a 0xFF-filled oversized buffer; every byte at
+    // or beyond the struct size must remain untouched. The authoritative offsetof proof
+    // from the system C headers runs as the verify-stat-abi CI step on both runners
+    // (scripts/verify-stat-abi.sh); this test proves the runtime library actually used by
+    // LocalDocumentStorage writes the assumed 144-byte structure on this host.
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int AbiOpenat(int dirfd, byte[] path, int flags);
+    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int AbiFstat(int fd, byte[] buf);
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int AbiClose(int fd);
+    [DllImport("libc", EntryPoint = "gnu_get_libc_version", SetLastError = true)]
+    private static extern IntPtr AbiGlibcVersion();
+
+    [Fact]
+    public void NativeAbi_StructStatSize_RuntimeSentinelVerification()
+    {
+        var arch = RuntimeInformation.ProcessArchitecture;
+        var libcVersion = Marshal.PtrToStringAnsi(AbiGlibcVersion()) ?? "unknown";
+        var buf = new byte[1024];
+        Array.Fill(buf, (byte)0xFF);
+        var fd = AbiOpenat(-100, System.Text.Encoding.UTF8.GetBytes("/\0"), 0x80000 /*O_CLOEXEC*/);
+        Assert.True(fd >= 0, $"openat(/) failed with errno {Marshal.GetLastWin32Error()}");
+        try { Assert.Equal(0, AbiFstat(fd, buf)); }
+        finally { AbiClose(fd); }
+
+        var lastWritten = -1;
+        for (var i = buf.Length - 1; i >= 0; i--)
+            if (buf[i] != 0xFF) { lastWritten = i; break; }
+        var writtenSize = lastWritten + 1;
+        _output.WriteLine($"arch={arch} libc=glibc-{libcVersion} sentinelWrittenBytes={writtenSize} assumedStatBufferSize={LocalDocumentStorage.StatBufferSize}");
+
+        Assert.Equal(LocalDocumentStorage.StatBufferSize, writtenSize);
+        // Every field LocalDocumentStorage consumes fits inside the verified size.
+        Assert.True(LocalDocumentStorage.ModeOffsetFor(arch) + 4 <= writtenSize);
+        Assert.True(48 + 8 <= writtenSize);   // st_size @48 (8 bytes)
+        Assert.True(88 + 16 <= writtenSize);  // st_mtim @88..103
     }
 }
