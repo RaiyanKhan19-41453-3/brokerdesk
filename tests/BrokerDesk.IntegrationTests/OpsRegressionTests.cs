@@ -1635,7 +1635,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
                 if (File.Exists(hdr))
                 {
                     var txt = await File.ReadAllTextAsync(hdr);
-                    var m = System.Text.RegularExpressions.Regex.Match(txt, "__NR_openat2\s+(\d+)");
+                    var m = System.Text.RegularExpressions.Regex.Match(txt, "__NR_openat2\\s+(\\d+)");
                     lines.Add($"header {hdr}: openat2={(m.Success ? m.Groups[1].Value : "notfound")}");
                 }
             }
