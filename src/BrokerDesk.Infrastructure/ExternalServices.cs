@@ -278,16 +278,26 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
     private static extern int fstatat(int dirfd, string path, byte[] buf, int flags);
 
     // Supported struct stat ABI — the glibc layouts for the two supported architectures
-    // (kernel UAPI asm/stat.h for x86-64, asm-generic/stat.h for aarch64). Both are
-    // 144 bytes in size, which is StatBufferSize below. Field offsets used here:
+    // (kernel UAPI asm/stat.h for x86-64, asm-generic/stat.h for aarch64). Sizes differ
+    // by architecture — 144 bytes on x86-64, 128 bytes on aarch64 (compiler-probe verified
+    // in Round 47, scripts/verify-stat-abi.sh) — while StatBufferSize below is the larger
+    // 144, covering both; glibc writes only its own struct, so the oversized tail is
+    // simply never touched. Field offsets used here:
     //   st_dev@0, st_ino@8, st_mode@24 (x86-64) / @16 (aarch64), st_nlink@16 (x86-64) / @20 (aarch64),
     //   st_rdev@40 (x86-64) / @32 (aarch64), st_size@48, st_mtim.tv_sec@88, st_mtim.tv_nsec@96.
-    // Only st_mode differs between the architectures. The supported-runtime gate
-    // (EnsureSupportedNativeRuntime) ensures these layouts are only ever applied on
-    // Linux + x86-64/aarch64 + glibc; exact-value native tests cover the offsets
-    // (report §56). The explicit buffer-length guards in the ModeIs* helpers ensure a
-    // short buffer can never be read out of bounds.
-    internal const int StatBufferSize = 144;
+    // Only st_mode (and the trailing reserved tail, hence the size) differs between the
+    // architectures. The supported-runtime gate (EnsureSupportedNativeRuntime) ensures
+    // these layouts are only ever applied on Linux + x86-64/aarch64 + glibc; exact-value
+    // native tests cover the offsets (report §56/§57). The explicit buffer-length guards
+    // in the ModeIs* helpers ensure a short buffer can never be read out of bounds.
+    internal const int StatBufferSize = 144; // max(sizeof(struct stat)) over the supported architectures
+
+    internal static int NativeStatSizeFor(Architecture arch) => arch switch
+    {
+        Architecture.X64 => 144,
+        Architecture.Arm64 => 128,
+        _ => throw new PlatformNotSupportedException($"Unsupported architecture {arch} for struct stat parsing (supported: X64, Arm64 Linux/glibc).")
+    };
     private const int SizeOffset = 48;   // st_size — @48 on both supported architectures
     private const int MtimeOffset = 88;  // st_mtim.tv_sec — @88 (tv_nsec @96) on both supported architectures
 

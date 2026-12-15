@@ -4,14 +4,14 @@
 # version, sizeof(struct stat) and the offsetof() of every field
 # LocalDocumentStorage consumes, and fails (exit 1) if any differs from the
 # supported glibc layouts the implementation assumes:
-#   sizeof = 144, st_size@48, st_mtim.tv_sec@88, st_mtim.tv_nsec@96,
-#   st_mode@24 (x86_64) / @16 (aarch64).
+#   sizeof = 144 (x86_64) / 128 (aarch64), st_size@48, st_mtim.tv_sec@88,
+#   st_mtim.tv_nsec@96, st_mode@24 (x86_64) / @16 (aarch64).
 set -euo pipefail
 
 arch="$(uname -m)"
 case "$arch" in
-  x86_64)  expected_mode=24 ;;
-  aarch64) expected_mode=16 ;;
+  x86_64)  expected_mode=24; expected_size=144 ;;
+  aarch64) expected_mode=16; expected_size=128 ;;
   *) echo "verify-stat-abi: unsupported host architecture '$arch' (expected x86_64 or aarch64)" >&2; exit 1 ;;
 esac
 
@@ -46,9 +46,9 @@ check() { # check <key> <expected>
     exit 1
   fi
 }
-check sizeof_stat 144
+check sizeof_stat "$expected_size"
 check offsetof_st_mode "$expected_mode"
 check offsetof_st_size 48
 check offsetof_st_mtim_sec 88
 check offsetof_st_mtim_nsec 96
-echo "verify-stat-abi: OK host_arch=$arch sizeof(struct stat)=144 mode@$expected_mode size@48 mtim@88/96"
+echo "verify-stat-abi: OK host_arch=$arch sizeof(struct stat)=$expected_size mode@$expected_mode size@48 mtim@88/96"

@@ -1629,6 +1629,10 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         Assert.Equal(24, LocalDocumentStorage.ModeOffsetFor(Architecture.X64));
         Assert.Equal(16, LocalDocumentStorage.ModeOffsetFor(Architecture.Arm64));
+        Assert.Equal(144, LocalDocumentStorage.NativeStatSizeFor(Architecture.X64));
+        Assert.Equal(128, LocalDocumentStorage.NativeStatSizeFor(Architecture.Arm64));
+        Assert.True(LocalDocumentStorage.NativeStatSizeFor(Architecture.X64) <= LocalDocumentStorage.StatBufferSize);
+        Assert.True(LocalDocumentStorage.NativeStatSizeFor(Architecture.Arm64) <= LocalDocumentStorage.StatBufferSize);
         Assert.Equal(437, LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.X64));
         Assert.Equal(437, LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.Arm64));
         Assert.Equal(316, LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.X64));
@@ -1644,6 +1648,8 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Openat2SyscallNumberFor(Architecture.Arm));
         Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.X86));
         Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.Renameat2SyscallNumberFor(Architecture.Arm));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.NativeStatSizeFor(Architecture.X86));
+        Assert.Throws<PlatformNotSupportedException>(() => LocalDocumentStorage.NativeStatSizeFor(Architecture.Arm));
     }
 
     [Fact]
@@ -1726,10 +1732,11 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
 
     // Round-47 native size verification (in-process sentinel method): glibc fstat writes
     // exactly sizeof(struct stat) bytes into a 0xFF-filled oversized buffer; every byte at
-    // or beyond the struct size must remain untouched. The authoritative offsetof proof
-    // from the system C headers runs as the verify-stat-abi CI step on both runners
+    // or beyond the struct size must remain untouched. Sizes differ by architecture
+    // (144 on x86-64, 128 on aarch64). The authoritative offsetof proof from the system C
+    // headers runs as the verify-stat-abi CI step on both runners
     // (scripts/verify-stat-abi.sh); this test proves the runtime library actually used by
-    // LocalDocumentStorage writes the assumed 144-byte structure on this host.
+    // LocalDocumentStorage writes the verified per-architecture structure on this host.
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
     private static extern int AbiOpenat(int dirfd, byte[] path, int flags);
     [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
@@ -1755,9 +1762,11 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         for (var i = buf.Length - 1; i >= 0; i--)
             if (buf[i] != 0xFF) { lastWritten = i; break; }
         var writtenSize = lastWritten + 1;
-        _output.WriteLine($"arch={arch} libc=glibc-{libcVersion} sentinelWrittenBytes={writtenSize} assumedStatBufferSize={LocalDocumentStorage.StatBufferSize}");
+        var expectedSize = LocalDocumentStorage.NativeStatSizeFor(arch);
+        _output.WriteLine($"arch={arch} libc=glibc-{libcVersion} sentinelWrittenBytes={writtenSize} expectedNativeSize={expectedSize} assumedStatBufferSize={LocalDocumentStorage.StatBufferSize}");
 
-        Assert.Equal(LocalDocumentStorage.StatBufferSize, writtenSize);
+        Assert.Equal(expectedSize, writtenSize);
+        Assert.True(expectedSize <= LocalDocumentStorage.StatBufferSize);
         // Every field LocalDocumentStorage consumes fits inside the verified size.
         Assert.True(LocalDocumentStorage.ModeOffsetFor(arch) + 4 <= writtenSize);
         Assert.True(48 + 8 <= writtenSize);   // st_size @48 (8 bytes)
