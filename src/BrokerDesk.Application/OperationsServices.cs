@@ -459,7 +459,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     }
 
     /// <summary>Document reconciliation summary for one tenant-cycle.</summary>
-    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions, int SuspiciousSkipped);
+    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions, int SuspiciousSkipped, int FilesEnumerated, int BatchesProcessed, int InspectionFailures, bool SweepIncomplete);
 
     internal TimeSpan TempMaxAge { get; set; } = TimeSpan.FromHours(24);
     internal TimeSpan OrphanMaxAge { get; set; } = TimeSpan.FromDays(7);
@@ -501,7 +501,8 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
         // Safety invariant unchanged: no deletion decision is ever made from phase-1 data alone.
         var referencedSnapshot = await db.Documents.AsNoTracking().Select(d => d.StoragePath).ToListAsync(ct);
         var snapshotSet = new HashSet<string>(referencedSnapshot, StringComparer.Ordinal);
-        var files = await storage.ListTenantFilesAsync(tenantId, ct);
+        var listing = await storage.ListTenantFilesAsync(tenantId, ct);
+        var files = listing.Files;
         var present = new HashSet<string>(files.Select(f => f.RelativePath), StringComparer.Ordinal);
         var missing = snapshotSet.Count(r => !present.Contains(r));
         if (missing > 0)
@@ -521,11 +522,12 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
             if (eligible) candidates.Add((file, isTemp)); else unknownKept++;
         }
         if (candidates.Count == 0)
-            return new ReconciliationSummary(0, 0, missing, unknownKept, 0, 0);
+            return new ReconciliationSummary(0, 0, missing, unknownKept, 0, 0, files.Count, 0, listing.InspectionFailures, false);
 
-        var deletedTemp = 0; var deletedOrphans = 0; var failedDeletions = 0; var suspiciousSkipped = 0;
+        var deletedTemp = 0; var deletedOrphans = 0; var failedDeletions = 0; var suspiciousSkipped = 0; var batchesProcessed = 0;
         for (var batchStart = 0; batchStart < candidates.Count && batchStart / BatchSize < MaxBatches; batchStart += BatchSize)
         {
+            batchesProcessed++;
             ct.ThrowIfCancellationRequested();
             using var tx = db.BeginTransaction();
             await db.LockTenantRowAsync(tenantId, ct);
@@ -556,7 +558,8 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
             }
             await tx.CommitAsync(ct);
         }
-        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions, suspiciousSkipped);
+        var sweepIncomplete = batchesProcessed * BatchSize < candidates.Count;
+        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions, suspiciousSkipped, files.Count, batchesProcessed, listing.InspectionFailures, sweepIncomplete);
     }
 
     internal int BatchSize { get; set; } = 200;

@@ -350,7 +350,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         finally { close(rootFd); }
     }
 
-    public Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    public Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
     {
         var tenantSegment = tenantId.ToString("D");
         var rootFd = OpenRootFd();
@@ -358,25 +358,36 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         {
             int dirFd;
             try { dirFd = OpenBeneath(rootFd, tenantSegment, O_RDONLY | O_DIRECTORY | O_CLOEXEC); }
-            catch (FileNotFoundException) { return Task.FromResult<IReadOnlyList<StoredFileEntry>>([]); }
+            catch (FileNotFoundException) { return Task.FromResult(new TenantFileListing([], 0)); }
             try
             {
                 // Enumerate through the opened directory fd (/proc/self/fd): names come from the
                 // pinned directory, so a concurrently swapped path component cannot redirect us.
+                // Per-entry isolation (Round 42): an entry that vanishes or cannot be stat'ed
+                // mid-enumeration is counted as an inspection failure and skipped — it is never
+                // treated as a candidate, and it does not abort the listing. Directory-level
+                // failures (open/enumerate) still throw: an incomplete listing must never be
+                // mistaken for a complete one.
                 var fdPath = $"/proc/self/fd/{dirFd}";
                 var entries = new List<StoredFileEntry>();
+                var inspectionFailures = 0;
                 foreach (var path in Directory.EnumerateFiles(fdPath))
                 {
-                    var name = Path.GetFileName(path);
-                    var info = new FileInfo(path);
-                    var isSymlink = info.LinkTarget is not null;
-                    var isRegular = !isSymlink && EntryIsRegularFile(dirFd, name);
-                    entries.Add(new StoredFileEntry(
-                        $"{tenantSegment}/{name}", info.Length, info.LastWriteTimeUtc, isSymlink, isRegular));
                     cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var name = Path.GetFileName(path);
+                        var info = new FileInfo(path);
+                        var isSymlink = info.LinkTarget is not null;
+                        var isRegular = !isSymlink && EntryIsRegularFile(dirFd, name);
+                        entries.Add(new StoredFileEntry(
+                            $"{tenantSegment}/{name}", info.Length, info.LastWriteTimeUtc, isSymlink, isRegular));
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception) { inspectionFailures++; }
                 }
                 entries.Sort((a, b) => string.CompareOrdinal(a.RelativePath, b.RelativePath));
-                return Task.FromResult<IReadOnlyList<StoredFileEntry>>(entries);
+                return Task.FromResult(new TenantFileListing(entries, inspectionFailures));
             }
             finally { close(dirFd); }
         }

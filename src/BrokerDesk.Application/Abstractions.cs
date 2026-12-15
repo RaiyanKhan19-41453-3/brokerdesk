@@ -161,6 +161,12 @@ public interface IEmailSender
 /// <summary>Storage boundary for uploaded documents. Implementations must keep files outside the web root.</summary>
 public sealed record StoredFileEntry(string RelativePath, long Length, DateTime LastWriteUtc, bool IsSymlink, bool IsRegularFile);
 
+/// <summary>Result of a tenant directory listing: successfully classified entries plus a count of
+/// entries whose metadata could not be safely established (vanished mid-enumeration, stat
+/// failures). Inspection failures are retained-by-default (never deletion candidates) and are
+/// reported so one bad entry never aborts a sweep or hides a problem.</summary>
+public sealed record TenantFileListing(IReadOnlyList<StoredFileEntry> Files, int InspectionFailures);
+
 public interface IDocumentStorage
 {
     Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default);
@@ -168,7 +174,7 @@ public interface IDocumentStorage
     Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default);
     /// <summary>Lists direct children of the tenant directory (containment-checked, dirfd-based).
     /// Missing tenant directory yields an empty list. Symlinks are reported, never followed.</summary>
-    Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default);
+    Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default);
     /// <summary>Containment-checked probe: true iff a regular file exists at the stored relative
     /// path; false if absent; throws InvalidOperationException for non-regular objects
     /// (FIFO/device/socket/directory) so callers can classify them as suspicious.</summary>

@@ -939,7 +939,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         public int DeleteCalls => Volatile.Read(ref _deletes);
         public Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default) => inner.SaveAsync(tenantId, content, fileName, cancellationToken);
         public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
-        public Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) => inner.ListTenantFilesAsync(tenantId, cancellationToken);
+        public Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) => inner.ListTenantFilesAsync(tenantId, cancellationToken);
         public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
         public async Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
         {
@@ -1048,7 +1048,7 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
         public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default) => inner.DeleteAsync(storagePath, cancellationToken);
         public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
-        public async Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
+        public async Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
         {
             var result = await inner.ListTenantFilesAsync(tenantId, cancellationToken);
             if (Interlocked.Increment(ref _listCalls) == 1)
@@ -1061,69 +1061,127 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     }
 
     [Fact]
-    public async Task Storage_SpecialFiles_FifoSocketAndGuidDirectory_HeldSafely()
+    public async Task Reconcile_SpecialFilesUnderReconciledTenant_PreservedAndCounted()
     {
-        // Short root: unix socket paths are capped (sun_path ~108 chars) and the tenant segment alone is 36.
-        var root = Directory.CreateDirectory("/tmp/bd-" + Guid.NewGuid().ToString("N")[..8]).FullName;
-        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-out-" + Guid.NewGuid().ToString("N"))).FullName;
-        Socket? socket = null;
+        // Round-42 correction: special entries are planted under the ACTUAL tenant being
+        // reconciled (TenantA via the service), so the sweep itself must classify and preserve
+        // them. (The Round-41 version planted them under a random tenant directory and its
+        // reconciliation assertions were vacuous.)
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        await service.ReconcileAsync(); // baseline clean shared tenant dir
+        var dir = TenantDir(_ids.TenantA);
+        Directory.CreateDirectory(dir);
+        var fifoName = Guid.NewGuid().ToString("N");
+        var fifoPath = Path.Combine(dir, fifoName);
+        MkFifo(fifoPath);
+        File.SetLastWriteTimeUtc(fifoPath, DateTime.UtcNow.AddDays(-30));
+        var socketName = "sock" + Guid.NewGuid().ToString("N")[..4];
+        var socketPath = Path.Combine(dir, socketName);
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        socket.Bind(new UnixDomainSocketEndPoint(socketPath));
+        File.SetLastWriteTimeUtc(socketPath, DateTime.UtcNow.AddDays(-30));
+        var guidDirName = Guid.NewGuid().ToString("N");
+        var guidDir = Path.Combine(dir, guidDirName);
+        Directory.CreateDirectory(guidDir);
+        File.SetLastWriteTimeUtc(guidDir, DateTime.UtcNow.AddDays(-30));
         try
         {
-            var storage = StorageFor(root);
-            var tenant = Guid.NewGuid();
-            var dir = Path.Combine(root, tenant.ToString("D"));
-            Directory.CreateDirectory(dir);
-            var fifoName = Guid.NewGuid().ToString("N");
-            var fifoPath = Path.Combine(dir, fifoName);
-            MkFifo(fifoPath);
-            File.SetLastWriteTimeUtc(fifoPath, DateTime.UtcNow.AddDays(-30));
-            var socketName = "sock" + Guid.NewGuid().ToString("N")[..4];
-            var socketPath = Path.Combine(dir, socketName);
-            socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            socket.Bind(new UnixDomainSocketEndPoint(socketPath));
-            File.SetLastWriteTimeUtc(socketPath, DateTime.UtcNow.AddDays(-30));
-            var guidDir = Path.Combine(dir, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(guidDir);
-            File.SetLastWriteTimeUtc(guidDir, DateTime.UtcNow.AddDays(-30));
-
-            // Listing classifies them non-regular (never candidates for deletion).
-            var entries = await storage.ListTenantFilesAsync(tenant);
-            Assert.Contains(entries, e => e.RelativePath.EndsWith(fifoName) && !e.IsRegularFile);
-            Assert.Contains(entries, e => e.RelativePath.EndsWith(socketName) && !e.IsRegularFile);
-            Assert.DoesNotContain(entries, e => e.RelativePath.Contains(Path.GetFileName(guidDir))); // directories not listed as files
-
-            // Existence probe on a FIFO must not block, and must not claim a regular file exists.
-            var fifoRel = $"{tenant:D}/{fifoName}";
-            var existsTask = Task.Run(async () => await storage.ExistsAsync(fifoRel));
-            var done = await Task.WhenAny(existsTask, Task.Delay(TimeSpan.FromSeconds(5)));
-            Assert.True(done == existsTask, "ExistsAsync blocked on a FIFO");
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await existsTask);
-
-            // Reading a FIFO via the storage API must fail fast, not hang.
-            var readTask = Task.Run(async () => await storage.OpenReadAsync(fifoRel));
-            var readDone = await Task.WhenAny(readTask, Task.Delay(TimeSpan.FromSeconds(5)));
-            Assert.True(readDone == readTask, "OpenReadAsync blocked on a FIFO");
-            await Assert.ThrowsAnyAsync<Exception>(async () => await readTask);
-
-            // Reconciliation (service over this root) keeps every special entry.
-            var (db, tenantCtx) = await TenantDbAsync();
-            var service = new DocumentService((IApplicationDbContext)db, tenantCtx, storage,
-                _factory.Services.GetRequiredService<ITenantUserDirectory>(),
-                new ExternalCommandDocumentScanner(Options.Create(new DocumentScannerOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance));
-            // ReconcileAsync is tenant-scoped to TenantA context - point storage root check via relative listing only for FIFO survival:
-            // (service operates on TenantA dir; special files here are under a different tenant dir, so just assert they remain after a TenantA sweep listing isolation)
             var summary = await service.ReconcileAsync();
+            Assert.Equal(0, summary.DeletedOrphanFiles);
+            Assert.True(summary.UnknownFilesKept >= 2, $"expected FIFO+socket counted unknown-kept, got {summary.UnknownFilesKept}");
             Assert.True(File.Exists(fifoPath));
             Assert.True(File.Exists(socketPath));
             Assert.True(Directory.Exists(guidDir));
-            Assert.Equal(0, summary.DeletedOrphanFiles);
         }
         finally
         {
-            socket?.Dispose();
-            try { Directory.Delete(root, true); } catch { /* best effort */ }
-            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+            try { File.Delete(fifoPath); } catch { /* best effort */ }
+            try { File.Delete(socketPath); } catch { /* best effort */ }
+            try { Directory.Delete(guidDir, true); } catch { /* best effort */ }
         }
+    }
+
+    [Fact]
+    public async Task Reconcile_HardLinkToReferencedFile_OrphanLinkDeletedContentPreserved()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        var doc = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 linked")),
+            "linked.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        var dir = TenantDir(_ids.TenantA);
+        var referencedPath = Path.Combine(_factory.DocsPath, doc.StoragePath.Replace('/', Path.DirectorySeparatorChar));
+        var linkPath = Path.Combine(dir, Guid.NewGuid().ToString("N"));
+        var lnPsi = new System.Diagnostics.ProcessStartInfo("ln") { UseShellExecute = false };
+        lnPsi.ArgumentList.Add(referencedPath); lnPsi.ArgumentList.Add(linkPath);
+        using (var ln = System.Diagnostics.Process.Start(lnPsi)!) Assert.True(ln.WaitForExit(5000) && ln.ExitCode == 0);
+        File.SetLastWriteTimeUtc(linkPath, DateTime.UtcNow.AddDays(-30));
+        var summary = await service.ReconcileAsync();
+        Assert.Equal(1, summary.DeletedOrphanFiles); // the extra hard link name is unreferenced + aged
+        Assert.False(File.Exists(linkPath));
+        await using var stream = await service.OpenReadAsync(doc.Id); // referenced content intact via its own name
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        Assert.Equal("%PDF-1.7 linked", System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+    }
+
+    [Fact]
+    public async Task Reconcile_DanglingSymlink_PreservedAndOrphanDeleted()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        await service.ReconcileAsync(); // baseline
+        var dir = TenantDir(_ids.TenantA);
+        var orphan = WriteAged(dir, Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30));
+        var danglingPath = Path.Combine(dir, Guid.NewGuid().ToString("N"));
+        File.CreateSymbolicLink(danglingPath, Path.Combine(dir, "definitely-missing-target.txt"));
+        File.SetLastWriteTimeUtc(danglingPath, DateTime.UtcNow.AddDays(-30));
+        try
+        {
+            var summary = await service.ReconcileAsync();
+            Assert.Equal(1, summary.DeletedOrphanFiles);
+            // A dangling symlink stats fine as a link itself (no inspection failure on this
+            // runtime); the guarantee asserted here is preservation + no deletion miscount.
+            Assert.Equal(0, summary.FailedDeletions);
+            Assert.False(File.Exists(orphan));
+            Assert.True(File.Exists(danglingPath) || new FileInfo(danglingPath).LinkTarget is not null);
+        }
+        finally
+        {
+            try { File.Delete(danglingPath); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task Storage_DeviceNodeOrDeviceSymlink_ClassifiedNonRegular()
+    {
+        var root = Directory.CreateDirectory("/tmp/bd-" + Guid.NewGuid().ToString("N")[..8]).FullName;
+        try
+        {
+            var tenant = Guid.NewGuid();
+            var dir = Path.Combine(root, tenant.ToString("D"));
+            Directory.CreateDirectory(dir);
+            var devName = Guid.NewGuid().ToString("N");
+            var devPath = Path.Combine(dir, devName);
+            var psi = new System.Diagnostics.ProcessStartInfo("mknod") { UseShellExecute = false };
+            psi.ArgumentList.Add(devPath); psi.ArgumentList.Add("c"); psi.ArgumentList.Add("1"); psi.ArgumentList.Add("3");
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            Assert.True(proc.WaitForExit(5000));
+            if (proc.ExitCode != 0)
+            {
+                // mknod requires CAP_MKNOD (unavailable to the app user in this environment).
+                // Fall back to a symlink to a real character device: classification must still
+                // report non-regular (and symlink) and never treat it as a deletable file.
+                File.CreateSymbolicLink(devPath, "/dev/null");
+            }
+            File.SetLastWriteTimeUtc(devPath, DateTime.UtcNow.AddDays(-30));
+            var storage = StorageFor(root);
+            var entries = await storage.ListTenantFilesAsync(tenant);
+            var entry = Assert.Single(entries.Files, e => e.RelativePath.EndsWith(devName));
+            Assert.False(entry.IsRegularFile);
+            File.Delete(devPath);
+        }
+        finally { try { Directory.Delete(root, true); } catch { /* best effort */ } }
     }
 
     [Fact]

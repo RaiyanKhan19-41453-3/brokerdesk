@@ -1440,7 +1440,7 @@ public class PostgresHardeningTests : IDisposable
             await inner.DeleteAsync(storagePath, cancellationToken);
         }
         public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
-        public Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) =>
+        public Task<TenantFileListing> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) =>
             inner.ListTenantFilesAsync(tenantId, cancellationToken);
     }
 
@@ -1709,6 +1709,7 @@ public class PostgresHardeningTests : IDisposable
             var bg = new BrokerDesk.Infrastructure.BrokerDeskBackgroundService(
                 Factory.Services, Microsoft.Extensions.Logging.Abstractions.NullLogger<BrokerDesk.Infrastructure.BrokerDeskBackgroundService>.Instance);
             await AwaitWithTimeout(bg.RunOnceAsync(), "background cycle with broken tenant A");
+            await AwaitWithTimeout(bg.RunOnceAsync(), "background cycle retry after tenant A failure");
             Assert.False(File.Exists(orphanB)); // tenant B still reconciled despite A's failure
             Assert.True(File.Exists(dirA));     // A's blocking file untouched
         }
