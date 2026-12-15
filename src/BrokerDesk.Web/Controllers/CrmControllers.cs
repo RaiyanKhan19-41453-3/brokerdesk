@@ -155,6 +155,7 @@ public class CarriersController(CatalogService catalog) : Controller
     }
 
     public IActionResult Create() => View(new CarrierFormViewModel());
+    [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> Create(CarrierFormViewModel model, CancellationToken ct = default)
     {
         if (!ModelState.IsValid) return View(model);

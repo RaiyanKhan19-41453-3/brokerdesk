@@ -69,6 +69,7 @@ public class TenantsController(AppDbContext db, UserManager<ApplicationUser> use
         return RedirectToAction(nameof(Index));
     }
 
+    [HttpPost, ValidateAntiForgeryToken]
     public async Task<IActionResult> ToggleActive(Guid id, CancellationToken ct)
     {
         var tenant = await db.Tenants.FirstOrDefaultAsync(t => t.Id == id, ct);

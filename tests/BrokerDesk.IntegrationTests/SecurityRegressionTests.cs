@@ -1400,4 +1400,38 @@ public class SecurityRegressionTests : IClassFixture<BrokerDeskTestFactory>
             { ["Email"] = email, ["Password"] = "Start123!", ["RememberMe"] = "false" });
         Assert.Equal(HttpStatusCode.OK, loginOld.StatusCode); // back to login form with error
     }
+
+    [Fact]
+    public async Task TenantsToggleActive_Get_DoesNotMutate()
+    {
+        // Round-33: ToggleActive had no [HttpPost] restriction, so a plain GET (e.g. a link a
+        // platform admin is tricked into following) deactivated/reactivated an agency.
+        var client = await HttpTestHelpers.LoginAsync(_factory, "platform-admin@test.local", "Test123!");
+        await using var db = await AdminDbAsync();
+        var before = (await db.Tenants.AsNoTracking().FirstAsync(t => t.Id == _ids.TenantA)).IsActive;
+        var response = await client.GetAsync($"/Tenants/ToggleActive/{_ids.TenantA}");
+        // No GET action exists after the fix (404 from routing; 405 acceptable too) — crucially
+        // the mutating action must not execute (asserted via IsActive below).
+        Assert.True(response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed,
+            $"expected 404/405, got {(int)response.StatusCode}");
+        var after = (await db.Tenants.AsNoTracking().FirstAsync(t => t.Id == _ids.TenantA)).IsActive;
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task CarriersCreate_Get_DoesNotCreateCarrier()
+    {
+        // Round-33: the Carrier POST overload lacked [HttpPost], so a GET with query-string
+        // model binding could create a carrier without any antiforgery token.
+        var client = await HttpTestHelpers.LoginAsync(_factory, "agent-a@test.local", "Test123!");
+        var code = "GETPWN" + Guid.NewGuid().ToString("N")[..4].ToUpperInvariant();
+        var response = await client.GetAsync($"/Carriers/Create?Name=GetPwned&Code={code}&Status=Active");
+        // GET must land on the parameterless form action (200) — never the mutating overload
+        // (which pre-fix executed and produced a 500/creation attempt). The no-carrier assert
+        // below is the security-critical one.
+        Assert.True(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.MethodNotAllowed,
+            $"expected 200 (form) or 405, got {(int)response.StatusCode}");
+        await using var db = await AdminDbAsync();
+        Assert.False(await db.Carriers.AsNoTracking().AnyAsync(c => c.Code == code));
+    }
 }
