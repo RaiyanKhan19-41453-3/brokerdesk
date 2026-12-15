@@ -1614,4 +1614,50 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(File.Exists(justAged));
         Assert.True(File.Exists(justYoung));
     }
+
+    // TEMPORARY diagnostic v8 (Round 45): resolve/flag matrix for openat2 on ARM64.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DiagHow2 { public ulong Flags; public ulong Mode; public ulong Resolve; }
+    private delegate long DiagSyscallDelegate2(long number, int dirfd, byte[] path, ref DiagHow2 how, ulong size);
+    private delegate IntPtr DiagErrnoLocationDelegate2();
+
+    [Fact]
+    public async Task Diag_NativeOpenat2Mechanisms()
+    {
+        if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
+        var sub = Path.Combine(dir, "sub");
+        Directory.CreateDirectory(sub);
+        await File.WriteAllTextAsync(Path.Combine(sub, "probe.txt"), "x");
+        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
+        var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
+        var errnoLoc = Marshal.GetDelegateForFunctionPointer<DiagErrnoLocationDelegate2>(
+            System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "__errno_location"));
+        int Errno() => Marshal.ReadInt32(errnoLoc());
+        var sdel = Marshal.GetDelegateForFunctionPointer<DiagSyscallDelegate2>(
+            System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "syscall"));
+        // root fd via openat syscall (56) absolute, flags=0 (proven in v3/v6)
+        var absBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
+        var rootFd = sdel(56, -100, absBytes, ref new DiagHow2(), 24UL);
+        lines.Add($"rootfd56={rootFd} errno={Errno()}");
+        if (rootFd >= 0)
+        {
+            foreach (var resolve in new ulong[] { 0, 2, 4, 6, 8, 14 })
+            {
+                var how = new DiagHow2 { Flags = 0x800UL, Mode = 0, Resolve = resolve }; // O_NONBLOCK like production
+                var rel = System.Text.Encoding.UTF8.GetBytes("sub\0");
+                var fd = sdel(437, (int)rootFd, rel, ref how, 24UL);
+                lines.Add($"openat2-resolve{resolve}-sub fd={fd} errno={Errno()}");
+                if (fd >= 0) { /* leak in diag */ }
+            }
+            foreach (var fl in new ulong[] { 0UL, 0x800UL, 0x10000UL })
+            {
+                var how = new DiagHow2 { Flags = fl, Mode = 0, Resolve = 14UL };
+                var rel = System.Text.Encoding.UTF8.GetBytes("sub/probe.txt\0");
+                var fd = sdel(437, (int)rootFd, rel, ref how, 24UL);
+                lines.Add($"openat2-resolve14-flags{fl:X} fd={fd} errno={Errno()}");
+            }
+        }
+        Assert.Fail(string.Join(" | ", lines));
+    }
 }
