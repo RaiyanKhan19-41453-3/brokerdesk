@@ -262,7 +262,7 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         return fstat(fd, buf) == 0 && ModeIsRegularFile(buf);
     }
 
-    // struct stat layout: x86_64 st_mtim.tv_sec at 88 (atime 72/80, mtime 88/96); aarch64 at 80 (atime 64/72, mtime 80/88).
+    // struct stat layout: st_mtim.tv_sec at 88 and tv_nsec at 96 on BOTH x86-64 and aarch64 (Round-45 correction; see ModeOffset comment above).
     private static int MtimeOffset => 88; // st_mtim.tv_sec — identical on x86-64 and aarch64 (Round-45 correction)
 
     /// <summary>lstat-equivalent via fstatat(AT_SYMLINK_NOFOLLOW): mode + mtime of the entry

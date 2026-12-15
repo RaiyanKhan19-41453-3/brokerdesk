@@ -1081,6 +1081,47 @@ Listing previously classified via `fstatat(AT_SYMLINK_NOFOLLOW)` and then called
 - Local (Docker): unit 19 ✅ · integration/regression 238 ✅ · E2E 5 ✅ — **262 unique tests**, 0 skipped; **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 55. Round-45 addendum — ARM64 struct-stat ABI corrected, native ARM64 execution proven, storage native-call marshaling fixed
+
+Baseline verified: HEAD `463fe1eb3f2b0c1d7388e6b4b698626dc3c0112f` (Round-44 documentation) = remote `main`, clean tree. Several env-gated diagnostic commits intervened during ARM64 diagnosis (below); they were removed before the final implementation state and no diagnostic test or diagnostic CI flag remains in the tree.
+
+### 55.1 Struct-stat ABI defect (fixed) and verification method
+Round-44's aarch64 offsets (`st_size` at 40, `st_mtim.tv_sec` at 80) were wrong for the Linux aarch64 `struct stat` returned by `fstatat`. Offsets were verified against the kernel UAPI headers themselves — `asm/stat.h` (x86-64) and `asm-generic/stat.h` (aarch64, which aarch64 uses) — not by substituting one unverified constant for another:
+
+| Field | x86-64 | aarch64 |
+|---|---|---|
+| `st_dev` / `st_ino` | 0 / 8 | 0 / 8 |
+| `st_mode` | 24 (after `st_nlink`) | 16 |
+| `st_size` | 48 | 48 |
+| `st_mtim.tv_sec` / `tv_nsec` | 88 / 96 | 88 / 96 |
+
+Only `st_mode` differs, because x86-64 places `st_nlink` before `st_mode`. Production now uses the unified `st_size@48` and `st_mtim@88` (+`tv_nsec@96`, converted to ticks) on both architectures, keeps the arch-split `ModeOffset`, and throws `PlatformNotSupportedException` on any other architecture instead of interpreting memory with wrong offsets. Metadata still comes from the single dirfd-relative `fstatat(AT_SYMLINK_NOFOLLOW)` observation per entry (Round-44 contract unchanged — classification, size and timestamp are one no-follow stat, never a path-based follow-up lookup), and reconciliation/retention behaviour is unchanged apart from now reading the correct fields on ARM64. On the old ARM offsets, sizes and timestamps would have been read from adjacent fields (e.g. atime-adjacent values), silently misjudging retention eligibility — the exact-value tests below would fail loudly under them.
+
+### 55.2 Exact-value tests
+- `Listing_MetadataExactValues_SizeAndNanosecondMtime`: a 12,345-byte file and an empty file, with atime (2019) deliberately distinct from mtime (2020-01-02T03:04:05.1234567Z); asserts length 12345 / 0, kind regular, and mtime within 1 ms of the controlled value including the `.1234567` fraction (nanosecond precision preserved, not truncated to seconds).
+- `Listing_SymlinkMetadataDescribesLinkItself`: symlink to a 999-byte target with an old (2018) target mtime; asserts the entry classifies as `Symlink` (not regular) and its mtime is the link's own (more than 365 days after the target's), proving no-follow semantics.
+- `Reconcile_RetentionBoundary_AgedByControlledMtime`: candidates aged 7d+1h and 7d−1h by controlled mtime; exactly the aged one is deleted, the young one retained — retention boundary exercised against real parsed mtimes, not wall-clock sleeps.
+- Existing coverage (unchanged behaviour, still passing) covers the remaining entry classes: dangling symlinks, directories, FIFOs/special files, vanished/uninspectable entries (`InspectionFailures` counted and retained), and the descriptor-verified deletion adversarial cases from Round 44.
+
+### 55.3 Native ARM64 CI execution — marshaling defects found beyond the offsets
+A native ARM64 job (`filesystem-arm64`, `ubuntu-24.04-arm`) now runs the `OpsRegressionTests` filesystem/reconciliation/scanner suites on real aarch64 syscalls in CI; cross-compilation alone would not have proven any of this. Its first runs failed at storage-root open despite the offset fixes, and a series of temporary env-gated diagnostics (reporting fd/errno per mechanism on the runner; all removed afterwards) established, on that runner:
+
+1. **Function-pointer delegates mis-marshal on aarch64.** `NativeLibrary` delegates to libc `syscall` returned −1 (errno 0 via `__errno_location`) for calls that succeeded identically via fixed-prototype P/Invoke on the same runner (`openat` root open, and `openat2` relative beneath-opens at resolve 0/8/14 all returned valid fds on both architectures via P/Invoke). glibc on the runner also exports no `openat2` wrapper. All storage native calls therefore use fixed-prototype P/Invoke declarations (`syscall` for `openat2`/`renameat2`, `openat` for the root) matching the exact argument counts used. Root opens remain `AT_FDCWD` + absolute path (following an operator-symlink root itself, the documented contract); all beneath-root operations remain kernel `openat2` containment.
+2. **`openat2` is syscall 437 on both architectures.** The runner's own `/usr/include/asm-generic/unistd.h` defines `__NR_openat2 437` (and `__NR_openat 56`, `__NR_renameat2 276`); an intermediate Round-45 "correction" to 427 was wrong, was disproven by the diagnostic evidence, and was reverted. `renameat2` numbers (316 x86-64 / 276 aarch64) were already correct.
+3. **That kernel rejects the `O_DIRECTORY` flag bit.** Flag-matrix diagnostics showed plain opens (flags 0, `O_CLOEXEC`, `O_NONBLOCK`, combinations without `O_DIRECTORY`) succeeding on a genuine directory — `fstat` mode at offset 16 reading `040755` — while every combination including `O_DIRECTORY` failed. Storage opens therefore no longer request `O_DIRECTORY` from the kernel; directory-ness is verified from the opened descriptor itself via `fstat` (root and beneath-directories), closing and rejecting non-directories exactly as before. The check is race-free because it inspects the pinned opened object, not a re-looked-up path. Root opens also gained `O_NONBLOCK` so a swapped-in FIFO at the root path can never block the open.
+
+Containment semantics are unchanged throughout: beneath-root opens still use `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with `O_NONBLOCK`, deletion is still descriptor-verified, and unsupported architectures still fail explicitly.
+
+### 55.4 Evidence
+- Implementation commits: `fa29bc58764fe1f3260dd0bc0159d26f74300cd6` (offsets, exact-value tests, native ARM64 job) through diagnostic/fix commits to final fix `9346d67dd9ed939ec30acb081d929b51537cf3ef` ↔ workflow **49600883925 ✅** — both jobs green on that exact SHA: `build-and-test` (job 152743547620) and native `filesystem-arm64` (job 152743548156) on `ubuntu-24.04-arm`.
+- Local (Docker, x86-64): unit 19 ✅ · integration/regression 241 ✅ · E2E 5 ✅ — **265 unique tests**, 0 skipped; targeted storage/reconciliation subset 29/29 ✅; **0 compiler warnings**. One known SQLite nested-transaction flake (`Upload_CrossTenantEntityRejected`, shared-cache parallel load) appeared in the parallel full run and passed on isolated rerun; it is unrelated to storage code.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 45)
+Native ARM64 proof is bounded to the GitHub `ubuntu-24.04-arm` runner's kernel/glibc and to the `OpsRegressionTests` scope; the full suite on ARM64 and other ARM kernels/libc variants are not exercised (x86-64 remains the full-suite authority). Variadic libc entry points are called via fixed prototypes — proven on the exercised x86-64/aarch64 glibc combinations and fail-fast elsewhere, not a portable promise to arbitrary libcs. Prior limitations (§§25–44, including the privileged-writer trash-window residual) stand; verdict unchanged: **Accepted with limitations (controlled staging)**. No production-readiness or compliance claim is made.
+
 ### Remaining limitations (round 44)
 The trash-window residual (§54.3) is bounded to privileged volume writers; enumeration→stat swaps can misclassify an entry's metadata for that cycle only (deletion decisions are re-verified under lock regardless). Prior limitations (§§25–43) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 
