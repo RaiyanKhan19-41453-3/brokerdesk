@@ -141,7 +141,11 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
 
     private static int Openat2Beneath(int dirFd, string relativePath, int flags, uint mode)
     {
-        var how = new OpenHow { Flags = (ulong)(flags | O_NONBLOCK), Mode = mode, Resolve = ResolveBeneathNoSymlinksNoMagic };
+        // O_DIRECTORY is intentionally NOT passed to the kernel: the native ARM64 CI kernel
+        // rejects that flag bit with EINVAL even for genuine directories (Round 45 diag v7),
+        // while plain opens + fstat verification work everywhere. Directory-ness is therefore
+        // verified from the opened descriptor below, not requested from the syscall.
+        var how = new OpenHow { Flags = (ulong)((flags & ~O_DIRECTORY) | O_NONBLOCK), Mode = mode, Resolve = ResolveBeneathNoSymlinksNoMagic };
         var pathBytes = new byte[System.Text.Encoding.UTF8.GetByteCount(relativePath) + 1];
         System.Text.Encoding.UTF8.GetBytes(relativePath, pathBytes);
         pathBytes[^1] = 0;
@@ -194,9 +198,14 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         // (found by the native ARM64 CI job, Round 45). The raw openat2 syscall with
         // AT_FDCWD + absolute path + resolve=0 follows the root itself if it is an operator
         // symlink (intended), which is exactly the documented root contract.
-        var fdLong = LibcSyscallOpenat(OpenatSyscallNumber, AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        var fdLong = LibcSyscallOpenat(OpenatSyscallNumber, AT_FDCWD, NullTerminated(Path.GetFullPath(options.Value.RootPath)), O_RDONLY | O_CLOEXEC, 0);
         if (fdLong < 0)
             throw new IOException($"Cannot open document storage root '{options.Value.RootPath}'.", new Win32Exception(Marshal.GetLastWin32Error()));
+        if (!IsDirectoryFd((int)fdLong))
+        {
+            close((int)fdLong);
+            throw new IOException($"Cannot open document storage root '{options.Value.RootPath}': path exists but is not a directory.");
+        }
         return (int)fdLong;
     }
 
@@ -314,7 +323,19 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
                 throw new FileNotFoundException("Stored document was not found.", relative);
             throw new IOException($"Opening stored document failed (errno {errno}).", new Win32Exception(errno));
         }
+        if ((flags & O_DIRECTORY) != 0 && !IsDirectoryFd(fd))
+        {
+            close(fd);
+            throw new InvalidOperationException("Invalid storage path.");
+        }
         return fd;
+    }
+
+    private static bool IsDirectoryFd(int fd)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        var buf = new byte[144];
+        return fstat(fd, buf) == 0 && (BitConverter.ToUInt32(buf, ModeOffset) & 0xF000) == 0x4000;
     }
 
     /// <summary>Creates (0755) and opens each directory component beneath <paramref name="startFd"/>

@@ -1614,36 +1614,4 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(File.Exists(justAged));
         Assert.True(File.Exists(justYoung));
     }
-
-    // TEMPORARY diagnostic v7 (Round 45): flag matrix for ARM64 openat.
-    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
-    private static extern int DiagOpenatPInvoke(int dirfd, byte[] path, int flags);
-    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
-    private static extern int DiagFstat(int fd, byte[] buf);
-    private delegate IntPtr DiagErrnoLocationDelegate();
-
-    [Fact]
-    public async Task Diag_NativeOpenat2Mechanisms()
-    {
-        if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
-        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
-        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture} kernel={Environment.OSVersion}" };
-        var pathBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
-        var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
-        var errnoLoc = Marshal.GetDelegateForFunctionPointer<DiagErrnoLocationDelegate>(
-            System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "__errno_location"));
-        int Errno() => Marshal.ReadInt32(errnoLoc());
-        foreach (var (label, flags) in new[] { ("0", 0), ("DIR", 0x10000), ("CLOEXEC", 0x80000), ("DIR+CLOEXEC", 0x90000), ("NONBLOCK", 0x800), ("DIR+NONBLOCK", 0x10800) })
-        {
-            var fd = DiagOpenatPInvoke(-100, pathBytes, flags);
-            var mode = -1;
-            if (fd >= 0)
-            {
-                var buf = new byte[144];
-                if (DiagFstat(fd, buf) == 0) mode = (int)BitConverter.ToUInt32(buf, 16);
-            }
-            lines.Add($"pinvoke-openat[{label}] fd={fd} errno={Errno()} mode16={mode}");
-        }
-        Assert.Fail(string.Join(" | ", lines));
-    }
 }
