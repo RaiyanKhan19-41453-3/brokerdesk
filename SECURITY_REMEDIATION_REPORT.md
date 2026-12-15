@@ -1159,6 +1159,45 @@ Existing coverage retained in full (exact-value size/mtime incl. empty file and 
 - Local (Docker, x86-64): focused ABI/listing tests 5/5 ✅; storage+reconcile+deletion subset 34/34 ✅; solution build ✅.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 57. Round-47 addendum — native `struct stat` size independently verified per architecture; deterministic invalid-metadata regression tests
+
+Baselines verified present: implementation `6baa12d24f19e30ded1d539762693ffa6f4c73ee`, documentation `d81472348429026737c54629a7abfe23dd1ad9ec` (= HEAD at round start; no divergence).
+
+### 57.1 Native size verification — and a correction to §56
+Round 46 documented `sizeof(struct stat)` as 144 bytes on both architectures. Direct compiler-probe verification in this round **disproved the aarch64 half of that claim**: the sizes differ by architecture.
+
+Method (two independent mechanisms, both executed on native hardware):
+1. **Compiler probe** — `scripts/verify-stat-abi.sh` compiles a probe against the host's actual C headers (`cc`, `<sys/stat.h>`) printing `sizeof(struct stat)` and `offsetof()` for `st_mode`, `st_size`, `st_mtim.tv_sec`, `st_mtim.tv_nsec`, plus the glibc version (`gnu_get_libc_version()`), and fails on any deviation from the assumed layouts. It runs as a CI step in **both** jobs on their native runners.
+2. **In-process sentinel test** — `NativeAbi_StructStatSize_RuntimeSentinelVerification` calls glibc `fstat` into a 0xFF-filled 1024-byte buffer and asserts glibc writes exactly the per-architecture native size (bytes beyond remain untouched), recording arch/libc/written size in test output.
+
+Measured results (CI, workflow 49624837640):
+
+| Architecture | libc | `sizeof(struct stat)` | `st_mode` | `st_size` | `st_mtim.tv_sec` / `tv_nsec` |
+|---|---|---|---|---|---|
+| x86-64 (`ubuntu-latest` host) | glibc 2.43 | **144** | 24 | 48 | 88 / 96 |
+| aarch64 (`ubuntu-24.04-arm`) | glibc 2.39 | **128** | 16 | 48 | 88 / 96 |
+
+(Local x86-64 spot-check on the dev host, glibc 2.44, agrees: 144, mode@24.) Every consumed offset (mode ≤28, size ≤56, mtim ≤104) lies well inside both native sizes and inside the implementation's 144-byte buffer, which is the maximum of the two — glibc writes only its own struct, so the oversized tail on aarch64 is never touched and was never a correctness bug; only its documentation was wrong. §56's “144 on both” statement is superseded by this section (history left intact): production now records per-architecture sizes explicitly (`NativeStatSizeFor`: 144/128), the probe script expects them per architecture, and the sentinel test asserts the exact per-architecture written size. The first Round-47 CI run (49623680363) failed precisely because the probe caught this — that failure is the verification working as intended; its x86-64 failures on the same run were the known SQLite nested-transaction flake (all 10 errors `SqliteConnection does not support nested transactions`), unrelated to these changes.
+
+### 57.2 Invalid-metadata regression tests
+Decode+validation was extracted from `TryStatEntry` into a pure internal helper `TryDecodeStatMetadata(ReadOnlySpan<byte>, …)` (production behaviour unchanged; `TryStatEntry` delegates after a successful `fstatat`), enabling deterministic tests with synthetic buffers — a real filesystem cannot be made to return negative sizes or out-of-range nanoseconds, and no unsafe native manipulation was introduced. A `false` result is exactly the path `ListTenantFilesAsync` counts as an inspection failure and retains, so rejection ⇒ retention-safe by construction.
+
+- `NativeMetadata_ValidBoundaries_Accepted`: zero-byte file at the epoch (size 0, sec 0, nsec 0); upper legal nanoseconds (999,999,999 → 9,999,999 ticks); valid pre-epoch timestamp (sec −1 → 1969-12-31T23:59:59Z, not rejected for negativity); documented sub-100ns truncation (123,456,789ns → 1,234,567 ticks, remainder <100ns dropped by tick arithmetic — immaterial against day-scale retention thresholds).
+- `NativeMetadata_InvalidValues_Rejected`: each invalid condition independently — size −1 and `long.MinValue`; nsec −1 and 1,000,000,000; seconds `long.MaxValue`/`long.MinValue` (unrepresentable); and a 16-byte truncated buffer (must fail closed, not throw). None can surface as an epoch/aged timestamp because rejection, not clamping, is the outcome.
+- Nanoseconds are validated **before** conversion, conversion overflow is caught as rejection (never silent clamp in the success path), and legitimate files/timestamps keep their Round-45/46 behaviour (existing exact-value listing tests unchanged and passing).
+
+### 57.3 Evidence
+- Implementation commits: `39c0acbfaa6330886f46deb9d0576a0a645a5650` (probe, sentinel test, decode-helper extraction, invalid-metadata tests, CI steps) + `51fd592fb2f909f32d4e068497d533bd9b3911a8` (per-architecture sizes 144/128) ↔ workflow **49624837640 ✅** on the exact final SHA — `build-and-test` (job 152829673972) ✅ and native `filesystem-arm64` (job 152829673381) ✅, including the Round-47 compiler-probe step in both jobs (output quoted in §57.1).
+- CI x86-64: unit 19/19 ✅ · integration **247/247** ✅ · E2E 5/5 ✅ — **271 unique tests**, 0 skipped; PostgreSQL smoke+concurrency step 8/8 ✅; production Docker build, production-image smoke, and disaster-recovery steps ✅.
+- CI native ARM64: `OpsRegressionTests` **64/64 ✅** (61 prior + 3 new: valid-boundary, invalid-rejection, sentinel size), 0 skipped; sentinel test confirms glibc writes exactly 128 bytes on aarch64.
+- Local (Docker, x86-64): new ABI/metadata/listing subset 8/8 ✅; storage+reconcile+deletion subset 34/34 ✅; `scripts/verify-stat-abi.sh` on the dev host (glibc 2.44): `sizeof_stat=144`, mode@24, size@48, mtim@88/96 ✅.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 47)
+Size/offset verification covers the two CI-validated glibc environments (x86-64 glibc 2.43/2.44, aarch64 glibc 2.39) plus the production image's glibc on x86-64; other glibc versions/kernels remain off-matrix by contract (the compiler probe would catch a different size in CI if a runner image changed, which is the intended tripwire). Invalid-metadata rejection is proven at the pure-decoder seam with synthetic buffers plus the existing listing-path inspection-failure accounting; malformed metadata cannot be produced by a real filesystem, so no end-to-end malformed-file test exists. Prior limitations (§§25–46) stand; verdict unchanged: **Accepted with limitations (controlled staging)**. No production-readiness or compliance claim is made.
+
 ### Remaining limitations (round 46)
 The gate identifies glibc and architecture, but cannot prove a given glibc/kernel pair’s `struct stat` layout beyond the validated matrix — off-matrix glibc variants remain unsupported by contract even though the gate would admit them (exact-value CI coverage is the practical guard, and it runs on both supported architectures). ARM64 evidence remains the `ubuntu-24.04-arm` runner + `OpsRegressionTests` scope (full suite on ARM64 not run). A glibc-compatibility shim that forged `gnu_get_libc_version` would pass the gate; no such environment is in the supported matrix. Prior limitations (§§25–45) stand; verdict unchanged: **Accepted with limitations (controlled staging)**. No production-readiness or compliance claim is made.
 
