@@ -1425,7 +1425,7 @@ public class PostgresHardeningTests : IDisposable
 
     private sealed class GatedStorage(IDocumentStorage inner) : IDocumentStorage
     {
-        public Func<Task>? OnListAsync;
+        public Func<Task>? OnDeleteAsync;
         public Func<Task>? AfterSaveAsync;
         public async Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default)
         {
@@ -1434,12 +1434,14 @@ public class PostgresHardeningTests : IDisposable
             return path;
         }
         public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
-        public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default) => inner.DeleteAsync(storagePath, cancellationToken);
-        public async Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default)
+        public async Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
         {
-            if (OnListAsync is not null) await OnListAsync();
-            return await inner.ListTenantFilesAsync(tenantId, cancellationToken);
+            if (OnDeleteAsync is not null) await OnDeleteAsync();
+            await inner.DeleteAsync(storagePath, cancellationToken);
         }
+        public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
+        public Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) =>
+            inner.ListTenantFilesAsync(tenantId, cancellationToken);
     }
 
     private sealed class GatedReadStreamPg(byte[] data, TaskCompletionSource started, TaskCompletionSource release) : Stream
@@ -1570,10 +1572,10 @@ public class PostgresHardeningTests : IDisposable
         var inner = provider.GetRequiredService<IDocumentStorage>();
         var listing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var gated = new GatedStorage(inner) { OnListAsync = async () => { listing.TrySetResult(); await release.Task; } };
+        var gated = new GatedStorage(inner) { OnDeleteAsync = async () => { listing.TrySetResult(); await release.Task; } };
         var reconciler = DocServiceFor(provider, db, tenant, gated);
         var reconcile = reconciler.ReconcileAsync();
-        await AwaitWithTimeout(listing.Task, "reconciliation holding lock in listing");
+        await AwaitWithTimeout(listing.Task, "reconciliation holding lock in batch deletion");
 
         var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);
         var uploader = DocServiceFor(provider2, db2, tenant2);
@@ -1600,7 +1602,7 @@ public class PostgresHardeningTests : IDisposable
         var inner = provider.GetRequiredService<IDocumentStorage>();
         var listing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var gated = new GatedStorage(inner) { OnListAsync = async () => { listing.TrySetResult(); await release.Task; } };
+        var gated = new GatedStorage(inner) { OnDeleteAsync = async () => { listing.TrySetResult(); await release.Task; } };
         var first = DocServiceFor(provider, db, tenant, gated).ReconcileAsync();
         await AwaitWithTimeout(listing.Task, "first reconciliation in listing");
         var (provider2, db2, tenant2) = ScopeFor(Ids.TenantA, Ids.FinanceAUserId);

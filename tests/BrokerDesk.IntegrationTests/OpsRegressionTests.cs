@@ -221,8 +221,8 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
             Task.FromResult(new DocumentScanResult(verdict, "fake"));
     }
 
-    private DocumentService DocService(AppDbContext db, ITenantContext tenant, IDocumentScanner? scanner = null) =>
-        new((IApplicationDbContext)db, tenant, new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })),
+    private DocumentService DocService(AppDbContext db, ITenantContext tenant, IDocumentScanner? scanner = null, IDocumentStorage? storage = null) =>
+        new((IApplicationDbContext)db, tenant, storage ?? new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })),
             _factory.Services.GetRequiredService<ITenantUserDirectory>(),
             scanner ?? new ExternalCommandDocumentScanner(Options.Create(new DocumentScannerOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance));
 
@@ -930,5 +930,104 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     public void StorageFsync_InvalidDirectoryFd_ThrowsIOException()
     {
         Assert.Throws<IOException>(() => LocalDocumentStorage.FsyncDirectory(-1));
+    }
+
+    private sealed class CancellingDeleteStorage(IDocumentStorage inner, CancellationTokenSource cancelAfter, int cancelAtCount) : IDocumentStorage
+    {
+        private int _deletes;
+        public int DeleteCalls => Volatile.Read(ref _deletes);
+        public Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default) => inner.SaveAsync(tenantId, content, fileName, cancellationToken);
+        public Task<Stream> OpenReadAsync(string storagePath, CancellationToken cancellationToken = default) => inner.OpenReadAsync(storagePath, cancellationToken);
+        public Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default) => inner.ListTenantFilesAsync(tenantId, cancellationToken);
+        public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default) => inner.ExistsAsync(storagePath, cancellationToken);
+        public async Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
+        {
+            await inner.DeleteAsync(storagePath, cancellationToken);
+            if (Interlocked.Increment(ref _deletes) >= cancelAtCount) cancelAfter.Cancel();
+        }
+    }
+
+    [Fact]
+    public async Task Reconcile_LargeCandidateSet_BatchedAndIdempotent()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var service = DocService(db, tenant);
+        service.BatchSize = 200;
+        await service.ReconcileAsync(); // clear aged leftovers from sibling tests sharing this tenant dir
+        var dir = TenantDir(_ids.TenantA);
+        for (var i = 0; i < 450; i++) WriteAged(dir, Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30));
+        for (var i = 0; i < 250; i++) WriteAged(dir, ".tmp-" + Guid.NewGuid().ToString("N"), "temp", TimeSpan.FromDays(2));
+        var referenced = await service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 keep")),
+            "keep.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId);
+        var summary = await service.ReconcileAsync();
+        Assert.Equal(450, summary.DeletedOrphanFiles);
+        Assert.Equal(250, summary.DeletedTempFiles);
+        Assert.Equal(0, summary.FailedDeletions);
+        Assert.Equal(0, summary.MissingReferencedFiles);
+        Assert.True(File.Exists(Path.Combine(_factory.DocsPath, referenced.StoragePath.Replace('/', Path.DirectorySeparatorChar))));
+        var second = await service.ReconcileAsync();
+        Assert.Equal(0, second.DeletedOrphanFiles + second.DeletedTempFiles);
+    }
+
+    [Fact]
+    public async Task Reconcile_CancelBetweenBatches_RetryConverges()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var dir = TenantDir(_ids.TenantA);
+        await DocService(db, tenant).ReconcileAsync(); // deterministic baseline in the shared tenant dir
+        var baselineGuids = Directory.GetFiles(dir).Count(f => Guid.TryParseExact(Path.GetFileName(f), "N", out _));
+        for (var i = 0; i < 350; i++) WriteAged(dir, Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30));
+        using var cts = new CancellationTokenSource();
+        var cancelling = new CancellingDeleteStorage(
+            new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = _factory.DocsPath })), cts, cancelAtCount: 250);
+        var service = DocService(db, tenant, storage: cancelling);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await service.ReconcileAsync(cts.Token));
+        var remainingGuids = Directory.GetFiles(dir).Count(f => Guid.TryParseExact(Path.GetFileName(f), "N", out _));
+        var remainingAfterCancel = remainingGuids - baselineGuids;
+        Assert.True(remainingAfterCancel is >= 1 and < 350, $"expected partial progress, {remainingAfterCancel} orphans remain");
+        // Retry with the plain storage: converges, referenced set unaffected.
+        var retry = await DocService(db, tenant).ReconcileAsync();
+        Assert.Equal(remainingAfterCancel, retry.DeletedOrphanFiles);
+        Assert.Equal(baselineGuids, Directory.GetFiles(dir).Count(f => Guid.TryParseExact(Path.GetFileName(f), "N", out _)));
+        var third = await DocService(db, tenant).ReconcileAsync();
+        Assert.Equal(0, third.DeletedOrphanFiles);
+    }
+
+    [Fact]
+    public async Task Reconcile_DeleteFailuresCountedAndRetried()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var dir = TenantDir(_ids.TenantA);
+        await DocService(db, tenant).ReconcileAsync(); // clear aged leftovers from sibling tests
+        var orphans = Enumerable.Range(0, 3).Select(_ => WriteAged(dir, Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30))).ToList();
+        var service = DocService(db, tenant);
+        // Make the tenant directory unwritable: every unlink fails (EACCES), sweep must report
+        // failures honestly and delete nothing (also: referenced-set read already succeeded).
+        if (OperatingSystem.IsWindows()) return; // unix permission-bit manipulation is Linux-only; CI runs Linux
+        var mode = File.GetUnixFileMode(dir);
+        try
+        {
+            File.SetUnixFileMode(dir, mode & ~UnixFileMode.UserWrite);
+            var summary = await service.ReconcileAsync();
+            Assert.Equal(3, summary.FailedDeletions);
+            Assert.Equal(0, summary.DeletedOrphanFiles);
+            Assert.All(orphans, f => Assert.True(File.Exists(f)));
+        }
+        finally { File.SetUnixFileMode(dir, mode); }
+        var retry = await service.ReconcileAsync();
+        Assert.Equal(3, retry.DeletedOrphanFiles);
+        Assert.All(orphans, f => Assert.False(File.Exists(f)));
+    }
+
+    [Fact]
+    public async Task Reconcile_DatabaseDisposed_NoDeletions()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var orphan = WriteAged(TenantDir(_ids.TenantA), Guid.NewGuid().ToString("N"), "orphan", TimeSpan.FromDays(30));
+        var service = DocService(db, tenant);
+        db.Dispose();
+        await Assert.ThrowsAnyAsync<Exception>(async () => await service.ReconcileAsync());
+        Assert.True(File.Exists(orphan)); // DB failure before any deletion decision: nothing deleted
+        File.Delete(orphan); // self-cleanup: do not leak aged orphans into sibling tests sharing this tenant dir
     }
 }

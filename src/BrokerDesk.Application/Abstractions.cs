@@ -169,6 +169,8 @@ public interface IDocumentStorage
     /// <summary>Lists direct children of the tenant directory (containment-checked, dirfd-based).
     /// Missing tenant directory yields an empty list. Symlinks are reported, never followed.</summary>
     Task<IReadOnlyList<StoredFileEntry>> ListTenantFilesAsync(Guid tenantId, CancellationToken cancellationToken = default);
+    /// <summary>Containment-checked existence probe for a stored relative path (false if absent).</summary>
+    Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Malware-scan verdict for an uploaded document. Unavailable means the configured

@@ -82,14 +82,17 @@ public sealed class BrokerDeskBackgroundService(IServiceProvider services, ILogg
                 var created = await renewals.RunScanAsync(ct);
                 if (created > 0) logger.LogInformation("Renewal scan created {Count} renewal(s) for tenant {TenantId}", created, tenantId);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { logger.LogError(ex, "Renewal scan failed for tenant {TenantId}", tenantId); }
             try
             {
+                var sweepStarted = DateTime.UtcNow;
                 var summary = await documents.ReconcileAsync(ct);
-                if (summary.DeletedTempFiles + summary.DeletedOrphanFiles > 0 || summary.MissingReferencedFiles > 0)
-                    logger.LogWarning("Document reconciliation for tenant {TenantId}: deletedTemp={DeletedTemp} deletedOrphans={DeletedOrphans} missingReferenced={Missing} unknownKept={Unknown}",
-                        tenantId, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.MissingReferencedFiles, summary.UnknownFilesKept);
+                if (summary.DeletedTempFiles + summary.DeletedOrphanFiles + summary.FailedDeletions > 0 || summary.MissingReferencedFiles > 0)
+                    logger.LogWarning("Document reconciliation for tenant {TenantId} completed in {DurationMs}ms: deletedTemp={DeletedTemp} deletedOrphans={DeletedOrphans} failedDeletions={Failed} missingReferenced={Missing} unknownKept={Unknown}",
+                        tenantId, (long)(DateTime.UtcNow - sweepStarted).TotalMilliseconds, summary.DeletedTempFiles, summary.DeletedOrphanFiles, summary.FailedDeletions, summary.MissingReferencedFiles, summary.UnknownFilesKept);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { logger.LogError(ex, "Document reconciliation failed for tenant {TenantId}", tenantId); }
         }
 

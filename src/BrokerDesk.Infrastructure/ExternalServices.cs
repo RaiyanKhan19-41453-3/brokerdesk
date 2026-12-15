@@ -351,6 +351,23 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         finally { close(rootFd); }
     }
 
+    public Task<bool> ExistsAsync(string storagePath, CancellationToken cancellationToken = default)
+    {
+        var segments = SplitAndValidate(storagePath);
+        var rootFd = OpenRootFd();
+        try
+        {
+            try
+            {
+                var fd = OpenBeneath(rootFd, string.Join("/", segments), O_RDONLY | O_CLOEXEC);
+                close(fd);
+                return Task.FromResult(true);
+            }
+            catch (FileNotFoundException) { return Task.FromResult(false); }
+        }
+        finally { close(rootFd); }
+    }
+
     public Task DeleteAsync(string storagePath, CancellationToken cancellationToken = default)
     {
         var segments = SplitAndValidate(storagePath);

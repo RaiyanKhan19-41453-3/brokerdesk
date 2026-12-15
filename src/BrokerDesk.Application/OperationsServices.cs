@@ -459,7 +459,7 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     }
 
     /// <summary>Document reconciliation summary for one tenant-cycle.</summary>
-    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept);
+    public sealed record ReconciliationSummary(int DeletedTempFiles, int DeletedOrphanFiles, int MissingReferencedFiles, int UnknownFilesKept, int FailedDeletions);
 
     internal TimeSpan TempMaxAge { get; set; } = TimeSpan.FromHours(24);
     internal TimeSpan OrphanMaxAge { get; set; } = TimeSpan.FromDays(7);
@@ -485,47 +485,75 @@ public sealed class DocumentService(IApplicationDbContext db, ITenantContext ten
     {
         var tenantId = Guard.RequireTenant(tenant);
         ct.ThrowIfCancellationRequested();
-        // Round 39: reconciliation runs UNDER the tenant-row lock (same lock uploads hold for
-        // their whole scan->store->metadata transaction), so it can never observe or delete a
-        // file belonging to an in-flight upload. The referenced set is read after lock
-        // acquisition, deletions happen while the lock is held, and the transaction commits at
-        // the end (rollback on any failure releases the lock; filesystem deletions already made
-        // were of objects proven unreferenced under lock — the safe direction). If the reference
-        // query itself fails, nothing has been listed or deleted yet.
-        using var tx = db.BeginTransaction();
-        await db.LockTenantRowAsync(tenantId, ct);
-        var referenced = await db.Documents.AsNoTracking().Select(d => d.StoragePath).ToListAsync(ct);
-        var referencedSet = new HashSet<string>(referenced, StringComparer.Ordinal);
+
+        // Round 40 design — snapshot, then locked revalidation batches:
+        // Phase 1 (NO lock): read the referenced set and enumerate the tenant directory to
+        //   nominate candidates (aged temps / aged unreferenced GUID files). A snapshot race
+        //   here is harmless: nomination only ever over-approximates, and every deletion is
+        //   revalidated under the lock in phase 2. An idle sweep (the common case every two
+        //   minutes) therefore takes no tenant lock at all.
+        // Phase 2 (bounded batches, tenant lock held per batch): re-read the referenced set
+        //   under the lock, then delete only candidates still unreferenced. Uploads cannot be
+        //   in flight during a batch (same lock), and an aged candidate cannot become referenced
+        //   afterwards (GUID names are never adopted by later uploads). Between batches the lock
+        //   is released and uploads proceed. At most BatchSize deletions per lock acquisition,
+        //   and at most MaxBatches batches per sweep (the remainder converges next cycle).
+        // Safety invariant unchanged: no deletion decision is ever made from phase-1 data alone.
+        var referencedSnapshot = await db.Documents.AsNoTracking().Select(d => d.StoragePath).ToListAsync(ct);
+        var snapshotSet = new HashSet<string>(referencedSnapshot, StringComparer.Ordinal);
         var files = await storage.ListTenantFilesAsync(tenantId, ct);
         var present = new HashSet<string>(files.Select(f => f.RelativePath), StringComparer.Ordinal);
-        var missing = referencedSet.Count(r => !present.Contains(r));
+        var missing = snapshotSet.Count(r => !present.Contains(r));
         if (missing > 0)
             logger?.LogWarning("Document reconciliation tenant {TenantId}: {Missing} referenced document file(s) missing from storage", tenantId, missing);
 
-        var deletedTemp = 0; var deletedOrphans = 0; var unknownKept = 0;
         var now = DateTime.UtcNow;
+        var candidates = new List<(StoredFileEntry File, bool IsTemp)>();
+        var unknownKept = 0;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
-            if (referencedSet.Contains(file.RelativePath)) continue;
+            if (snapshotSet.Contains(file.RelativePath)) continue;
             var name = file.RelativePath[(file.RelativePath.IndexOf('/') + 1)..];
             var isTemp = name.StartsWith(".tmp-", StringComparison.Ordinal);
             var isGuidName = Guid.TryParseExact(name, "N", out _);
-            var deletable = !file.IsSymlink && ((isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge));
-            if (!deletable) { unknownKept++; continue; }
-            try
-            {
-                await storage.DeleteAsync(file.RelativePath, ct);
-                if (isTemp) deletedTemp++; else deletedOrphans++;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger?.LogWarning(ex, "Document reconciliation could not delete {RelativePath}", file.RelativePath);
-            }
+            var eligible = !file.IsSymlink && ((isTemp && now - file.LastWriteUtc > TempMaxAge) || (isGuidName && now - file.LastWriteUtc > OrphanMaxAge));
+            if (eligible) candidates.Add((file, isTemp)); else unknownKept++;
         }
-        await tx.CommitAsync(ct);
-        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept);
+        if (candidates.Count == 0)
+            return new ReconciliationSummary(0, 0, missing, unknownKept, 0);
+
+        var deletedTemp = 0; var deletedOrphans = 0; var failedDeletions = 0;
+        for (var batchStart = 0; batchStart < candidates.Count && batchStart / BatchSize < MaxBatches; batchStart += BatchSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var tx = db.BeginTransaction();
+            await db.LockTenantRowAsync(tenantId, ct);
+            var referencedNow = await db.Documents.AsNoTracking().Select(d => d.StoragePath).ToListAsync(ct);
+            var referencedNowSet = new HashSet<string>(referencedNow, StringComparer.Ordinal);
+            foreach (var (file, isTemp) in candidates.Skip(batchStart).Take(BatchSize))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (referencedNowSet.Contains(file.RelativePath)) continue; // became referenced since snapshot: never delete
+                if (!await storage.ExistsAsync(file.RelativePath, ct)) continue; // already gone (e.g. concurrent sweep): don't double-count
+                try
+                {
+                    await storage.DeleteAsync(file.RelativePath, ct);
+                    if (isTemp) deletedTemp++; else deletedOrphans++;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failedDeletions++;
+                    logger?.LogWarning(ex, "Document reconciliation could not delete {RelativePath}", file.RelativePath);
+                }
+            }
+            await tx.CommitAsync(ct);
+        }
+        return new ReconciliationSummary(deletedTemp, deletedOrphans, missing, unknownKept, failedDeletions);
     }
+
+    internal int BatchSize { get; set; } = 200;
+    internal int MaxBatches { get; set; } = 20;
 
     public async Task<StoredDocument> GetAsync(Guid id, CancellationToken ct = default) =>
         await Guard.RequireFound(db.Documents.FirstOrDefaultAsync(d => d.Id == id, ct), "Document");
