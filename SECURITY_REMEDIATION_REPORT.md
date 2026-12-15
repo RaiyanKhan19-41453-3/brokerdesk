@@ -824,6 +824,32 @@ The probe runner now starts **after** releasing `_gate`: publication (TCS assign
 - Local (Docker): unit 19 ✅ · integration/regression 181 ✅ · E2E 5 ✅ — **205 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 43. Round-33 addendum — hostile full-system audit: two GET-mutation CSRF defects found and fixed
+
+Baseline verified: HEAD `25c51bbe0984b3858ce41a6c1212f28f10c6603b` = remote `main`, clean tree. Method: call-chain inspection (HTTP → controller → service → persistence) across every controller/service, plus live probes on the running stacks in prior rounds re-verified where relevant. Only demonstrated defects were changed.
+
+### 43.1 Findings fixed
+1. **P1 — `TenantsController.ToggleActive` reachable by GET (CSRF-able agency deactivation).** The action had no verb restriction while its `UsersAdmin` counterpart correctly carries `[HttpPost, ValidateAntiForgeryToken]`. A platform admin following an attacker link as a top-level GET navigation (which sends `SameSite=Lax` cookies) would flip an agency's `IsActive` — locking that agency's users out (middleware treats inactive/non-existent tenant contexts as signed-out) or reactivating a suspended agency. Pre-fix reproduction in tests: GET returned 302 through the mutating path. Fix: `[HttpPost, ValidateAntiForgeryToken]`. Regression test asserts GET matches no mutating route (404) and `IsActive` is unchanged.
+2. **P1 — `CarriersController.Create` (model overload) lacked `[HttpPost]`.** The global auto-antiforgery filter applies only to POST, so a GET with query-string model binding reached the mutating overload with no token at all (pre-fix observed: GET executed the create path and 500'd inside it rather than rendering the form). Impact: authenticated-staff click-jacking-style creation of junk carriers / code squatting on unique carrier codes. Fix: `[HttpPost, ValidateAntiForgeryToken]` on the POST overload (the parameterless GET form overload remains). Regression test: GET with `Name/Code` query parameters creates nothing and lands on the form (200), never the mutating overload.
+
+### 43.2 Areas audited with no defect found (evidence, not assumption)
+- **Verb/antiforgery sweep:** every other mutating action across all 8 controllers carries `[HttpPost, ValidateAntiForgeryToken]` (plus the global auto-validate filter); the only GET mutation remaining is `ConfirmEmail`, which is token-gated by design (proves mailbox ownership; activation stays a separate agency decision). Read-only GETs (exports, statements, downloads) mutate nothing except the documented download audit row.
+- **Financial state machines:** quotation/proposal/policy/claim transitions are whitelist-enforced (`WorkflowRules`, no self-transitions, terminal states closed) — verified in code and by the PG concurrency suites.
+- **Payment idempotency:** replay detection plus race-winner reload under the unique `(TenantId, IdempotencyKey)` indexes; concurrent exact-fit/overpayment behaviour proven on PostgreSQL in earlier rounds and still green.
+- **Actor authorization at mutation:** catalog/customer/payment/commission/claim/proposal services revalidate DB roles after tenant locks (Rounds 11–14, held-lock PG tests still passing); no client-supplied tenant identifier reaches persistence (tenant context is server-derived; registration validates the tenant server-side).
+- **Documents:** tenant-filtered reads, customer-ownership checks in the controller, canonical content types, size/signature validation (explicitly not AV — runbook prerequisite stands).
+- **Background jobs:** tenant-scoped renewal scans (idempotent cycle keys), lease-claimed at-least-once notification dispatch — unchanged, suites green.
+
+### 43.3 Evidence
+- Implementation commit `cc9dd65d6236cc73f795a291877e55830b95068a` ↔ workflow **49482119863 ✅** (pre-fix reproduction: both new tests failed against the defective code — ToggleActive GET 302 through the mutation, Carriers GET 500 inside the create path — and pass after the fix).
+- Local (Docker): unit 19 ✅ · integration/regression 183 ✅ · E2E 5 ✅ — **207 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 33)
+No other demonstrated defects were found in this round's sweep; that is a statement about the areas exercised, not a proof of absence everywhere. Standing limitations unchanged: single-instance topology, operator prerequisites (TLS/proxy, malware scanning, scheduled off-host restore-tested backups, legal configuration), at-least-once email, per-instance rate limiting. **Verdict: Accepted with limitations** (controlled staging; production-required prerequisites as previously documented).
+
 ### Remaining limitations (round 32)
 In-flight sharing is proven at the probe-listener level with gated delegates and, for the driver leg, by the real-PostgreSQL reachable/unreachable tests plus Round-29/30 paused-container exercises; a gated *driver-level* stall cannot be injected into Npgsql from xUnit without a controllable proxy, so that specific overlap-under-stall remains live-probe evidence rather than an automated assertion. Prior limitations (§§25–31) stand.
 
