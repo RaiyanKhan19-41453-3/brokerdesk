@@ -123,8 +123,6 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         var arch => throw new PlatformNotSupportedException($"LocalDocumentStorage requires Linux openat on x86_64/aarch64 (this host: {arch}).")
     };
 
-    private static readonly SyscallOpenatDelegate LibcSyscallOpenat =
-        Marshal.GetDelegateForFunctionPointer<SyscallOpenatDelegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
     private delegate long SyscallRenameat2Delegate(long number, int olddirfd, byte[] oldpath, int newdirfd, byte[] newpath, uint flags);
 
     private static readonly IntPtr LibcHandle = NativeLibrary.Load("libc.so.6");
@@ -138,6 +136,8 @@ public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> option
         Marshal.GetDelegateForFunctionPointer<SyscallOpenat2Delegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
     private static readonly SyscallRenameat2Delegate LibcSyscallRenameat2 =
         Marshal.GetDelegateForFunctionPointer<SyscallRenameat2Delegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
+    private static readonly SyscallOpenatDelegate LibcSyscallOpenat =
+        Marshal.GetDelegateForFunctionPointer<SyscallOpenatDelegate>(NativeLibrary.GetExport(LibcHandle, "syscall"));
 
     private static int Openat2Beneath(int dirFd, string relativePath, int flags, uint mode)
     {
