@@ -1615,11 +1615,11 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.True(File.Exists(justYoung));
     }
 
-    // TEMPORARY diagnostic v6 (Round 45): isolate open mechanisms on ARM64.
+    // TEMPORARY diagnostic v7 (Round 45): flag matrix for ARM64 openat.
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
     private static extern int DiagOpenatPInvoke(int dirfd, byte[] path, int flags);
-    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-    private static extern long DiagSyscallPInvoke2(long number, int dirfd, byte[] path, int flags, int mode);
+    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int DiagFstat(int fd, byte[] buf);
     private delegate IntPtr DiagErrnoLocationDelegate();
 
     [Fact]
@@ -1627,25 +1627,23 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
     {
         if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
-        var filePath = Path.Combine(dir, "probe.txt");
-        await File.WriteAllTextAsync(filePath, "x");
-        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
+        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture} kernel={Environment.OSVersion}" };
+        var pathBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
         var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
         var errnoLoc = Marshal.GetDelegateForFunctionPointer<DiagErrnoLocationDelegate>(
             System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "__errno_location"));
         int Errno() => Marshal.ReadInt32(errnoLoc());
-        var dirBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
-        var fileBytes = System.Text.Encoding.UTF8.GetBytes(filePath + "\0");
-        // Managed open of file + dir (control)
-        try { using var fh = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read); lines.Add($"managed-file-open ok"); } catch (Exception ex) { lines.Add($"managed-file-open threw {ex.GetType().Name}: {ex.Message}"); }
-        try { using var fh = File.OpenHandle(dir, FileMode.Open, FileAccess.Read); lines.Add($"managed-dir-open ok"); } catch (Exception ex) { lines.Add($"managed-dir-open threw {ex.GetType().Name}: {ex.Message}"); }
-        // P/Invoke openat fixed-proto on FILE (O_RDONLY) and DIR (O_RDONLY|O_DIRECTORY)
-        var f1 = DiagOpenatPInvoke(-100, fileBytes, 0); lines.Add($"pinvoke-openat-file fd={f1} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
-        var f2 = DiagOpenatPInvoke(-100, dirBytes, 0x10000); lines.Add($"pinvoke-openat-dir flags=DIR fd={f2} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
-        var f3 = DiagOpenatPInvoke(-100, dirBytes, 0); lines.Add($"pinvoke-openat-dir flags=0 fd={f3} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
-        // P/Invoke syscall openat (56)
-        var f4 = DiagSyscallPInvoke2(56, -100, dirBytes, 0x10000, 0); lines.Add($"pinvoke-syscall56-dir fd={f4} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
-        var f5 = DiagSyscallPInvoke2(56, -100, fileBytes, 0, 0); lines.Add($"pinvoke-syscall56-file fd={f5} errno={Errno()} clrLast={Marshal.GetLastWin32Error()}");
+        foreach (var (label, flags) in new[] { ("0", 0), ("DIR", 0x10000), ("CLOEXEC", 0x80000), ("DIR+CLOEXEC", 0x90000), ("NONBLOCK", 0x800), ("DIR+NONBLOCK", 0x10800) })
+        {
+            var fd = DiagOpenatPInvoke(-100, pathBytes, flags);
+            var mode = -1;
+            if (fd >= 0)
+            {
+                var buf = new byte[144];
+                if (DiagFstat(fd, buf) == 0) mode = (int)BitConverter.ToUInt32(buf, 16);
+            }
+            lines.Add($"pinvoke-openat[{label}] fd={fd} errno={Errno()} mode16={mode}");
+        }
         Assert.Fail(string.Join(" | ", lines));
     }
 }
