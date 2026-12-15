@@ -1061,6 +1061,29 @@ Every per-candidate operation now sits inside its own isolation boundary with di
 - Local (Docker): unit 19 ✅ · integration/regression 231 ✅ · E2E 5 ✅ — **255 unique tests**, 0 skipped; **0 compiler warnings**. Device-node creation is permit-gated in this environment (`mknod` EPERM for the app user): the device test explicitly falls back to a symlink-to-`/dev/null` non-regular classification case and asserts that, rather than silently skipping (the Round-41 classification code path is identical for real device nodes — `fstat` mode type bits).
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 54. Round-44 addendum — descriptor ownership contract, stat-only metadata, adversarial deletion races closed
+
+Baseline verified: HEAD `b52b5b8a61be3764d472454974c13feb56e76f66` = remote `main`, clean tree.
+
+### 54.1 Double-close defect (P2) — fixed by ownership contract
+Confirmed in code: `OpenOrCreateDirectoryFdReadOnly` (and its create-mode twin) returned the caller's `startFd` itself for an empty segment chain (`ownsCurrent=false` threads through), while callers in `DeleteAsync`/`DeleteRegularFileAsync` closed both the returned `dirFd` and `rootFd` — the same descriptor number twice. If the number were reused between closes by a concurrent open, an unrelated descriptor could be closed. Fix is structural, not conditional: both helpers now `dup(startFd)` on entry and always return a freshly owned descriptor (ownership transfers exactly once at return; intermediate descriptors are closed exactly once on advance; failures dispose the owned current). Every helper now has the same contract: **the caller owns and closes exactly the fd returned, never its input fd.** Regression coverage: root-level regular/symlink deletes, nested deletes, missing parents, concurrent root+nested deletes (20 parallel deletes then successful save/read afterwards — an fd-reuse corruption would surface as failures), plus all prior storage suites.
+
+### 54.2 Symlink-following metadata lookup eliminated
+Listing previously classified via `fstatat(AT_SYMLINK_NOFOLLOW)` and then called `FileInfo.Length` — a second path-based lookup that follows symlinks and could observe a swapped-in different object (also the source of the R43 `UnixFileMode`/mtime-offset mistakes). Size and mtime now come from the *same* `fstatat` buffer (arch-correct `st_size`/`st_mtim` offsets), so classification, size, and timestamp are one no-follow observation. Residual honesty: enumeration→stat is still two syscalls (readdir then fstatat by name under the pinned dirfd); a swap in between yields the *new* object's classification (regular/symlink/special accordingly) — safe direction, and deletion re-verifies identity under the tenant lock regardless.
+
+### 54.3 Descriptor-verified deletion: adversarial coverage
+`DeleteRegularFileAsync` sequence (unchanged guarantees): openat2 NO_SYMLINKS+NONBLOCK → regular-type verify → record (dev,ino) → renameat2 NOREPLACE to GUID trash name → identity+type re-verify on the renamed object → unlink → directory fsync. Round-44 deterministic tests (internal hooks only, cleared in `finally`; hooks act only on the test's own filenames): candidate replaced by symlink before open → `NotRegular`, target intact (containment refusal at open is now mapped to `NotRegular` instead of escaping as an exception); replaced by FIFO before open → `NotRegular`, no block; swapped after open but before rename → identity mismatch detected, original name restored with the swapped object in place, nothing deleted; restoration blocked by an occupier file → outcome `NotRegular` with the swapped object preserved under its trash name for operator recovery (never silently dropped, never overwriting the occupier); trash-name collision → rename fails safely, original untouched; unlink failure (trash replaced by a directory) → `IOException`, residual directory visible for operators; missing candidate → `Missing`; pre-cancelled token → cancellation propagates, file intact. Threat model stated plainly: normal application operations and other BrokerDesk instances are fully prevented from racing deletion (tenant lock + identity verification); a privileged volume writer who can also anticipate the random trash name inside the rename→unlink window remains outside what name-based unlink can defend — documented, not disguised.
+
+### 54.4 Evidence
+- Implementation commit `b72a9b4268a9009b5336140cdf8a9e44d45a0344` ↔ workflow **49544524003 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 238 ✅ · E2E 5 ✅ — **262 unique tests**, 0 skipped; **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 44)
+The trash-window residual (§54.3) is bounded to privileged volume writers; enumeration→stat swaps can misclassify an entry's metadata for that cycle only (deletion decisions are re-verified under lock regardless). Prior limitations (§§25–43) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 43)
 The trash-name swap window (§53.2) is bounded to privileged volume writers and documented. Enumeration still materialises per-tenant entry lists (measured: 12,000-file tenant converges across capped sweeps with `SweepIncomplete` honestly reported; cursor streaming remains future work if tenants reach six figures). Prior limitations (§§25–42) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 

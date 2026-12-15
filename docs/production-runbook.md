@@ -433,7 +433,10 @@ failed, suspicious, missing or incomplete, Information for a clean zero-result s
 Special entries (FIFOs, sockets, devices, directories, symlinks) are classified by `fstat`
 and always retained; a growing suspicious/unknown count means something non-document is being
 written into the volume — investigate manually. Do not hand-delete GUID
-  finals by age — let reconciliation do it.
+  finals by age — let reconciliation do it. If reconciliation deletion hits an identity mismatch
+  (file swapped mid-operation), the object is restored to its original name or, if that name is
+  occupied by then, preserved under a hidden `.del-*` name for manual inspection — never silently
+  dropped; treat any `.del-*` survivors as an operator investigation item, not garbage.
 - `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
   passwords) must never be used in a Production deployment; startup now refuses demo seeding in
   Production, but `ASPNETCORE_ENVIRONMENT=Development` in production would bypass several
