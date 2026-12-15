@@ -409,6 +409,10 @@ performed or verified by anything in this repository.
   strategy cannot wrap the explicit transactions the services use, so transient DB failures
   surface as errors/5xx for restart-and-retry at the infrastructure level. Do not re-add
   `EnableRetryOnFailure` without wrapping units of work in an execution strategy.
+- Uploads publish via a GUID temp object + atomic rename; a process kill mid-write can orphan a
+  hidden `.tmp-*` file inside a tenant directory (never a partial final document). Deleting stale
+  `.tmp-*` files older than your longest upload window is safe cleanup; GUID-named final objects
+  are never touched by that rule.
 - `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
   passwords) must never be used in a Production deployment; startup now refuses demo seeding in
   Production, but `ASPNETCORE_ENVIRONMENT=Development` in production would bypass several

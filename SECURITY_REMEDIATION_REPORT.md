@@ -914,6 +914,27 @@ Cancellation between scan→storage→metadata: scan cancellation stores nothing
 - Local (Docker): unit 19 ✅ · integration/regression 201 ✅ · E2E 5 ✅ — **225 unique tests**, 0 skipped on the final run; PostgreSQL standalone repeat 34 executions from the prior round unchanged in scope (suites also green within the full run). **0 compiler warnings.** One intermediate full-suite run failed a single unrelated test (`PolicyMatrix_ValidAndUnauthorizedUsers`, SQLite shared-cache "unable to delete/modify user-function" contention — previously observed flake in Rounds 21/24) and passed on rerun; reported here rather than silently rerun. E2E disaster-recovery drill re-verified locally after the storage rewrite (exit 0).
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 47. Round-37 addendum — storage collision regression fixed: GUID names, exclusive temp creation, atomic rename publication
+
+### 47.1 Root cause
+Round 36's `LocalDocumentStorage.SaveAsync` used `Path.GetFileName(fileName)` as the physical name with `O_CREAT|O_TRUNC`. Two uploads from one tenant with the same filename therefore targeted the identical file: the second silently truncated the first, and concurrent uploads could interleave/corrupt each other. Partial writes also landed directly at final paths.
+
+### 47.2 Fix
+Physical names are now server-generated GUIDs, independent of the user filename (original name survives only as `StoredDocument.FileName` display metadata; historical `tenant/originalname` paths remain readable — no data migration). Publication protocol inside the tenant directory (all operations still dirfd-relative under the Round-36 kernel containment): create a GUID temp object with `O_CREAT|O_EXCL`, write + flush-to-disk, then publish with `renameat2(RENAME_NOREPLACE)` (syscall 316 x86_64 / 276 aarch64). Existing objects can never be truncated or overwritten; temp/final GUID collisions retry with fresh names (bounded 8). Any failure or cancellation unlinks **only that attempt's own temp object** (verified: a neighbouring good object is untouched and no temp remains). Consistency guarantee, stated precisely: a *final* object is always either absent or complete (rename happens only after full write+flush); filesystem and PostgreSQL are **not** transactionally atomic together — DB failure after storage still deletes the blob via the service catch path, and a process kill mid-write can orphan a recognisable `.tmp-*` file (inert; runbook documents safe stale-temp cleanup). Containment (openat2 RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS, mkdirat/unlinkat, fail-closed off-Linux) is unchanged and re-verified by the Round-36 symlink suite plus new intermediate/nested/tenant-dir escape legs.
+
+### 47.3 Tests (deterministic gates, real filesystem/process behaviour)
+Sequential same-filename saves → distinct paths, first content untruncated, physical names opaque; concurrent gated same-filename storage uploads → both in flight simultaneously, distinct paths, contents uncorrupted; cancelled write → zero objects left, retry succeeds; failing write → own temp cleaned, pre-existing object byte-intact, exactly one file remains; service-level duplicate filenames → two metadata rows, original filename preserved on both, downloads return each correct content. (Service-level *concurrent* uploads serialize on the tenant row lock on PostgreSQL and one writer on SQLite, so byte-overlap concurrency is proven at the storage layer where it can actually occur — stated in the test.)
+
+### 47.4 Evidence
+- Implementation commit `ef9021aba4476720a7da2a2d2a51fb6f47320614` ↔ workflow **49501441137 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 206 ✅ · E2E 5 ✅ — **230 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**; E2E disaster-recovery drill re-verified locally after the storage rewrite.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 37)
+FS/DB non-atomicity is inherent (compensating delete + orphan-temp pruning documented; a kill between storage and metadata can orphan a complete-but-unreferenced GUID file, which backup sets capture harmlessly). Scanner and containment guarantees from Rounds 34–36 stand unchanged. Prior limitations (§§25–36) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 36)
 Kernel containment protects the storage root boundary, not integrity against actors with volume write access; scanner binaries remain operator-owned (startup probe proves executability, not detection quality); a wrong-architecture ELF can pass the format sniff and launch probe only to fail per-upload fail-closed (documented). Prior limitations (§§25–35) stand.
 
