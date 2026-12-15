@@ -189,13 +189,18 @@ docker run --rm -v brokerdesk-prod_dataprotection:/data/dataprotection alpine sh
 `/health` returns JSON with a per-component breakdown (Round 29), e.g.
 `{"status":"Unhealthy","checks":[{"name":"database","status":"Unhealthy"},{"name":"documents","status":"Healthy"}]}`
 — exception text is never included (diagnostics are in the logs). The database probe is
-single-flight with a ~3s budget (Round 30): concurrent health requests share one underlying
+single-flight with a ~3s budget (Rounds 30–31): concurrent health requests share one underlying
 probe (results memoised for ~1s), so repeated probes during an outage cannot pile up
 background operations or exhaust the connection pool — at most one probe connection is held
-while it settles. A hung/paused PostgreSQL therefore surfaces as 503 within ~3s per request
-instead of hanging the probe, and the documents check still reports independently. Probe
-cancellation is host-shutdown-aware; see SECURITY_REMEDIATION_REPORT.md §40 for the exact
-lifecycle guarantees and the driver-cancellation caveat. Startup also probes the DataProtection keys path for writability and fails immediately
+while it settles. Publication is race-safe (the in-flight holder is published before the probe
+starts and cleared identity-checked on completion), and every created scope is disposed
+exactly once by the probe that owns it, including when scope creation or DbContext resolution
+itself fails — a failed probe can never poison later checks. A hung/paused PostgreSQL therefore
+surfaces as 503 within ~3s per request instead of hanging the probe, and the documents check
+still reports independently. Caller timeout is not the same as cancellation: if Npgsql ignores
+the probe token during a stall, callers still stop waiting at the budget while the single
+shared probe settles in the background (bounded to one operation; stated plainly in §40).
+Probe cancellation is host-shutdown-aware. Startup also probes the DataProtection keys path for writability and fails immediately
 with an actionable message if the volume is missing/unwritable or wrongly owned (app UID 1000).
 
 `/health` checks database **and** document-storage writability (a missing/unwritable documents

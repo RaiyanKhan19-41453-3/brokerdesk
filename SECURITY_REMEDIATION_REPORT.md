@@ -778,6 +778,35 @@ The Round-29 probe spawned a `Task.Run` per health request and abandoned it afte
 - Local (Docker): unit 19 ✅ · integration/regression 173 ✅ · E2E 5 ✅ — **197 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 41. Round-31 addendum — single-flight task publication race and poisoned-probe defects fixed
+
+### 41.1 Root causes (confirmed in Round-30 code)
+1. **Synchronous-completion publication race:** `_inflight ??= ProbeAndRememberAsync()` invokes the async method before assignment completes. If the probe completes synchronously, its cleanup runs first (clearing `_inflight`, setting the cache), and the outer assignment then stores the already-completed task — a stale task remains published as "in-flight" forever, pinning its result for all future callers.
+2. **Poisoned in-flight task on initialization failure:** scope creation sat *outside* the probe's try, and `ProbeAndRememberAsync` only cleared `_inflight` on the success path. A `CreateScope()` (or other pre-try) failure faulted the published task permanently — every later health check would await that faulted task and never probe again.
+
+### 41.2 Chosen design
+Publication is restructured around a `TaskCompletionSource` holder: under the lock, the TCS task is assigned to `_inflight` **before** the probe runner is invoked. The runner funnels every outcome (healthy, unavailable, scope-creation failure, DbContext-resolution failure, DB error, cancellation, shutdown) into a result, then — under the lock — records the cache and identity-clears `_inflight` (`ReferenceEquals`), and only then completes the TCS. Synchronous completion re-enters the reentrant lock and clears correctly; there is no assignment-after-completion window. Scope creation is inside the probe's try with null-safe `finally` disposal, so every successfully created scope is disposed exactly once and initialization failures dispose nothing (nothing was created). The runner never faults (unexpected escapes are caught and funnelled to Unhealthy through the same cleanup), so the discarded runner task cannot lose exceptions. All Round-30 guarantees are preserved: one underlying probe at a time, shared by concurrent callers, 1s result memoisation, per-caller wait bound, shutdown-linked cancellation, scope owned by the probe until it settles.
+
+### 41.3 Deterministic tests (observable behaviour, gates/counters only)
+- Synchronous success with cache expiry → each call starts a new probe (count increments; the stale-task bug pinned it at 1).
+- Synchronous unavailable → Unhealthy, then flips to Healthy on the next probe (recovery, no poisoning).
+- Synchronous throw from the probe delegate → Unhealthy (not propagated), then Healthy.
+- Scope-creation throws (counting flaky factory) → Unhealthy with zero scopes created/disposed, next call Healthy with exactly one scope created+disposed.
+- DbContext-resolution throws → Unhealthy, created scope disposed exactly once, next call Healthy (2 created / 2 disposed).
+- Three concurrent callers sharing one scope-creation failure → all Unhealthy from a single attempt, then recovery.
+- Shutdown mid-probe → probe observes cancellation, scope disposed exactly once after settle.
+Plus all Round-30 lifecycle tests (single-flight under gated stall, cancel-before-start, real-PostgreSQL reachable/unreachable legs) still passing. Live paused-PostgreSQL re-verification on the rebuilt production image: 503 in ~3.0s per probe (×3), recovery on unpause.
+
+### 41.4 Evidence
+- Implementation commit `eada68fdbacfaa06df940c8015cbfcbe93f4c5b4` ↔ workflow **49344525073 ✅** (head SHA verified).
+- Local (Docker): unit 19 ✅ · integration/regression 180 ✅ · E2E 5 ✅ — **204 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**. One full-suite attempt failed 36 PostgreSQL tests with `28P01 password authentication failed` because the paused-DB exercise's exported test `POSTGRES_PASSWORD` leaked into `run-tests.sh`'s connection string in the same shell session; with a clean environment the identical suite passed in full (reported here rather than silently rerun — the failure was environmental, in the test harness invocation, not the code).
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 31)
+Unchanged from §40: if Npgsql ignores cancellation during a stall, the single shared probe continues to its driver timeout in the background (bounded to one; callers are protected, the operation is not forcibly aborted — never claimed otherwise). The 1s memoisation can delay transitions by ≤1s. Prior limitations (§§25–30) stand.
+
 ### Remaining limitations (round 30)
 If the driver disregards cancellation during a stalled read, the single shared probe keeps running to its driver timeout in the background (bounded to one; its scope/connection settle with it) — callers are protected, the operation is not forcibly aborted, and this is stated rather than dressed up as cancellation. The 1s result memoisation can delay Healthy/Unhealthy transitions by up to ~1s after recovery/outage onset. Prior limitations (§§25–29) stand.
 
