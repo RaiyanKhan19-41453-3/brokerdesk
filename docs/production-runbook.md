@@ -52,7 +52,7 @@ duplicate/erratic job behaviour.
 |---|---|---|
 | 1 | **TLS termination in front of the app** (reverse proxy or cloud LB), app port reachable only from it | The container serves plain HTTP. Cookies are `Secure` in Production; direct HTTP exposure defeats that. |
 | 2 | **Forwarded headers enabled** (`ForwardedHeaders__Enabled=true`, `ForwardedHeaders__KnownProxies__0=<proxy IP>`) | Without them the app sees `http`, antiforgery cookies lose their Secure attribute and redirects/host generation are wrong. Trusted proxies only — never enable on an internet-facing port. |
-| 3 | **Malware scanning of uploads** at ingestion (external service scanning the storage volume, or AV gateway) | Uploads are size-capped (10 MB) and signature-checked against extensions. That is **not** malware protection, and this document does not claim it is. |
+| 3 | **Malware scanning of uploads ENABLED with a real scanner command** (§6.1) | Uploads are size-capped (10 MB) and signature-checked against extensions — that alone is **not** malware protection. The app now has a fail-closed scanning hook (Round 34): with `DocumentScanner__Enabled=true` and a working command, infected uploads are rejected before storage and scanner outages reject fail-closed. With scanning disabled (the default), uploads proceed unscanned — an explicit operator risk decision, never a protection claim. |
 | 4 | **Backups + restore verification** scheduled (see §9–10) | Volumes/DB on one host are a single point of loss. |
 | 5 | **`ALLOWED_HOSTS`** set to your public hostname(s) | Host-header filtering; the prod compose file refuses to start without it. |
 | 6 | **Strong unique secrets** for the DB password and the provisioned platform-admin password | No defaults are shipped any more; startup fails fast without a connection string. |
@@ -174,6 +174,41 @@ hostname). Startup logs print only counts: `Forwarded headers: enabled=True, tru
 - The app itself also emits HSTS in non-Development environments and security headers
   (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy`). Do not add a second, conflicting CSP at the proxy.
+
+### 6.1 Document malware scanning (Round 34)
+
+Configuration (environment): `DocumentScanner__Enabled=true`,
+`DocumentScanner__Command=<executable>`, `DocumentScanner__TimeoutSeconds=30` (default).
+
+Contract: the command is executed directly (no shell) with the uploaded bytes on **stdin**;
+exit `0` = clean, `1` = infected, anything else / missing executable / timeout = unavailable.
+The application kills the process tree on timeout. Behaviour:
+
+- **Infected** → upload rejected before storage (nothing persisted, nothing downloadable).
+- **Unavailable while enabled** → upload rejected fail-closed ("Document scanning is
+  unavailable; upload rejected"). This includes a missing/broken scanner binary — a broken
+  scanner setup therefore blocks uploads rather than silently passing files through.
+- **Disabled** → uploads proceed after size/signature validation only. Treat any deployment
+  running disabled as **unscanned** in your risk register.
+
+Example with ClamAV's streaming client (the binary must exist *inside the web container* — mount
+it or bake a derived image; the shipped image contains no scanner):
+
+```bash
+# .env / secret store
+DocumentScanner__Enabled=true
+DocumentScanner__Command=/usr/local/bin/scan-upload
+DocumentScanner__TimeoutSeconds=60
+# /usr/local/bin/scan-upload (mounted read-only, executable), e.g.:
+#   #!/bin/sh
+#   exec clamdscan --stream --config-file=/etc/clamav/clamd.conf
+# clamdscan exit codes map directly: 0 clean, 1 infected, 2 error -> unavailable.
+```
+
+Verify after enabling: upload a known-clean PDF (accepted) and a file containing the EICAR test
+string if your scanner detects it, or a stub script that always exits 1 (rejected, and confirm
+no file appears under the documents volume). Scanner outages are logged as warnings
+(`Document scanner unavailable`) — alert on upload-rejection spikes.
 
 ## 7. Persistent storage checks
 

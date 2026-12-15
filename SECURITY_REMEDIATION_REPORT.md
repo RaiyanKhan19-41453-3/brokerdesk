@@ -847,6 +847,33 @@ Baseline verified: HEAD `25c51bbe0984b3858ce41a6c1212f28f10c6603b` = remote `mai
 - Local (Docker): unit 19 ✅ · integration/regression 183 ✅ · E2E 5 ✅ — **207 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 44. Round-34 addendum — fail-closed document scanning implemented; failed-login visibility added
+
+Baseline verified: HEAD `13b11e9d7c8e6dc2513f96766321824391d8b385` = remote `main`, clean tree.
+
+### 44.1 Document security (P1 hardening implemented; prerequisite remains operator-owned)
+Previously uploads relied on size cap + content-signature-vs-extension checks only (§§25–33 documented this honestly as *not* malware protection, with scanning an operator prerequisite bolted on externally if at all). Round 34 integrates scanning into the upload path itself:
+- **Contract:** `IDocumentScanner` (Application) with `ExternalCommandDocumentScanner` (Infrastructure): provider-neutral external command, bytes on stdin (no shell invocation), exit 0 = Clean, 1 = Infected, anything else/missing/timeout = Unavailable. Timeout kills the process tree. When disabled it returns Clean immediately — explicitly documented in code, runbook, and here as *no scanning*, never protection.
+- **Fail-closed ordering:** `DocumentService.UploadAsync` scans after signature/size validation and **before** storage. Infected → rejected, never persisted. Unavailable (enabled) → rejected ("Document scanning is unavailable"), never persisted. Unscanned files therefore cannot become downloadable through any path the service controls.
+- **Tests (real code paths):** fake-scanner integration tests prove infected/unavailable uploads leave no DB row and no file, clean uploads persist; external-command tests prove exit-code mapping (0/1/2), missing-executable → Unavailable, hanging scanner killed at timeout (elapsed-bounded assertion), disabled pass-through. No always-clean fake is shipped anywhere; test fakes exist only inside tests.
+- **Operator reality (unchanged, now actionable):** the shipped image contains no scanner binary. Enabling scanning requires mounting/providing a real executable (e.g. `clamdscan --stream` sidecar-style binary in a derived image) — runbook §6.1 gives the contract, exit-code mapping, enablement env vars, and verification procedure (clean upload accepted; EICAR/stub-infected rejected and absent from storage). Until an operator does that, BrokerDesk must be treated as **unscanned** — the abstraction existing is not protection, and this report does not claim otherwise.
+
+### 44.2 Observability (P2, fixed)
+Failed logins were previously invisible (Identity's own logs are Information-level under a Warning filter). `AccountController.Login` now logs a warning for unknown/inactive accounts and for failed password/lockout outcomes: email + remote IP + outcome flags only. Regression test asserts the warning is emitted and the submitted wrong password never appears in captured logs. Combined with Round-30 log scopes, an operator can now correlate auth abuse by request/tenant. Nothing else in the observability stack was changed: health remains DB+storage (SMTP explicitly not covered — dispatch failures are log/DB-status visible per §39), no metrics stack added.
+
+### 44.3 Areas audited without new defects
+Backup/restore chain re-verified end-to-end this round via the existing suites + E2E drill (atomic publication, manifest gating, disposable restores, fresh-container authentication); off-host replication remains an operator procedure (§39) — backups on the production host alone do not survive host loss and the runbook says so. Deployment config re-checked: secrets fail-closed at startup (R27), demo seeding refused in Production, loopback-only publish (R21), production registrations exercised by ProdRegistration tests (R24). Upload lifecycle: in-memory bounded read (10 MB), `Path.GetFileName` sanitisation, containment-checked storage paths, tenant-filtered reads, customer-ownership checks, canonical content types — no traversal or trust-of-client-MIME defect found.
+
+### 44.4 Evidence
+- Implementation commit `8f592bf3d9bd635f87635843860ed78554ddae68` ↔ workflow **49484698626 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 188 ✅ · E2E 5 ✅ — **212 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings** (one xUnit1031 test-code warning introduced and fixed during development, verified absent in final builds).
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 34)
+Real malware scanning exists only when an operator supplies a scanner command and enables it (§44.1) — until then uploads are unscanned by documented operator choice. Backup encryption at rest and off-host replication remain operator responsibilities (integrity is cryptographic via manifest checksums, but confidentiality of backup contents depends on storage protection). Prior limitations (§§25–33) stand. **Verdict remains: Accepted with limitations (controlled staging).**
+
 ### Remaining limitations (round 33)
 No other demonstrated defects were found in this round's sweep; that is a statement about the areas exercised, not a proof of absence everywhere. Standing limitations unchanged: single-instance topology, operator prerequisites (TLS/proxy, malware scanning, scheduled off-host restore-tested backups, legal configuration), at-least-once email, per-instance rate limiting. **Verdict: Accepted with limitations** (controlled staging; production-required prerequisites as previously documented).
 
