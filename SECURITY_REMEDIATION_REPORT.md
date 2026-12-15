@@ -976,6 +976,29 @@ All Round-38 reconciliation guarantees (age thresholds, referenced/symlink/unkno
 - Local (Docker): unit 19 ✅ · integration/regression 218 ✅ · E2E 5 ✅ — **242 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions separately reported; **0 compiler warnings**.
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 50. Round-40 addendum — bounded-batch reconciliation: lock duration reduced without weakening the proof
+
+Baseline verified: HEAD `ed5b8cdd4f08dd99c0084e1a549375dad9d22d7f` = remote `main`, clean tree.
+
+### 50.1 Scalability findings (measured from the implementation)
+Round-39's sweep held the tenant lock for the whole tenant: referenced-set load + full directory enumeration (materialised entry list) + per-file stats + all deletions. Lock hold therefore scaled with tenant size and directly blocked that tenant's uploads for the duration; idle sweeps took the lock every two minutes per tenant even when there was nothing to do; the summary had no failed-deletion count and no duration; and a shutdown cancellation was caught per-tenant as a generic error, so the cycle kept iterating tenants while stopping. Enumeration materialises one small record per file (bounded, documented below) — for brokerage-scale tenants (thousands of documents) this is seconds of lock hold at most, but the design correctly treats larger tenants as a capacity concern rather than assuming them away.
+
+### 50.2 New design (snapshot → locked revalidation batches)
+Phase 1 (no lock): read the referenced set and enumerate the tenant directory to *nominate* candidates (aged temps / aged unreferenced GUIDs). Nomination over-approximates harmlessly — a stale snapshot can only nominate, never decide. Empty candidate set ⇒ no lock taken at all (idle sweeps are now lock-free). Phase 2: batches of ≤200 candidates (≤20 batches/sweep; remainder converges next cycle) — per batch: acquire tenant lock → **re-read referenced set** → per candidate, existence-recheck then delete only if still unreferenced → commit. Uploads proceed between batches; a candidate that became referenced since the snapshot is filtered by the locked re-read; an aged GUID candidate can never become referenced later (uploads always mint fresh GUIDs — R37), and young/in-flight files are never candidates. Concurrent sweeps serialize per batch on the same lock and idempotently converge (existence recheck prevents double-counting). Cancellation between batches stops cleanly with prior batches' deletions already safe (each was revalidated under lock); cancellation during a batch rolls back the transaction (no DB writes exist in reconciliation — deletions of proven-unreferenced objects are the intended, safe-direction effects). Summary gains `FailedDeletions` (per-file failures counted, logged, retried next cycle) and the background log line now reports sweep duration + all counts per tenant. Shutdown: the per-tenant catches now rethrow cancellation immediately instead of iterating remaining tenants logging errors.
+
+### 50.3 Tests
+New: 700-candidate batched sweep with exact counts + idempotent second run; cancel-between-batches (deterministic delete-count-triggered cancellation: partial progress persists, retry converges to zero); unwritable-directory delete failures counted exactly (3 failed, 0 deleted) then successful retry after permission restore; disposed-DbContext reconciliation deletes nothing. Round-39 held-lock PostgreSQL tests were re-gated to the batch-delete point (where the lock is now held; their assertions are unchanged in strength) and pass, as do all Round-38 reconciliation tests. Shared-fixture tenant-directory contamination between sibling tests is neutralised with pre-sweeps/baseline counts (documented in-test).
+
+### 50.4 Evidence
+- Implementation commit `1208321bf12fc746962b9eda884df3582c74baf5` ↔ workflow **49521003109** — first attempt **failed** on the previously-observed SQLite shared-cache flake (`DemotedCustomer_StaleSession_PortalDenied`: "SqliteConnection does not support nested transactions", unrelated to this change); `rerun-failed-jobs` on the **same run id and SHA** completed **success**. Both attempts are recorded here; the rerun is on the exact implementation SHA, not a substitute commit.
+- Local (Docker): unit 19 ✅ · integration/regression 222 ✅ · E2E 5 ✅ — **246 unique tests**, 0 skipped; PostgreSQL standalone repeat 34 executions from prior rounds unchanged in scope (suites green within the full run); **0 compiler warnings**.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 40)
+Phase-1 enumeration still materialises one small record per file (bounded and measured at test scale — 700 candidates trivial; a 1M-file tenant directory would want cursor streaming, noted as future work rather than built speculatively). Per-batch referenced re-reads are O(referenced) per batch — fine at candidate counts encountered in practice, and batches only engage when candidates exist. Lock hold per batch is bounded by 200 unlinks + one storage-path query. Prior limitations (§§25–39) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 39)
 Filesystem deletions inside the lock are not transactional with PostgreSQL (a rollback cannot resurrect a deleted orphan — by construction only objects proven unreferenced under lock + age are deleted, so the safe direction holds; a crash mid-sweep is retried idempotently next cycle). The sweep holds the tenant lock for its duration (bounded by file count × unlink latency; uploads for that tenant wait — documented in runbook). Prior limitations (§§25–38) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 

@@ -413,12 +413,16 @@ performed or verified by anything in this repository.
   and the tenant directory flushed after, so a *completed* upload is durable across power loss on
   filesystems honouring `fsync` (Round 38). A process kill mid-write can still orphan a hidden
   `.tmp-*` file, and a kill after publication but before metadata commit can orphan a complete
-  GUID file. The background cycle reconciles per tenant **under the tenant-row lock** (the same lock uploads
-hold for scan→store→metadata; Round 39): `.tmp-*` older than 24h and unreferenced GUID files
-older than 7 days are deleted while no upload for that tenant can be in flight; referenced
-files, young files, symlinks and unknown names are never auto-deleted; metadata rows with
-missing files are counted and warned (restore those bytes from backup). Do not hand-delete GUID
-finals by age — let reconciliation do it.
+  GUID file. The background cycle reconciles per tenant in bounded batches (Round 40): an unlocked
+  snapshot nominates candidates, then each batch of ≤200 re-acquires the tenant-row lock (the same
+  lock uploads hold), re-reads the referenced set, existence-rechecks each candidate, and deletes
+  only still-unreferenced eligible objects before committing — uploads proceed between batches and
+  can never lose a race to a stale snapshot. `.tmp-*` older than 24h and unreferenced GUID files
+  older than 7 days are deleted; referenced files, young files, symlinks and unknown names are never
+  auto-deleted; metadata rows with missing files are counted and warned (restore those bytes from
+  backup). Sweeps are capped (20 batches/cycle; remainder converges next cycle) and the log line
+  reports duration + deleted/failed/missing/kept counts per tenant. Do not hand-delete GUID
+  finals by age — let reconciliation do it.
 - `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
   passwords) must never be used in a Production deployment; startup now refuses demo seeding in
   Production, but `ASPNETCORE_ENVIRONMENT=Development` in production would bypass several
