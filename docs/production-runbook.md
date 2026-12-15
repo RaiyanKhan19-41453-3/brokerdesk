@@ -425,8 +425,14 @@ performed or verified by anything in this repository.
   can never lose a race to a stale snapshot. `.tmp-*` older than 24h and unreferenced GUID files
   older than 7 days are deleted; referenced files, young files, symlinks and unknown names are never
   auto-deleted; metadata rows with missing files are counted and warned (restore those bytes from
-  backup). Sweeps are capped (20 batches/cycle; remainder converges next cycle) and the log line
-  reports duration + deleted/failed/missing/kept counts per tenant. Do not hand-delete GUID
+  backup). Sweeps are capped (20 batches/cycle; remainder converges next cycle, reported as
+incomplete=true). Every sweep logs one completion line per tenant with duration, enumerated
+count, batches, and all counters (deleted temp/orphans, failed deletions, suspicious skips,
+inspection failures, missing referenced, unknown kept) — Warning when anything was deleted,
+failed, suspicious, missing or incomplete, Information for a clean zero-result sweep.
+Special entries (FIFOs, sockets, devices, directories, symlinks) are classified by `fstat`
+and always retained; a growing suspicious/unknown count means something non-document is being
+written into the volume — investigate manually. Do not hand-delete GUID
   finals by age — let reconciliation do it.
 - `Seed:DemoData` and the Development config file (`appsettings.Development.json`, incl. demo
   passwords) must never be used in a Production deployment; startup now refuses demo seeding in

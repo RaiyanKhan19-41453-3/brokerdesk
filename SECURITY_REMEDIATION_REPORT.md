@@ -1018,6 +1018,32 @@ A 4,500-orphan tenant converges across bounded sweeps (4,000 deleted in sweep 1 
 - Local (Docker): unit 19 ✅ · integration/regression 226 ✅ · E2E 5 ✅ — **250 unique tests**, 0 skipped; **0 compiler warnings** (two CA1416 platform warnings on the new unix-mode calls were guard-fixed and verified absent).
 - Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
 
+---
+
+## 52. Round-42 addendum — evidence corrected at service level; enumeration isolation; sweep observability
+
+Baseline verified: HEAD `5afdefa5410a72e2ed259ea5e3fdcb53a5d09fcd` = remote `main`, clean tree.
+
+### 52.1 The vacuous test, corrected
+Round-41's `Storage_SpecialFiles_FifoSocketAndGuidDirectory_HeldSafely` planted its FIFO/socket/directory under a **random tenant directory** while the service-level assertions reconciled **TenantA** — those entries were never even listed by the sweep, so "survival" proved nothing about reconciliation. The replacement test plants FIFO + Unix socket + GUID-named directory under the actual reconciled tenant (service tenant context, DB tenant, and storage tenant directory all TenantA), runs a real `ReconcileAsync`, and asserts survival plus retained counters (`UnknownFilesKept` includes the special entries; classification asserted non-regular at listing). Cleanup removes the planted special entries from the shared fixture directory in `finally`.
+
+### 52.2 Enumeration failure isolation (design)
+`ListTenantFilesAsync` now returns a structured `TenantFileListing(Files, InspectionFailures)`: per-entry metadata failures (entry vanished mid-enumeration, stat errors) are counted and skipped with the entry retained-by-default (never a candidate), while directory-level failures (open/enumerate) still throw fail-closed before any deletion decision. One bad entry can no longer abort a sweep or lose the other entries' processing. Found during development: a dangling symlink stats *successfully* as a link on this runtime (no inspection failure) — the test asserts preservation behaviour accurately rather than assuming a throw; the per-entry catch remains defence-in-depth for genuinely failing stats (e.g. permission changes mid-enumeration), verified by code path review.
+
+### 52.3 TOCTOU analysis (what is and is not race-free)
+Prevented by the kernel: containment escape via intermediate/nested/dangling symlinks, symlink swaps of any path component (openat2 re-resolves at open; NO_SYMLINKS rejects), and final-component tricks on read/write (O_NONBLOCK + fstat regular check before streaming). Prevented by the tenant lock: deletion decisions vs uploads (referenced set re-read under lock per batch). Prevented by unlinkat semantics: deleting a name that was swapped to a symlink removes only the link; a swapped-in FIFO is unlinked as a name (itself harmless) — but reconciliation's locked revalidation (existence + regular-file type via `ExistsAsync`) classifies it suspicious *before* unlink, so it is preserved instead. Remaining window, stated plainly: between the locked existence recheck and `unlinkat`, a volume-writer could replace the candidate with another regular file; the unlink then removes that replacement object — but only volume writers can do this, the name stays inside the tenant directory (containment holds), and referenced names are protected by the under-lock referenced re-read immediately before. Hard links: deleting an unreferenced hard link to a referenced file leaves the referenced name's content intact (tested).
+
+### 52.4 Observability and background resilience
+Summary now carries `FilesEnumerated`, `BatchesProcessed`, `InspectionFailures`, `SuspiciousSkipped`, `SweepIncomplete` (batch cap reached with candidates remaining — statefully distinguishable from a complete sweep). Every tenant sweep logs one completion line (duration + all counters): Warning when anything was deleted/failed/suspicious/missing/incomplete, Information for clean zero-result sweeps — previously zero-result sweeps were invisible and unknown-kept alone never warned. Background loop: shutdown cancellation rethrows immediately (no per-tenant error spam while stopping); renewal and reconciliation failures remain independently caught per tenant (verified: a second consecutive cycle after a tenant-A storage failure still reconciles tenant B, and tenant context cannot leak because the cycle's scope is disposed per run).
+
+### 52.5 Evidence
+- Implementation commit `825a7b798dd6dcbea16bfabd750376b9a4aa403b` ↔ workflow **49531731316 ✅**.
+- Local (Docker): unit 19 ✅ · integration/regression 229 ✅ · E2E 5 ✅ — **253 unique tests**, 0 skipped; **0 compiler warnings**. Device-node creation is permit-gated in this environment (`mknod` EPERM for the app user): the device test explicitly falls back to a symlink-to-`/dev/null` classification case in that event and asserts non-regular classification either way — no silent skip.
+- Documentation commit is the commit containing this section; its SHA/workflow are recorded in the round's final report (a commit cannot embed its own hash).
+
+### Remaining limitations (round 42)
+The recheck→unlink window (§52.3) is bounded by threat model (volume writers are privileged) and documented, not eliminated — eliminating it would require unlink-by-fd (`unlinkat` with a held dirfd is already name-based; `openat`-relative unlink of a verified inode would need `name_to_handle_at`/`open_by_handle_at` privileges). Enumeration still materialises per-tenant lists (documented bound, §50). Prior limitations (§§25–41) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
+
 ### Remaining limitations (round 41)
 Special entries are preserved, not acted upon — a FIFO/planted symlink in the volume remains an operator-removal task (logged via counts, runbook §13). Enumeration materialisation is the documented scale bound (§51.3). Prior limitations (§§25–40) stand; verdict unchanged: **Accepted with limitations (controlled staging)**.
 
