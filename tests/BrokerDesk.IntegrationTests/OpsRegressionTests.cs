@@ -1614,42 +1614,4 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.False(File.Exists(justAged));
         Assert.True(File.Exists(justYoung));
     }
-
-    // TEMPORARY diagnostic v9 (Round 45): P/Invoke-only mechanism matrix on ARM64.
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DiagHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
-    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
-    private static extern int DiagOpenatPInvoke(int dirfd, byte[] path, int flags);
-    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-    private static extern long DiagSyscallPInvoke(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
-    private delegate IntPtr DiagErrnoLocationDelegate();
-
-    [Fact]
-    public async Task Diag_NativeOpenat2Mechanisms()
-    {
-        if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
-        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
-        var sub = Path.Combine(dir, "sub");
-        Directory.CreateDirectory(sub);
-        await File.WriteAllTextAsync(Path.Combine(sub, "probe.txt"), "x");
-        var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
-        var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
-        var errnoLoc = Marshal.GetDelegateForFunctionPointer<DiagErrnoLocationDelegate>(
-            System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "__errno_location"));
-        int Errno() => Marshal.ReadInt32(errnoLoc());
-        var absBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
-        var relBytes = System.Text.Encoding.UTF8.GetBytes("sub/probe.txt\0");
-        var rootFd = DiagOpenatPInvoke(-100, absBytes, 0);
-        lines.Add($"pinvoke-openat-root fd={rootFd} errno={Errno()} clr={Marshal.GetLastWin32Error()}");
-        if (rootFd >= 0)
-        {
-            foreach (var resolve in new ulong[] { 0, 8, 14 })
-            {
-                var how = new DiagHow { Flags = 0x800UL, Mode = 0, Resolve = resolve };
-                var fd = DiagSyscallPInvoke(437, rootFd, relBytes, ref how, 24UL);
-                lines.Add($"pinvoke-openat2-resolve{resolve} fd={fd} errno={Errno()} clr={Marshal.GetLastWin32Error()}");
-            }
-        }
-        Assert.Fail(string.Join(" | ", lines));
-    }
 }
