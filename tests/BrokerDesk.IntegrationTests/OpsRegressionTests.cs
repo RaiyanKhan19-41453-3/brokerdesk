@@ -1615,53 +1615,63 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
         Assert.True(File.Exists(justYoung));
     }
 
-    // TEMPORARY diagnostic v2 (Round 45): reports candidate openat2 syscall numbers.
+    // TEMPORARY diagnostic v3 (Round 45): isolate marshaling vs openat2 validation on ARM64.
     [StructLayout(LayoutKind.Sequential)]
     private struct DiagHow { public ulong Flags; public ulong Mode; public ulong Resolve; }
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern long DiagSyscallPInvoke(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
     private delegate long DiagSyscallDelegate(long number, int dirfd, byte[] path, ref DiagHow how, ulong size);
+    private delegate long DiagOpenatDelegate(long number, int dirfd, byte[] path, int flags);
 
     [Fact]
     public async Task Diag_NativeOpenat2Mechanisms()
     {
         if (Environment.GetEnvironmentVariable("BROKERDESK_DIAG_NATIVE") != "1") return;
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-diag-" + Guid.NewGuid().ToString("N"))).FullName;
+        await File.WriteAllTextAsync(Path.Combine(dir, "probe.txt"), "x");
         var lines = new List<string> { $"arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" };
-        foreach (var hdr in new[] { "/usr/include/aarch64-linux-gnu/asm/unistd.h", "/usr/include/asm-generic/unistd.h", "/usr/include/x86_64-linux-gnu/asm/unistd.h" })
-        {
-            try
-            {
-                if (File.Exists(hdr))
-                {
-                    var txt = await File.ReadAllTextAsync(hdr);
-                    var m = System.Text.RegularExpressions.Regex.Match(txt, "__NR_openat2\\s+(\\d+)");
-                    lines.Add($"header {hdr}: openat2={(m.Success ? m.Groups[1].Value : "notfound")}");
-                }
-            }
-            catch { }
-        }
-        var pathBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
+        var absBytes = System.Text.Encoding.UTF8.GetBytes(dir + "\0");
+        var relBytes = System.Text.Encoding.UTF8.GetBytes("probe.txt\0");
         var libc = System.Runtime.InteropServices.NativeLibrary.Load("libc.so.6");
-        lines.Add($"glibc openat2 exported: {System.Runtime.InteropServices.NativeLibrary.TryGetExport(libc, "openat2", out _)}");
         var sdel = Marshal.GetDelegateForFunctionPointer<DiagSyscallDelegate>(System.Runtime.InteropServices.NativeLibrary.GetExport(libc, "syscall"));
-        foreach (var nr in new long[] { 427, 437 })
+        // 1) openat syscall (56 aarch64 / 257 x86_64) absolute dir via delegate
+        long openatNr = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? 56 : 257;
+        try
         {
-            try
+            var how0 = new DiagHow { Flags = 0x80000UL | 0x10000UL, Mode = 0, Resolve = 0 };
+            var fd = sdel(openatNr, -100, absBytes, ref how0, (ulong)Marshal.SizeOf<DiagHow>());
+            lines.Add($"openat-delegate nr={openatNr} fd={fd} errno={Marshal.GetLastWin32Error()}");
+            if (fd >= 0)
             {
-                var how = new DiagHow { Flags = 0x80000UL | 0x10000UL, Mode = 0, Resolve = 0 };
-                var fd = sdel(nr, -100, pathBytes, ref how, (ulong)Marshal.SizeOf<DiagHow>());
-                lines.Add($"syscall-delegate nr={nr} fd={fd} errno={Marshal.GetLastWin32Error()}");
+                var howR = new DiagHow { Flags = 0UL, Mode = 0, Resolve = 14UL };
+                var fd2 = sdel(437, (int)fd, relBytes, ref howR, (ulong)Marshal.SizeOf<DiagHow>());
+                lines.Add($"openat2-beneath-relative fd={fd2} errno={Marshal.GetLastWin32Error()}");
+                var howR2 = new DiagHow { Flags = 0UL, Mode = 0, Resolve = 8UL };
+                var fd3 = sdel(437, (int)fd, relBytes, ref howR2, (ulong)Marshal.SizeOf<DiagHow>());
+                lines.Add($"openat2-beneath8-relative fd={fd3} errno={Marshal.GetLastWin32Error()}");
             }
-            catch (Exception ex) { lines.Add($"syscall-delegate nr={nr} threw {ex.GetType().Name}: {ex.Message}"); }
-            try
-            {
-                var how3 = new DiagHow { Flags = 0x80000UL | 0x10000UL, Mode = 0, Resolve = 0 };
-                var fd3 = DiagSyscallPInvoke(nr, -100, pathBytes, ref how3, (ulong)Marshal.SizeOf<DiagHow>());
-                lines.Add($"syscall-pinvoke nr={nr} fd={fd3} errno={Marshal.GetLastWin32Error()}");
-            }
-            catch (Exception ex) { lines.Add($"syscall-pinvoke nr={nr} threw {ex.GetType().Name}: {ex.Message}"); }
         }
+        catch (Exception ex) { lines.Add($"openat-delegate threw {ex.GetType().Name}: {ex.Message}"); }
+        // 2) openat2 absolute resolve=0 via delegate (437)
+        try
+        {
+            var how = new DiagHow { Flags = 0x80000UL | 0x10000UL, Mode = 0, Resolve = 0 };
+            var fd = sdel(437, -100, absBytes, ref how, (ulong)Marshal.SizeOf<DiagHow>());
+            lines.Add($"openat2-absolute437 fd={fd} errno={Marshal.GetLastWin32Error()} sizeOfHow={Marshal.SizeOf<DiagHow>()}");
+        }
+        catch (Exception ex) { lines.Add($"openat2-absolute437 threw {ex.GetType().Name}: {ex.Message}"); }
+        // 3) libc openat wrapper via fixed-prototype delegate
+        try
+        {
+            if (System.Runtime.InteropServices.NativeLibrary.TryGetExport(libc, "openat", out var oatPtr))
+            {
+                var odel = Marshal.GetDelegateForFunctionPointer<DiagOpenatDelegate>(oatPtr);
+                var fd4 = odel(openatNr, -100, absBytes, 0x80000 | 0x10000);
+                lines.Add($"glibc-openat(delegate,sig4) fd={fd4} errno={Marshal.GetLastWin32Error()}");
+            }
+            else lines.Add("glibc openat export missing");
+        }
+        catch (Exception ex) { lines.Add($"glibc-openat threw {ex.GetType().Name}: {ex.Message}"); }
         Assert.True(false, string.Join(" | ", lines));
     }
 }
