@@ -863,29 +863,75 @@ public class ProductionHardeningTests
         Assert.Equal(2, tracking.Disposed);
     }
 
+    // NOTE (Round 32): the previous "concurrent callers share scope-creation failure" test was
+    // misleading — scope creation fails synchronously, so later callers were served from the
+    // completed cache, not from a shared in-flight probe. Scope-creation failure/recovery is
+    // covered sequentially by DbHealth_ScopeCreationThrows_ThenRecovers_NoScopeLeak. Genuine
+    // in-flight sharing is proven below with gated probes: all callers are invoked while the
+    // single underlying probe is provably still running (started-signal + closed gate), which
+    // excludes cache hits by construction.
+
     [Fact]
-    public async Task DbHealth_ConcurrentCallersShareScopeCreationFailure_ThenRecover()
+    public async Task DbHealth_ConcurrentCallersShareInFlightSuccessfulProbe_ExactlyOneRuns()
     {
         using var factory = new ProdFactory();
-        var tracking = new TrackingScopeFactory(factory.Services.GetRequiredService<IServiceScopeFactory>());
-        var flaky = new FlakyScopeFactory(tracking) { FailCreateTimes = 1, FailResolveTimes = -1 };
-        var check = NewCheck(flaky);
-        check.CacheTtl = TimeSpan.FromSeconds(30);
-        // Start three callers without awaiting: the first publishes the probe (which fails
-        // synchronously at scope creation); the others join/cache that single failure.
-        var calls = new[]
-        {
-            check.CheckHealthAsync(new HealthCheckContext()),
-            check.CheckHealthAsync(new HealthCheckContext()),
-            check.CheckHealthAsync(new HealthCheckContext())
-        };
-        var results = await WithTimeout(Task.WhenAll(calls), "shared scope-creation failure");
-        Assert.All(results, r => Assert.Equal(HealthStatus.Unhealthy, r.Status));
-        Assert.Equal(0, tracking.Created); // creation failed before any scope existed; exactly one attempt
+        var check = NewCheck(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        check.ProbeTimeout = TimeSpan.FromSeconds(30); // budget must not fire before the gate opens
         check.CacheTtl = TimeSpan.Zero;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        check.ProbeOverride = async _ =>
+        {
+            Interlocked.Increment(ref calls);
+            started.TrySetResult();
+            await gate.Task;
+            return true;
+        };
+        // Invoke five callers WITHOUT awaiting: each runs synchronously until it attaches to the
+        // published in-flight task. The probe is gated, so none can complete yet.
+        var callers = Enumerable.Range(0, 5).Select(_ => check.CheckHealthAsync(new HealthCheckContext())).ToList();
+        await WithTimeout(started.Task, "gated probe start");
+        Assert.Equal(1, Volatile.Read(ref calls)); // overlapping callers, exactly one underlying probe
+        Assert.All(callers, c => Assert.False(c.IsCompleted)); // genuinely still in flight
+        gate.SetResult();
+        var results = await WithTimeout(Task.WhenAll(callers), "shared successful probe");
+        Assert.All(results, r => Assert.Equal(HealthStatus.Healthy, r.Status));
+        Assert.Equal(1, Volatile.Read(ref calls));
+    }
+
+    [Fact]
+    public async Task DbHealth_ConcurrentCallersShareInFlightFailedProbe_ThenRecover()
+    {
+        using var factory = new ProdFactory();
+        var check = NewCheck(factory.Services.GetRequiredService<IServiceScopeFactory>());
+        check.ProbeTimeout = TimeSpan.FromSeconds(30);
+        check.CacheTtl = TimeSpan.Zero;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var fail = true;
+        check.ProbeOverride = async _ =>
+        {
+            Interlocked.Increment(ref calls);
+            started.TrySetResult();
+            await gate.Task;
+            if (fail) throw new InvalidOperationException("gated probe failure (test)");
+            return true;
+        };
+        var callers = Enumerable.Range(0, 4).Select(_ => check.CheckHealthAsync(new HealthCheckContext())).ToList();
+        await WithTimeout(started.Task, "gated failing probe start");
+        Assert.Equal(1, Volatile.Read(ref calls));
+        Assert.All(callers, c => Assert.False(c.IsCompleted));
+        gate.SetResult();
+        var results = await WithTimeout(Task.WhenAll(callers), "shared failed probe");
+        Assert.All(results, r => Assert.Equal(HealthStatus.Unhealthy, r.Status));
+        Assert.Equal(1, Volatile.Read(ref calls));
+        // Recovery: the failure must not poison later checks.
+        fail = false;
         var recovered = await check.CheckHealthAsync(new HealthCheckContext());
         Assert.Equal(HealthStatus.Healthy, recovered.Status);
-        Assert.Equal(tracking.Created, tracking.Disposed);
+        Assert.Equal(2, Volatile.Read(ref calls));
     }
 
     [Fact]

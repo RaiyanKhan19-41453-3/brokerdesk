@@ -54,24 +54,27 @@ public sealed class DatabaseHealthCheck(
             return HealthCheckResult.Unhealthy("health check cancelled before probe start");
 
         Task<HealthCheckResult> probe;
+        TaskCompletionSource<HealthCheckResult>? toStart = null;
         lock (_gate)
         {
             if (_inflight is null && DateTimeOffset.UtcNow - _completedAt < CacheTtl)
                 return _lastResult;
             if (_inflight is null)
             {
-                // Publish FIRST (under lock), then start. If the probe completes synchronously,
-                // its cleanup re-enters the lock (Monitor is reentrant), identity-clears
-                // _inflight and sets the cache — the assignment below can therefore never
-                // resurrect a stale completed task.
+                // Publish FIRST (under lock), start AFTER releasing it (Round 32 refinement):
+                // the probe's synchronous prefix (scope creation, connect attempt) must not run
+                // while holding _gate. Publication is already visible, so concurrent callers
+                // join the TCS task even before the runner starts; synchronous completion on
+                // start identity-clears _inflight and sets the cache — no stale task can be
+                // resurrected because assignment happened before start.
                 var tcs = new TaskCompletionSource<HealthCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _inflight = tcs.Task;
-                _ = RunProbeAsync(tcs);
-                if (_inflight is null)
-                    return _lastResult; // completed synchronously during start; cache is fresh
+                toStart = tcs;
             }
             probe = _inflight;
         }
+        if (toStart is not null)
+            _ = RunProbeAsync(toStart);
 
         // Per-caller wait bound: if the shared probe disregards cancellation (driver stall),
         // this caller returns Unhealthy at the deadline while the single shared probe settles.
