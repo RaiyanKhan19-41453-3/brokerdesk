@@ -977,4 +977,37 @@ public class ProductionHardeningTests
         Assert.Contains(capture.Entries, e => e.Contains("Failed login", StringComparison.Ordinal));
         Assert.DoesNotContain(capture.Entries, e => e.Contains("WrongPass123!", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void ScannerEnabled_NoCommand_FailsFastAtStartup()
+    {
+        using var factory = new ProdFactory(extra: new() { ["DocumentScanner:Enabled"] = "true" });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("DocumentScanner:Command", ex.ToString());
+    }
+
+    [Fact]
+    public void ScannerEnabled_MissingExecutable_FailsFastAtStartup()
+    {
+        using var factory = new ProdFactory(extra: new()
+        {
+            ["DocumentScanner:Enabled"] = "true",
+            ["DocumentScanner:Command"] = "/nonexistent/scanner-xyz"
+        });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("not found", ex.ToString());
+    }
+
+    [Fact]
+    public void ScannerEnabled_InvalidTimeout_FailsFastAtStartup()
+    {
+        using var factory = new ProdFactory(extra: new()
+        {
+            ["DocumentScanner:Enabled"] = "true",
+            ["DocumentScanner:Command"] = "/bin/true",
+            ["DocumentScanner:TimeoutSeconds"] = "0"
+        });
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("TimeoutSeconds", ex.ToString());
+    }
 }

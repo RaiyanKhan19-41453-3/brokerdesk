@@ -45,6 +45,8 @@ services:
       # not publish this port at all.
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     depends_on:
       postgres:
         condition: service_healthy

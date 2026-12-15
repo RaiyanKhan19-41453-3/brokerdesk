@@ -124,6 +124,21 @@ else if (builder.Environment.IsProduction())
 {
     throw new InvalidOperationException("Production requires ForwardedHeaders:Enabled=true with at least one trusted proxy (ForwardedHeaders:KnownProxies__0=<proxy IP>). Plain-HTTP serving is not a supported production topology; see docs/production-runbook.md §6.");
 }
+// Scanner configuration validation (Round 35): enabled scanning must be operable at startup —
+// a missing/nonexistent executable or absurd timeout fails fast here instead of failing every
+// upload at runtime (runtime remains fail-closed regardless). Executable-path-only contract:
+// the command is invoked directly (no shell) with document bytes on stdin; see runbook §6.1.
+if (builder.Configuration.GetValue<bool>("DocumentScanner:Enabled"))
+{
+    var scannerCommand = builder.Configuration["DocumentScanner:Command"];
+    if (string.IsNullOrWhiteSpace(scannerCommand))
+        throw new InvalidOperationException("DocumentScanner:Enabled is true but DocumentScanner:Command is not configured. Set it to the scanner executable path (see runbook §6.1).");
+    if (!File.Exists(scannerCommand))
+        throw new InvalidOperationException($"DocumentScanner:Command executable not found: '{scannerCommand}'. Mount/provide the scanner binary in the container or disable scanning explicitly.");
+    var scannerTimeout = builder.Configuration.GetValue<int>("DocumentScanner:TimeoutSeconds", 30);
+    if (scannerTimeout is < 1 or > 300)
+        throw new InvalidOperationException($"DocumentScanner:TimeoutSeconds must be between 1 and 300 (configured: {scannerTimeout}).");
+}
 builder.Services.Configure<Microsoft.AspNetCore.Antiforgery.AntiforgeryOptions>(o =>
 {
     if (builder.Environment.IsProduction() || builder.Configuration.GetValue<bool>("Cookies:RequireSecure"))

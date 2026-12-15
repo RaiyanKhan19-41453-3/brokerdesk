@@ -403,4 +403,134 @@ public class OpsRegressionTests : IClassFixture<BrokerDeskTestFactory>
             Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
         Assert.Equal(DocumentScanVerdict.Clean, (await disabled.ScanAsync("a.pdf", bytes)).Verdict);
     }
+
+    // ---- Round-35 scanner process lifecycle + storage containment ----
+
+    private sealed class DelegateScanner(Func<CancellationToken, Task<bool>> scan) : IDocumentScanner
+    {
+        public async Task<DocumentScanResult> ScanAsync(string fileName, byte[] content, CancellationToken cancellationToken = default) =>
+            new(await scan(cancellationToken) ? DocumentScanVerdict.Clean : DocumentScanVerdict.Infected, null);
+    }
+
+    private static bool ProcessAlive(int pid)
+    {
+        try { using var p = System.Diagnostics.Process.GetProcessById(pid); p.Refresh(); return !p.HasExited; }
+        catch { return false; }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Yield();
+        Assert.True(condition(), $"timed out waiting for: {what}");
+    }
+
+    [Fact]
+    public async Task ExternalScanner_LargeStdoutAndStderr_DrainedWithoutDeadlock()
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 x");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var clean = await CommandScanner("head -c 2000000 /dev/zero | tr '\\0' 'A'; cat >/dev/null; exit 0").ScanAsync("a.pdf", bytes);
+        sw.Stop();
+        Assert.Equal(DocumentScanVerdict.Clean, clean.Verdict);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(15), $"large-stdout scan took {sw.Elapsed} (pipe deadlock?)");
+
+        var err = await CommandScanner("head -c 2000000 /dev/zero | tr '\\0' 'B' >&2; cat >/dev/null; exit 2").ScanAsync("a.pdf", bytes);
+        Assert.Equal(DocumentScanVerdict.Unavailable, err.Verdict);
+
+        var both = await CommandScanner("i=0; while [ $i -lt 200 ]; do head -c 4096 /dev/zero | tr '\\0' 'C'; head -c 4096 /dev/zero | tr '\\0' 'D' >&2; i=$((i+1)); done; cat >/dev/null; exit 1").ScanAsync("a.pdf", bytes);
+        Assert.Equal(DocumentScanVerdict.Infected, both.Verdict);
+    }
+
+    [Fact]
+    public async Task ExternalScanner_CallerCancellation_PropagatesAndKillsProcess()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-scan-" + Guid.NewGuid().ToString("N")));
+        var pidFile = Path.Combine(dir.FullName, "pid");
+        var script = Path.Combine(dir.FullName, "scanner.sh");
+        File.WriteAllText(script, "#!/bin/sh" + Environment.NewLine + $"echo $$ > {pidFile}" + Environment.NewLine + "cat >/dev/null" + Environment.NewLine + "sleep 30" + Environment.NewLine);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var scanner = new ExternalCommandDocumentScanner(
+            Options.Create(new DocumentScannerOptions { Enabled = true, Command = script, TimeoutSeconds = 60 }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
+        using var cts = new CancellationTokenSource();
+        var call = scanner.ScanAsync("a.pdf", System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 x"), cts.Token);
+        await WaitUntilAsync(() => File.Exists(pidFile), "scanner process start");
+        var pid = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await call);
+        await WaitUntilAsync(() => !ProcessAlive(pid), "scanner process termination after caller cancellation");
+    }
+
+    [Fact]
+    public async Task ExternalScanner_Timeout_KillsProcessAndReturnsUnavailable()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-scan-" + Guid.NewGuid().ToString("N")));
+        var pidFile = Path.Combine(dir.FullName, "pid");
+        var script = Path.Combine(dir.FullName, "scanner.sh");
+        File.WriteAllText(script, "#!/bin/sh" + Environment.NewLine + $"echo $$ > {pidFile}" + Environment.NewLine + "sleep 30" + Environment.NewLine);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var scanner = new ExternalCommandDocumentScanner(
+            Options.Create(new DocumentScannerOptions { Enabled = true, Command = script, TimeoutSeconds = 1 }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ExternalCommandDocumentScanner>.Instance);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = await scanner.ScanAsync("a.pdf", System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 x"));
+        sw.Stop();
+        Assert.Equal(DocumentScanVerdict.Unavailable, result.Verdict);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(15), $"timeout kill took {sw.Elapsed}");
+        var pid = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+        await WaitUntilAsync(() => !ProcessAlive(pid), "scanner process termination after timeout");
+    }
+
+    [Fact]
+    public async Task Upload_CallerCancellationDuringScan_PropagatesAndStoresNothing()
+    {
+        var (db, tenant) = await TenantDbAsync();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanner = new DelegateScanner(async ct =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return true;
+        });
+        var service = DocService(db, tenant, scanner);
+        using var cts = new CancellationTokenSource();
+        var upload = service.UploadAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("%PDF-1.7 cancel")),
+            "cancel.pdf", "application/pdf", DocumentCategory.Other, "Customer", _ids.CustomerAId, cts.Token);
+        await WaitUntilAsync(() => started.Task.IsCompleted, "scan start");
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await upload);
+        Assert.False(await db.Documents.AsNoTracking().AnyAsync(d => d.FileName == "cancel.pdf"));
+        var files = Directory.Exists(_factory.DocsPath) ? Directory.GetFiles(_factory.DocsPath, "*", SearchOption.AllDirectories) : [];
+        Assert.DoesNotContain(files, f => f.Contains("cancel.pdf", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Storage_SymlinkEscape_RejectedForReadAndSave()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-store-" + Guid.NewGuid().ToString("N"))).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "bd-outside-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var secret = Path.Combine(outside, "secret.txt");
+            await File.WriteAllTextAsync(secret, "outside-secret");
+            File.CreateSymbolicLink(Path.Combine(root, "link.txt"), secret);
+            var storage = new LocalDocumentStorage(Options.Create(new DocumentStorageOptions { RootPath = root }));
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => storage.OpenReadAsync("link.txt"));
+            Assert.Contains("Invalid storage path", ex.Message);
+
+            var tenantId = Guid.NewGuid();
+            Directory.CreateSymbolicLink(Path.Combine(root, tenantId.ToString("D")), outside);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                storage.SaveAsync(tenantId, new MemoryStream("x"u8.ToArray()), "evil.txt"));
+            Assert.Empty(Directory.GetFiles(outside, "evil.txt", SearchOption.AllDirectories));
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
 }

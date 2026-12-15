@@ -55,15 +55,40 @@ public sealed class DocumentStorageOptions
 /// </summary>
 public sealed class LocalDocumentStorage(IOptions<DocumentStorageOptions> options) : IDocumentStorage
 {
-    /// <summary>Canonical containment check with a directory-separator boundary (a naive string-prefix check would let "/data/documents-evil" pass for root "/data/documents").</summary>
+    /// <summary>Canonical containment check with a directory-separator boundary (a naive string-prefix check would let "/data/documents-evil" pass for root "/data/documents").
+    /// Also resolves symlinks in the existing portion of the path (Round 35): a symlink planted
+    /// inside the root (file or tenant directory) that points outside canonicalizes outside the
+    /// canonical root and is rejected, so writes/reads can never escape the storage root through
+    /// a link. The non-existent suffix is appended after canonicalization of its existing parent.</summary>
     private string ResolveUnderRoot(string relativePath)
     {
-        var root = Path.GetFullPath(options.Value.RootPath);
+        var root = Canonicalize(Path.GetFullPath(options.Value.RootPath));
         var rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
         var fullPath = Path.GetFullPath(Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar)));
-        if (!fullPath.StartsWith(rootWithSeparator, StringComparison.Ordinal))
+        var canonical = Canonicalize(fullPath);
+        if (!canonical.StartsWith(rootWithSeparator, StringComparison.Ordinal))
             throw new InvalidOperationException("Invalid storage path.");
-        return fullPath;
+        return canonical;
+    }
+
+    /// <summary>Resolves symlinks in the existing prefix of <paramref name="path"/> (file or
+    /// directory), preserving any not-yet-existing suffix verbatim.</summary>
+    private static string Canonicalize(string path)
+    {
+        var existing = path;
+        var suffix = string.Empty;
+        while (!File.Exists(existing) && !Directory.Exists(existing))
+        {
+            var parent = Path.GetDirectoryName(existing);
+            if (string.IsNullOrEmpty(parent) || parent == existing) break;
+            suffix = existing[parent.Length..] + suffix;
+            existing = parent;
+        }
+        string resolved;
+        FileSystemInfo? info = Directory.Exists(existing) ? new DirectoryInfo(existing) : File.Exists(existing) ? new FileInfo(existing) : null;
+        var linkTarget = info?.ResolveLinkTarget(returnFinalTarget: true);
+        resolved = linkTarget?.FullName ?? existing;
+        return resolved + suffix;
     }
 
     public async Task<string> SaveAsync(Guid tenantId, Stream content, string fileName, CancellationToken cancellationToken = default)
@@ -117,9 +142,14 @@ public sealed class DocumentScannerOptions
 /// </summary>
 public sealed class ExternalCommandDocumentScanner(IOptions<DocumentScannerOptions> options, ILogger<ExternalCommandDocumentScanner> logger) : IDocumentScanner
 {
+    private const int DiagnosticCapBytes = 8192;
+
     public async Task<DocumentScanResult> ScanAsync(string fileName, byte[] content, CancellationToken cancellationToken = default)
     {
         var o = options.Value;
+        // Caller cancellation always propagates (never converted to a verdict), even when
+        // scanning is disabled — a cancelled upload must abort, not proceed unscanned.
+        cancellationToken.ThrowIfCancellationRequested();
         if (!o.Enabled)
             return new DocumentScanResult(DocumentScanVerdict.Clean, "scanner disabled by configuration");
         if (string.IsNullOrWhiteSpace(o.Command))
@@ -128,9 +158,11 @@ public sealed class ExternalCommandDocumentScanner(IOptions<DocumentScannerOptio
             return new DocumentScanResult(DocumentScanVerdict.Unavailable, "no scanner command configured");
         }
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(o.TimeoutSeconds <= 0 ? 30 : o.TimeoutSeconds));
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(o.TimeoutSeconds <= 0 ? 30 : o.TimeoutSeconds));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         Process? proc = null;
+        var drainOut = Task.FromResult(string.Empty);
+        var drainErr = Task.FromResult(string.Empty);
         try
         {
             var psi = new ProcessStartInfo
@@ -142,9 +174,15 @@ public sealed class ExternalCommandDocumentScanner(IOptions<DocumentScannerOptio
                 UseShellExecute = false
             };
             proc = Process.Start(psi) ?? throw new InvalidOperationException("scanner process did not start");
-            await proc.StandardInput.BaseStream.WriteAsync(content, cts.Token);
+            // Drain BOTH streams concurrently from the start, keeping only a bounded diagnostic
+            // prefix. Without draining, a scanner emitting >pipe-buffer output blocks forever.
+            drainOut = DrainBoundedAsync(proc.StandardOutput.BaseStream);
+            drainErr = DrainBoundedAsync(proc.StandardError.BaseStream);
+            await proc.StandardInput.BaseStream.WriteAsync(content, linked.Token);
             proc.StandardInput.Close();
-            await proc.WaitForExitAsync(cts.Token);
+            await proc.WaitForExitAsync(linked.Token);
+            await DrainQuietlyAsync(drainOut);
+            await DrainQuietlyAsync(drainErr);
             return proc.ExitCode switch
             {
                 0 => new DocumentScanResult(DocumentScanVerdict.Clean, null),
@@ -154,12 +192,20 @@ public sealed class ExternalCommandDocumentScanner(IOptions<DocumentScannerOptio
         }
         catch (OperationCanceledException)
         {
-            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { /* process already gone */ }
-            logger.LogWarning("Document scanner timed out or was cancelled; rejecting upload fail-closed");
-            return new DocumentScanResult(DocumentScanVerdict.Unavailable, "scanner timeout/cancelled");
+            TryKillTree(proc);
+            // Observe drain completion before disposing (no unobserved background tasks).
+            await DrainQuietlyAsync(drainOut);
+            await DrainQuietlyAsync(drainErr);
+            if (cancellationToken.IsCancellationRequested)
+                throw; // caller/request cancellation propagates — never converted to a verdict
+            logger.LogWarning("Document scanner timed out; rejecting upload fail-closed");
+            return new DocumentScanResult(DocumentScanVerdict.Unavailable, "scanner timeout");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            TryKillTree(proc);
+            await DrainQuietlyAsync(drainOut);
+            await DrainQuietlyAsync(drainErr);
             logger.LogWarning(ex, "Document scanner unavailable");
             return new DocumentScanResult(DocumentScanVerdict.Unavailable, ex.GetType().Name);
         }
@@ -167,5 +213,39 @@ public sealed class ExternalCommandDocumentScanner(IOptions<DocumentScannerOptio
         {
             proc?.Dispose();
         }
+    }
+
+    private static void TryKillTree(Process? proc)
+    {
+        try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); }
+        catch { /* process already gone */ }
+    }
+
+    private static async Task DrainQuietlyAsync(Task drain)
+    {
+        try { await drain.ConfigureAwait(false); } catch { /* torn down on process kill; diagnostic only */ }
+    }
+
+    /// <summary>Drains a stream to EOF (so the writer never blocks on a full pipe) while retaining
+    /// only the first <see cref="DiagnosticCapBytes"/> bytes for diagnostics. Document contents
+    /// are never retained beyond that bounded prefix and are never logged by this class.</summary>
+    private async Task<string> DrainBoundedAsync(Stream stream)
+    {
+        var buffer = new byte[4096];
+        using var kept = new MemoryStream();
+        try
+        {
+            int read;
+            while ((read = await stream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+            {
+                if (kept.Length < DiagnosticCapBytes)
+                {
+                    var take = (int)Math.Min(buffer.Length, DiagnosticCapBytes - kept.Length);
+                    if (take > 0) kept.Write(buffer, 0, take);
+                }
+            }
+        }
+        catch { /* stream torn down (process killed); partial diagnostic retained */ }
+        return System.Text.Encoding.UTF8.GetString(kept.ToArray());
     }
 }
